@@ -859,6 +859,113 @@ test("RSSHub reposts use the wrapper snowflake time and require an exact repost 
   );
 });
 
+function retryProvider(outcomes, overrides = {}) {
+  const calls = [];
+  const provider = new RsshubXProvider({
+    config: providerConfig(overrides),
+    fetchFn: async (url, options) => {
+      calls.push(url.toString());
+      return outcomes[calls.length - 1](options);
+    },
+    now: () => new Date("2026-07-28T06:00:00.000Z"),
+    feedRetryDelayMs: 0,
+  });
+  return { provider, calls };
+}
+
+function retryFeed() {
+  return feed([post({
+    id: "2081940052154933696",
+    title: "Back at the laptop.",
+    contentHtml: "Back at the laptop.",
+    datePublished: "2026-07-28T03:09:23.000Z",
+  })]);
+}
+
+function emptyRouteResponse() {
+  return new Response(
+    JSON.stringify({ error: { message: "this route is empty" } }),
+    { status: 503 },
+  );
+}
+
+test("RSSHub retries one 5xx timeline response in the same round", async (t) => {
+  const store = await temporaryStore(t, "reset-rsshub-x-retry-");
+  const { provider, calls } = retryProvider([
+    emptyRouteResponse,
+    () => response(retryFeed()),
+  ]);
+
+  const result = await provider.collect(store);
+  assert.equal(result.collected, 1);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0], calls[1]);
+});
+
+test("RSSHub retries a timed-out timeline request in the same round", async (t) => {
+  const store = await temporaryStore(t, "reset-rsshub-x-retry-timeout-");
+  const { provider, calls } = retryProvider([
+    () => Promise.reject(new DOMException(
+      "The operation was aborted due to timeout",
+      "TimeoutError",
+    )),
+    () => response(retryFeed()),
+  ]);
+
+  const result = await provider.collect(store);
+  assert.equal(result.collected, 1);
+  assert.equal(calls.length, 2);
+});
+
+test("RSSHub reports the second failure after one timeline retry", async (t) => {
+  const store = await temporaryStore(t, "reset-rsshub-x-retry-fail-");
+  const { provider, calls } = retryProvider([
+    () => new Response("origin unreachable", { status: 522 }),
+    emptyRouteResponse,
+  ]);
+
+  await assert.rejects(
+    provider.collect(store),
+    /^Error: RSSHub X feed @thsottiaux returned 503: \{"error":\{"message":"this route is empty"\}\}$/,
+  );
+  assert.equal(calls.length, 2);
+  const state = await store.readState("rsshub-x-timeline-provider");
+  assert.match(state.last_error, /returned 503: .*this route is empty/);
+
+  const network = retryProvider([
+    () => Promise.reject(new TypeError("fetch failed")),
+    () => Promise.reject(new TypeError("fetch failed")),
+  ]);
+  await assert.rejects(network.provider.collect(store), /^TypeError: fetch failed$/);
+  assert.equal(network.calls.length, 2);
+});
+
+test("RSSHub does not retry deterministic timeline failures", async (t) => {
+  const store = await temporaryStore(t, "reset-rsshub-x-no-retry-");
+  const cases = [
+    [() => new Response("not found", { status: 404 }), /returned 404: not found/],
+    [() => new Response(null, { status: 304 }), /returned 304 before @thsottiaux had a valid snapshot/],
+    [() => new Response("<html></html>", { status: 200 }), /returned non-JSON content/],
+    [
+      () => new Response("{", {
+        status: 200,
+        headers: { "content-type": "application/feed+json" },
+      }),
+      /returned invalid JSON/,
+    ],
+    [() => response(feed([])), /too few items to establish route health/],
+    [
+      () => response(retryFeed(), { "x-rsshub-route": "/twitter/keyword/:keyword" }),
+      /matched an unexpected route/,
+    ],
+  ];
+  for (const [outcome, error] of cases) {
+    const { provider, calls } = retryProvider([outcome]);
+    await assert.rejects(provider.collect(store), error);
+    assert.equal(calls.length, 1);
+  }
+});
+
 test("RSSHub provider treats an HTTP 200 empty timeline as unhealthy and records failure state", async (t) => {
   const store = await temporaryStore(t, "reset-rsshub-x-empty-");
   const at = new Date("2026-07-28T06:00:00.000Z");

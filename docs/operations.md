@@ -124,6 +124,18 @@ fails closed when fewer than `minimum_items` fully verified entries remain. For
 reposts it derives `published_at` from the wrapper status snowflake rather than
 copying the original post's feed date.
 
+Each timeline request gets at most one retry in the same collection round, 15
+seconds after the first attempt fails. Only transient failures are retried: a
+rejected request (network error or `request_timeout_ms` timeout) and any HTTP 5xx,
+including RSSHub's `503` for an empty route or an upstream X error and Cloudflare
+`52x`. A 4xx, a `304` without a valid prior snapshot, non-JSON or invalid JSON, a
+snapshot validation failure, and an unexpected route fail immediately. If the
+retry also fails, the source fails with the retry's error, using the same message
+as a single failure, for example `RSSHub X feed @thsottiaux returned 503: ...`.
+With the default 20-second timeout a feed takes at most about 55 seconds, well
+inside the 10-minute scheduler interval. Reply-parent requests are not retried in
+the round; they already retry across rounds and do not fail the timeline.
+
 A reply with a self-contained explicit relevant claim keeps its own status root
 and may be a `primary_statement`. A reply such as “same here” or “still seeing
 this” becomes relevant only after its exact parent is present. That signal must

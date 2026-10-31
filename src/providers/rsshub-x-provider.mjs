@@ -1,3 +1,4 @@
+import { setTimeout as delay } from "node:timers/promises";
 import { readResponseText } from "../core/http.mjs";
 import { hashLabel } from "../core/hash.mjs";
 import { isFirstPersonFutureResetReply } from "../core/authority-reply.mjs";
@@ -11,7 +12,7 @@ import {
 } from "./raw.mjs";
 
 const PROVIDER_NAME = "rsshub_x_timeline";
-const PROVIDER_VERSION = "0.3.1";
+const PROVIDER_VERSION = "0.3.2";
 const STATE_VERSION = "rsshub-x-provider-state/4";
 const FORMAT_VERSION = "rsshub-x-json-feed/3";
 const SELECTION_METHOD = "rsshub_x_user_timeline_with_replies/1";
@@ -27,6 +28,7 @@ const REPLY_CONTEXT_MAX_ATTEMPTS = 3;
 const REPLY_CONTEXT_MAX_PER_COLLECTION = 4;
 const DEFAULT_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 const DEFAULT_REQUEST_TIMEOUT_MS = 20_000;
+const DEFAULT_FEED_RETRY_DELAY_MS = 15_000;
 const X_HANDLE = /^[A-Za-z0-9_]{1,15}$/;
 const JSON_FEED_VERSIONS = new Set([
   "https://jsonfeed.org/version/1",
@@ -783,6 +785,7 @@ export class RsshubXProvider {
     config,
     fetchFn = fetch,
     now = () => new Date(),
+    feedRetryDelayMs = DEFAULT_FEED_RETRY_DELAY_MS,
   }) {
     if (!config || typeof config !== "object" || Array.isArray(config)) {
       throw new TypeError("RSSHub X provider config is required");
@@ -798,6 +801,7 @@ export class RsshubXProvider {
     this.config = config;
     this.fetch = fetchFn;
     this.now = now;
+    this.feedRetryDelayMs = feedRetryDelayMs;
     this.providerName = PROVIDER_NAME;
     this.stateKey = `${this.providerName.replaceAll("_", "-")}-provider`;
     this.identities = configuredIdentities(config);
@@ -881,6 +885,24 @@ export class RsshubXProvider {
     }
   }
 
+  // One same-round retry absorbs transient X, RSSHub, and network failures.
+  // Only a rejected request or a 5xx is retried; the second attempt is final.
+  async requestFeed(url, headers) {
+    const request = () => this.fetch(url, {
+      headers,
+      signal: AbortSignal.timeout(this.requestTimeoutMs),
+    });
+    try {
+      const response = await request();
+      if (response.status < 500) return response;
+      await response.body?.cancel();
+    } catch {
+      // Network errors and timeouts are retried like 5xx responses.
+    }
+    await delay(this.feedRetryDelayMs);
+    return request();
+  }
+
   async fetchFeed(identity, previous = {}) {
     const url = rsshubXFeedUrl(this.config.base_url, identity.username, {
       count: this.count,
@@ -902,10 +924,7 @@ export class RsshubXProvider {
     if (reusablePrevious.last_modified) {
       headers["if-modified-since"] = reusablePrevious.last_modified;
     }
-    const response = await this.fetch(url, {
-      headers,
-      signal: AbortSignal.timeout(this.requestTimeoutMs),
-    });
+    const response = await this.requestFeed(url, headers);
     if (response.status === 304) {
       if (reusablePrevious.valid_snapshot !== true) {
         throw new Error(`RSSHub returned 304 before @${identity.username} had a valid snapshot`);
