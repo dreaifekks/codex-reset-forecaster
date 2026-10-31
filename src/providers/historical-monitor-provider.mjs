@@ -21,6 +21,7 @@ import {
 } from "./raw.mjs";
 
 const DAY_MS = 86_400_000;
+const HISTORICAL_MONITOR_PROVIDER_VERSION = "0.4.0";
 
 export { timestampFromXSnowflake } from "./raw.mjs";
 
@@ -54,11 +55,29 @@ function plainText(value) {
 
 export function parseHistoricalMonitorHtml(html) {
   const items = [];
-  const itemPattern = /<li\b[^>]*?\sclass="log-item"[^>]*>[\s\S]*?data-datetime="([^"]+)"[\s\S]*?<p\b[^>]*?\sclass="log-item-text"[^>]*>([\s\S]*?)<\/p>[\s\S]*?href="https:\/\/x\.com\/thsottiaux\/status\/(\d+)"[\s\S]*?<\/li>/g;
+  const itemPattern = /<li\b([^>]*?\sclass="log-item"[^>]*)>[\s\S]*?data-datetime="([^"]+)"[\s\S]*?<p\b[^>]*?\sclass="log-item-text"[^>]*>([\s\S]*?)<\/p>[\s\S]*?href="https:\/\/x\.com\/thsottiaux\/status\/(\d+)"[\s\S]*?<\/li>/g;
   for (const match of String(html).matchAll(itemPattern)) {
-    const [, publishedAt, encodedText, id] = match;
-    const pageTimestamp = new Date(publishedAt).toISOString();
+    const [, itemAttributes, pageTime, encodedText, id] = match;
+    const pageTimestamp = new Date(pageTime).toISOString();
     const snowflakeTimestamp = timestampFromXSnowflake(id);
+    const observedEntryId =
+      itemAttributes.match(/\sdata-tweet-id="(observed-[^"]+)"/)?.[1];
+    if (observedEntryId) {
+      // An observed card dates the archive's own reset observation. The linked
+      // status is only evidence; its snowflake remains the publication time.
+      items.push({
+        id,
+        url: `https://x.com/thsottiaux/status/${id}`,
+        published_at: snowflakeTimestamp,
+        archive_entry_id: observedEntryId,
+        archive_published_at: null,
+        archive_asserted_at: pageTimestamp,
+        archive_date: pageTimestamp.slice(0, 10),
+        timestamp_verification: "archive_asserted_observation_time",
+        archive_text: plainText(encodedText),
+      });
+      continue;
+    }
     const timestampMatches =
       Math.abs(Date.parse(pageTimestamp) - Date.parse(snowflakeTimestamp)) <=
         1_000;
@@ -73,6 +92,7 @@ export function parseHistoricalMonitorHtml(html) {
       url: `https://x.com/thsottiaux/status/${id}`,
       published_at: snowflakeTimestamp,
       archive_published_at: pageTimestamp,
+      archive_date: snowflakeTimestamp.slice(0, 10),
       timestamp_verification: timestampMatches
         ? "exact_snowflake_match"
         : "same_utc_day_snowflake_correction",
@@ -101,8 +121,10 @@ export function parseHistoricalMonitorHtml(html) {
   }
   const parsedCountByDate = new Map();
   for (const item of items) {
-    const date = item.published_at.slice(0, 10);
-    parsedCountByDate.set(date, (parsedCountByDate.get(date) ?? 0) + 1);
+    parsedCountByDate.set(
+      item.archive_date,
+      (parsedCountByDate.get(item.archive_date) ?? 0) + 1,
+    );
   }
   for (const [date, expectedCount] of coverageByDate) {
     const parsedCount = parsedCountByDate.get(date) ?? 0;
@@ -131,13 +153,31 @@ export function parseHistoricalMonitorHtml(html) {
       snowflake_published_at: item.published_at,
       utc_date: item.published_at.slice(0, 10),
     }));
+  const observedEntries = items
+    .filter((item) => item.archive_entry_id)
+    .map((item) => ({
+      archive_entry_id: item.archive_entry_id,
+      provider_item_id: item.id,
+      archive_asserted_at: item.archive_asserted_at,
+      snowflake_published_at: item.published_at,
+      archive_date: item.archive_date,
+    }));
+  // An archive-asserted reset time is not an authority completion statement,
+  // so its listed day cannot mature into a negative label either.
   return {
     items,
     coverageDates,
     coverageByDate,
     timestampMismatches,
+    observedEntries,
+    observedDates: [
+      ...new Set(observedEntries.map((entry) => entry.archive_date)),
+    ].sort(),
     coverageIneligibleDates: [
-      ...new Set(timestampMismatches.map((item) => item.utc_date)),
+      ...new Set([
+        ...timestampMismatches.map((item) => item.utc_date),
+        ...observedEntries.map((entry) => entry.archive_date),
+      ]),
     ].sort(),
   };
 }
@@ -210,6 +250,7 @@ export class HistoricalMonitorProvider {
     const coverageIneligibleDates = new Set(
       parsed.coverageIneligibleDates ?? [],
     );
+    const observedDates = new Set(parsed.observedDates ?? []);
     const previousAssertions = await coverageAssertions(store, [this.providerName]);
     const candidateState = await store.readState(
       "historical-monitor-coverage-candidates",
@@ -223,7 +264,7 @@ export class HistoricalMonitorProvider {
     }
     const ledgersByDate = new Map(parsed.coverageDates.map((date) => {
       const dayItems = verifiedItems
-        .filter((item) => item.published_at.slice(0, 10) === date)
+        .filter((item) => item.archive_date === date)
         .map((item) => ({
           provider_item_id: item.id,
           canonical_url: item.url,
@@ -273,11 +314,13 @@ export class HistoricalMonitorProvider {
           html_sha256: htmlHash,
           coverage_grid_sha256: coverageGridHash,
         }],
-        rationale: coverageIneligibleDates.has(date)
-          ? "A listed status has same-day archive clock drift; this UTC day remains outcome-only."
-          : ledger
-            ? "The authority-ledger policy or day contents changed and are pending a new stability window."
-            : "The previously attested UTC day is absent from the current authority ledger.",
+        rationale: observedDates.has(date)
+          ? "The archive lists an observed reset time rather than a status publication time; this UTC day remains outcome-only."
+          : coverageIneligibleDates.has(date)
+            ? "A listed status has same-day archive clock drift; this UTC day remains outcome-only."
+            : ledger
+              ? "The authority-ledger policy or day contents changed and are pending a new stability window."
+              : "The previously attested UTC day is absent from the current authority ledger.",
         assertedAt: fetchedAt,
         replayAvailableAt: null,
         assertionId: previous.assertion_id,
@@ -535,6 +578,10 @@ export class HistoricalMonitorProvider {
 
   async verifyWithOEmbed(item) {
     if (this.config.verify_x_oembed === false) {
+      // An observed card shows the archive's own summary, not the post body.
+      if (item.archive_entry_id) {
+        throw new Error(`Observed archive entry ${item.archive_entry_id} requires X oEmbed text`);
+      }
       return { ...item, text: item.archive_text, oembed: null };
     }
     const endpoint = new URL(this.config.x_oembed_url ?? "https://publish.twitter.com/oembed");
@@ -790,6 +837,7 @@ export class HistoricalMonitorProvider {
           coverage_grid_sha256: coverageGridHash,
           coverage_grid: coverageGrid,
           timestamp_mismatches: parsed.timestampMismatches,
+          observed_entries: parsed.observedEntries,
           coverage_ineligible_dates: parsed.coverageIneligibleDates,
           html,
         },
@@ -844,13 +892,15 @@ export class HistoricalMonitorProvider {
           selection_context: item.selection_context ?? null,
         }, {
           providerName: this.providerName,
-          providerVersion: "0.3.1",
+          providerVersion: HISTORICAL_MONITOR_PROVIDER_VERSION,
           config: this.config,
           firstSeenAt: fetchedAt,
           fetchedAt,
           rawPayload: {
             archive_text: item.archive_text,
+            archive_entry_id: item.archive_entry_id ?? null,
             archive_published_at: item.archive_published_at,
+            archive_asserted_at: item.archive_asserted_at ?? null,
             timestamp_verification: item.timestamp_verification,
             archive_url: this.config.base_url,
             archive_snapshot_ref: archiveSnapshotRef,
@@ -885,7 +935,7 @@ export class HistoricalMonitorProvider {
           },
         }, {
           providerName: this.providerName,
-          providerVersion: "0.3.1",
+          providerVersion: HISTORICAL_MONITOR_PROVIDER_VERSION,
           config: this.config,
           firstSeenAt: observation.data.first_seen_at,
           fetchedAt,
@@ -976,9 +1026,11 @@ export class HistoricalMonitorProvider {
         coverage_contract_hash: coverageContractHash,
         coverage_waiting: coverageWaiting,
         timestamp_mismatches: parsed.timestampMismatches,
+        observed_entries: parsed.observedEntries,
         coverage_ineligible_dates: parsed.coverageIneligibleDates,
-        last_warning: parsed.timestampMismatches.length > 0
-          ? `${parsed.timestampMismatches.length} archive timestamp mismatch(es) excluded from negative coverage`
+        last_warning: parsed.coverageIneligibleDates.length > 0
+          ? `${parsed.timestampMismatches.length} archive timestamp mismatch(es) and ` +
+            `${parsed.observedEntries.length} observed archive entr(ies) excluded from negative coverage`
           : null,
         last_success_at: fetchedAt.toISOString(),
         last_error: null,
@@ -995,6 +1047,7 @@ export class HistoricalMonitorProvider {
         coverage_pending: negativeLabelEligible && runCoverageAssertions.length === 0,
         coverage_waiting: coverageWaiting,
         timestamp_mismatches: parsed.timestampMismatches,
+        observed_entries: parsed.observedEntries,
         coverage_ineligible_dates: parsed.coverageIneligibleDates,
         invalidated_coverage_assertions: invalidatedCoverageAssertions,
         archive_snapshot_ref: archiveSnapshotRef,

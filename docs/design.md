@@ -72,6 +72,12 @@ been validated.
   otherwise valid item in the feed. A qualifying exact completion statement may
   support a positive outcome after adjudication, but the finite feed never
   establishes outcome coverage or a negative label.
+- A historical-monitor card marked `observed-*` dates the archive's own asserted
+  reset observation, not the linked post. That post is evidence with its
+  snowflake `published_at`; the asserted time stays in the raw payload, never
+  becomes an outcome, and its archive day is reconciled against the grid count
+  but remains outcome-only. Its display text is the archive's summary, so the
+  post text must come from X oEmbed.
 - Text models extract stable claims. A statistical hazard model produces the final
   probability.
 - Search matches are candidates, not signals. A versioned provider-neutral

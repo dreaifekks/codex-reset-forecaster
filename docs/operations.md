@@ -209,9 +209,17 @@ fails the import rather than weakening the evidence silently. A page clock that
 differs from its X snowflake but stays within the same UTC date is the sole
 exception: the adapter requires matching X oEmbed identity and normalized text,
 uses the snowflake as canonical `published_at`, records the discrepancy, and
-keeps that UTC date outcome-only so it cannot mature into a negative label. The import also
-reconciles parsed posts by snowflake UTC date against every daily `data-count`, so
-an HTML parser drift that silently drops an item fails closed.
+keeps that UTC date outcome-only so it cannot mature into a negative label. A card
+whose `data-tweet-id` starts with `observed-` is not a clock correction: its page
+time is the archive's asserted reset observation and may fall on another UTC day
+than the linked post. The adapter keeps the snowflake as `published_at`, stores the
+page time as `archive_asserted_at`, takes the post text only from X oEmbed (the
+card shows an archive summary), and keeps the asserted day outcome-only. The import
+also reconciles parsed posts against every daily `data-count`, by snowflake UTC
+date for ordinary cards and by asserted UTC date for observed cards, so an HTML
+parser drift that silently drops an item fails closed. The grid's
+`data-reset-type` is not read; banked vouchers are excluded by extraction of the
+verified post text.
 
 ```bash
 export RESET_CONFIG="$PWD/config/archive-evaluation.example.json"

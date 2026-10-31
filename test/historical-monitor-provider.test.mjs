@@ -794,3 +794,188 @@ test("tampered authoritative archive semantics fail closed on evidence re-verifi
     [],
   );
 });
+
+const OBSERVED_FIXTURE = await fs.readFile(
+  new URL("./fixtures/codex-resets-2026-10-31-excerpt.html", import.meta.url),
+  "utf8",
+);
+
+test("observed archive cards keep the asserted time apart from the linked status time", () => {
+  const parsed = parseHistoricalMonitorHtml(OBSERVED_FIXTURE);
+  assert.deepEqual(parsed.timestampMismatches, []);
+  assert.deepEqual(parsed.observedEntries, [
+    ["observed-2114588174249071102", "2114588174249071102", "2026-10-26T07:00:00.000Z", "2026-10-26T05:21:22.546Z"],
+    ["observed-2113492502355562875", "2113492502355562875", "2026-10-23T17:00:00.000Z", "2026-10-23T04:47:34.010Z"],
+    ["observed-2113162413008884099", "2113162413008884099", "2026-10-22T17:00:00.000Z", "2026-10-22T06:55:54.577Z"],
+    ["observed-20260929T190000Z", "2105120226027450685", "2026-09-29T19:00:00.000Z", "2026-09-30T02:19:07.784Z"],
+  ].map(([archiveEntryId, providerItemId, assertedAt, publishedAt]) => ({
+    archive_entry_id: archiveEntryId,
+    provider_item_id: providerItemId,
+    archive_asserted_at: assertedAt,
+    snowflake_published_at: publishedAt,
+    archive_date: assertedAt.slice(0, 10),
+  })));
+
+  const crossDay = parsed.items.find((item) => item.id === "2105120226027450685");
+  assert.equal(crossDay.published_at, "2026-09-30T02:19:07.784Z");
+  assert.equal(crossDay.archive_published_at, null);
+  assert.equal(crossDay.archive_asserted_at, "2026-09-29T19:00:00.000Z");
+  assert.equal(crossDay.timestamp_verification, "archive_asserted_observation_time");
+
+  // The grid counts the observed card on its asserted day, not its status day.
+  assert.equal(parsed.coverageByDate.get("2026-09-29"), 1);
+  assert.equal(parsed.coverageByDate.get("2026-09-30"), 0);
+  assert.deepEqual(parsed.coverageIneligibleDates, [
+    "2026-09-29",
+    "2026-10-22",
+    "2026-10-23",
+    "2026-10-26",
+  ]);
+
+  // A banked grid day listed by an ordinary card stays ordinary source evidence.
+  const banked = parsed.items.find((item) => item.id === "2108040921044639779");
+  assert.equal(banked.published_at, "2026-10-08T03:44:55.740Z");
+  assert.equal(banked.timestamp_verification, "exact_snowflake_match");
+  assert.equal(parsed.coverageByDate.get("2026-10-08"), 1);
+  assert.ok(!parsed.coverageIneligibleDates.includes("2026-10-08"));
+});
+
+test("ordinary cards still reject cross-day clocks beside observed cards", () => {
+  assert.throws(
+    () => parseHistoricalMonitorHtml(OBSERVED_FIXTURE.replace(
+      'data-tweet-id="observed-20260929T190000Z"',
+      'data-tweet-id="2105120226027450685"',
+    )),
+    /UTC day does not match X snowflake 2105120226027450685/,
+  );
+  assert.throws(
+    () => parseHistoricalMonitorHtml(OBSERVED_FIXTURE.replace(
+      'data-date="2026-09-29" data-count="1"',
+      'data-date="2026-09-29" data-count="0"',
+    )),
+    /item count mismatch for 2026-09-29: grid=0, parsed=1/,
+  );
+});
+
+const OBSERVED_ITEM = {
+  entry: "observed-20260710T190000Z",
+  id: "2075766808912068731",
+  at: "2026-07-10T19:00:00.000Z",
+  archiveText: "Codex usage limits have been reset. Check your limits.",
+  text: "Shhhhhh",
+};
+
+function observedArchiveHtml() {
+  return archiveHtml()
+    .replace('data-date="2026-07-10" data-count="1"', 'data-date="2026-07-10" data-count="2"')
+    .replace("</ol>", `
+    <li class="log-item" data-tweet-id="${OBSERVED_ITEM.entry}">
+      <span data-datetime="${OBSERVED_ITEM.at}"></span>
+      <p class="log-item-text">${OBSERVED_ITEM.archiveText}</p>
+      <a href="https://x.com/thsottiaux/status/${OBSERVED_ITEM.id}">View</a>
+    </li></ol>`);
+}
+
+function oembedFetch(html) {
+  return async (input) => {
+    const url = new URL(input);
+    if (url.origin === "https://archive.example") return new Response(html);
+    const id = url.searchParams.get("url").match(/status\/(\d+)/)[1];
+    const item = [...ITEMS, OBSERVED_ITEM].find((entry) => entry.id === id);
+    return Response.json(oembed(item));
+  };
+}
+
+test("observed card verification uses the X post text and requires oEmbed", async () => {
+  const runConfig = await loadConfig();
+  const item = parseHistoricalMonitorHtml(observedArchiveHtml()).items
+    .find((entry) => entry.id === OBSERVED_ITEM.id);
+  const provider = new HistoricalMonitorProvider({
+    config: { ...runConfig.providers.historical_monitor, x_oembed_url: "https://oembed.example/" },
+    fetchFn: oembedFetch(observedArchiveHtml()),
+  });
+  const verified = await provider.verifyWithOEmbed(item);
+  assert.equal(verified.text, OBSERVED_ITEM.text);
+  assert.equal(verified.published_at, "2026-07-11T02:19:07.784Z");
+
+  const archiveOnly = new HistoricalMonitorProvider({
+    config: { ...runConfig.providers.historical_monitor, verify_x_oembed: false },
+  });
+  await assert.rejects(
+    archiveOnly.verifyWithOEmbed(item),
+    /Observed archive entry observed-20260710T190000Z requires X oEmbed text/,
+  );
+});
+
+test("an observed card keeps its asserted day outcome-only and leaves the status day reconcilable", async (t) => {
+  const { clock, config, store } = await authoritativeHarness(t);
+  const html = observedArchiveHtml();
+  const provider = new HistoricalMonitorProvider({
+    config: {
+      ...config.providers.historical_monitor,
+      verify_x_oembed: true,
+      x_oembed_url: "https://oembed.example/",
+    },
+    target: config.target,
+    outcomeDefinition: config.outcome_definition,
+    fetchFn: oembedFetch(html),
+    now: () => new Date(clock.now),
+  });
+  clock.now = new Date("2026-07-13T06:00:00.000Z");
+  const first = await provider.collect(store, { force: true });
+  assert.deepEqual(first.coverage_ineligible_dates, ["2026-07-10"]);
+  assert.equal(first.observed_entries.length, 1);
+  clock.now = new Date("2026-07-13T12:00:00.000Z");
+  await provider.collect(store, { force: true });
+
+  const eligibleDays = (await coverageAssertions(store, ["historical_monitor"]))
+    .filter((assertion) => assertion.adequacy === "negative_label_eligible")
+    .map((assertion) => assertion.start.slice(0, 10))
+    .sort();
+  assert.deepEqual(eligibleDays, ["2026-07-09", "2026-07-11"]);
+
+  const observation = (await store.all("raw_observation"))
+    .find((record) => record.data.provider_item_id === OBSERVED_ITEM.id);
+  assert.equal(observation.data.published_at, "2026-07-11T02:19:07.784Z");
+  assert.equal(
+    observation.data.availability_attestation.available_at,
+    "2026-07-11T02:19:07.784Z",
+  );
+  assert.equal(observation.data.content.text, OBSERVED_ITEM.text);
+  const payload = await store.readBlob(observation.data.content.raw_payload_ref);
+  assert.equal(payload.archive_entry_id, OBSERVED_ITEM.entry);
+  assert.equal(payload.archive_asserted_at, OBSERVED_ITEM.at);
+  assert.equal(payload.archive_published_at, null);
+  assert.equal(payload.archive_text, OBSERVED_ITEM.archiveText);
+});
+
+test("a newly observed card revokes an already eligible asserted day", async (t) => {
+  const { clock, config, store } = await authoritativeHarness(t);
+  clock.now = new Date("2026-07-12T12:00:00.000Z");
+  const provider = new HistoricalMonitorProvider({
+    config: {
+      ...config.providers.historical_monitor,
+      verify_x_oembed: true,
+      x_oembed_url: "https://oembed.example/",
+    },
+    target: config.target,
+    outcomeDefinition: config.outcome_definition,
+    fetchFn: (input) => oembedFetch(clock.html)(input),
+    now: () => new Date(clock.now),
+  });
+  await provider.collect(store, { force: true });
+  clock.now = new Date("2026-07-12T18:00:00.000Z");
+  await provider.collect(store, { force: true });
+  const before = (await coverageAssertions(store, ["historical_monitor"]))
+    .find((assertion) => assertion.start === "2026-07-10T00:00:00.000Z");
+  assert.equal(before.adequacy, "negative_label_eligible");
+
+  clock.html = observedArchiveHtml();
+  clock.now = new Date("2026-07-12T19:00:00.000Z");
+  await provider.collect(store, { force: true });
+  const revised = (await coverageAssertions(store, ["historical_monitor"]))
+    .find((assertion) => assertion.start === "2026-07-10T00:00:00.000Z");
+  assert.equal(revised.adequacy, "outcome_only");
+  assert.equal(revised.revision, before.revision + 1);
+  assert.match(revised.rationale, /observed reset time/);
+});
