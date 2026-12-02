@@ -304,7 +304,12 @@ export function createPublicationLedger(store) {
       const candidateDeliveryKey = publicationDeliveryKey(candidate);
       const existing = events.find((event) =>
         event.event_id === candidate.event_id ||
-        publicationDeliveryKey(event) === candidateDeliveryKey
+        publicationDeliveryKey(event) === candidateDeliveryKey ||
+        (
+          candidate.event_type === "forecast.authority_window.opened.v1" &&
+          event.event_type === candidate.event_type &&
+          event.entity_key === candidate.entity_key
+        )
       );
       if (existing) {
         return { inserted: false, event: structuredClone(assertEvent(existing)) };

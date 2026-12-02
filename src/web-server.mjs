@@ -35,14 +35,12 @@ async function main() {
   if (config.runtime?.web_push?.enabled === true) {
     try {
       webPushService = await createWebPushRuntime({
-        config: config.runtime.web_push,
+        config,
         store: deliveryStore,
         publicationLedger: publishedReader.publicationLedger,
         forecastInputStream: publishedReader.forecastInputStream,
-        publicBaseUrl: config.runtime.public_base_url,
         logger: console,
       });
-      await webPushService.init?.();
       webPushService.start?.();
     } catch (error) {
       console.error(`web-push runtime failed to initialize: ${error.message}`);
@@ -81,6 +79,7 @@ async function main() {
     console.log(`forecaster-web received ${signal}, shutting down...`);
     await new Promise((resolve) => server.close(() => resolve()));
     webPushService?.stop?.();
+    await webPushService?.waitForIdle?.().catch(() => {});
     await operationsRuntime.stop().catch(() => {});
     process.exit(0);
   }

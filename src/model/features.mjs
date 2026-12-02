@@ -314,6 +314,7 @@ export function prepareAsOfFeatureContext({
   const visibilityKey = hashLabel({
     signals: knownSignals.map(exactRefKey).sort(),
     outcomes: knownOutcomes.map(exactRefKey).sort(),
+    observations: observationRecords.map(exactRefKey).sort(),
   });
   return {
     cutoff,
@@ -584,6 +585,7 @@ export async function buildInMemoryForecastFeatures(store, config, {
   };
   return {
     slots,
+    context,
     featureSummary,
     sourceRecordRefs: [...allSourceRecordRefs.values()],
     signals,

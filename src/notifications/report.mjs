@@ -69,7 +69,7 @@ export function forecastReport(prediction, readiness, publicBaseUrl) {
   };
 }
 
-export function authorityNotification(report) {
+export function authorityNotification(report, { tagKey = null } = {}) {
   const range = report.authority_conditioning?.asserted_time_range;
   return {
     title: "出现新的权威重置时间窗",
@@ -77,7 +77,7 @@ export function authorityNotification(report) {
       ? `权威来源提到 ${range.start} 至 ${range.end} 的未来重置时间窗；当前 4 小时概率 ${percent(report.probabilities.next_4h)}。这不是已确认重置。`
       : `权威来源出现新的未来重置信号；当前 4 小时概率 ${percent(report.probabilities.next_4h)}。这不是已确认重置。`,
     url: report.url,
-    tag: `authority-${report.authority_conditioning?.signal_ref?.record_id ?? "window"}`,
+    tag: `authority-${tagKey ?? report.authority_conditioning?.signal_ref?.record_id ?? "window"}`,
   };
 }
 

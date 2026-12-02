@@ -136,6 +136,7 @@ export function assertPortableModel(model, {
   featureNames = null,
   featureSchemaVersion = null,
   modelContractHash = null,
+  evaluationContractHash = null,
   requireConverged = false,
 } = {}) {
   if (!model || typeof model !== "object" || Array.isArray(model)) {
@@ -148,6 +149,21 @@ export function assertPortableModel(model, {
   }
   if (!SUPPORTED_ARCHITECTURES.includes(model.architecture)) {
     throw new Error(`Unsupported portable model architecture: ${model.architecture}`);
+  }
+  if (typeof model.family !== "string" || model.family.trim().length === 0) {
+    throw new Error("Portable model family is required");
+  }
+  if (typeof model.artifact_version !== "string" || model.artifact_version.trim().length === 0) {
+    throw new Error("Portable model artifact_version is required");
+  }
+  if (typeof model.model_version !== "string" || model.model_version.trim().length === 0) {
+    throw new Error("Portable model model_version is required");
+  }
+  if (typeof model.compute_backend !== "string" || model.compute_backend.trim().length === 0) {
+    throw new Error("Portable model compute_backend is required");
+  }
+  if (typeof model.training_data_hash !== "string" || model.training_data_hash.trim().length === 0) {
+    throw new Error("Portable model training_data_hash is required");
   }
   if (!/^[a-f0-9]{64}$/.test(model.artifact_hash ?? "")) {
     throw new Error("Portable model artifact_hash must be a lowercase SHA-256 digest");
@@ -176,6 +192,13 @@ export function assertPortableModel(model, {
   ) {
     throw new Error("Portable model model_contract_hash mismatch");
   }
+  if (
+    evaluationContractHash &&
+    model.evaluation_contract_hash &&
+    model.evaluation_contract_hash !== evaluationContractHash
+  ) {
+    throw new Error("Portable model evaluation_contract_hash mismatch");
+  }
   if (requireConverged && model.converged !== true) {
     throw new Error(`Portable model did not converge (${model.stop_reason ?? "unknown"})`);
   }
@@ -183,11 +206,31 @@ export function assertPortableModel(model, {
     throw new Error("Portable model validation_status must be provisional or validated");
   }
   if (
+    typeof model.trained_at !== "string" ||
+    !model.trained_at.endsWith("Z") ||
+    !Number.isFinite(Date.parse(model.trained_at))
+  ) {
+    throw new Error("Portable model trained_at must be RFC 3339 UTC");
+  }
+  if (
     typeof model.training_cutoff !== "string" ||
     !model.training_cutoff.endsWith("Z") ||
     !Number.isFinite(Date.parse(model.training_cutoff))
   ) {
     throw new Error("Portable model training_cutoff must be RFC 3339 UTC");
+  }
+  if (!Number.isInteger(model.event_count) || model.event_count < 1) {
+    throw new Error("Portable model event_count must be a positive integer");
+  }
+  if (!Number.isInteger(model.example_count) || model.example_count < 1) {
+    throw new Error("Portable model example_count must be a positive integer");
+  }
+  if (
+    !model.uncertainty ||
+    typeof model.uncertainty !== "object" ||
+    !["available", "unavailable"].includes(model.uncertainty.status)
+  ) {
+    throw new Error("Portable model uncertainty status is invalid");
   }
   if (
     model.calibrator_version !== "identity-hourly-hazard/1" ||

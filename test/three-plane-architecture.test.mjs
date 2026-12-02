@@ -447,6 +447,8 @@ test("Plane 2 collector hot-reloads active-model.json (ridge -> MLP) without res
     trained_at: addHours(now, 0.3).toISOString(),
     training_cutoff: activeRidge.training_cutoff,
     training_data_hash: activeRidge.training_data_hash,
+    event_count: activeRidge.event_count,
+    example_count: activeRidge.example_count,
     feature_schema_version: activeRidge.feature_schema_version,
     model_contract_hash: activeRidge.model_contract_hash,
     feature_names: activeRidge.feature_names,

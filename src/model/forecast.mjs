@@ -4,11 +4,16 @@ import {
   FORECAST_PRODUCER_NAME,
   FORECAST_PRODUCER_VERSION,
 } from "../core/prediction-contract.mjs";
-import { ceilHour, clamp, halfOpenRange } from "../core/time.mjs";
+import { addHours, ceilHour, clamp, halfOpenRange, HOUR_MS, toUtcIso } from "../core/time.mjs";
+import { extractorContract } from "../core/extractor-contract.mjs";
+import { confirmationIdentityIds } from "../core/sources.mjs";
 import {
   FEATURE_NAMES,
   buildInMemoryForecastFeatures,
   dataQualityScore,
+  featureVectorForPreparedTarget,
+  featuresToArray,
+  prepareAsOfFeatureContext,
 } from "./features.mjs";
 import { assertModelCompatibility } from "./logistic-hazard.mjs";
 import {
@@ -20,6 +25,7 @@ import { modelContractHash } from "./contract.mjs";
 import {
   conditionAuthorityTimingHazards,
   latestRecurrenceAnchorAsOf,
+  selectAuthorityTimingSignalAsOf,
 } from "./authority-timing.mjs";
 import {
   conditionPostOutcomeRefractoryHazards,
@@ -99,6 +105,10 @@ export async function generateInMemoryForecast(store, config, {
   horizonStart = null,
   clock = () => new Date(),
   inMemoryFeatures = null,
+  signals: preloadedSignals = null,
+  outcomes: preloadedOutcomes = null,
+  observations: preloadedObservations = null,
+  coverageAssertionRecords: preloadedCoverage = null,
   enforceGuard = true,
   assessGuard = assessLiveForecastPromotionGuard,
 } = {}) {
@@ -134,6 +144,10 @@ export async function generateInMemoryForecast(store, config, {
           knowledgeCutoff: cutoff,
           horizonStart: firstTarget,
           horizonHours: 168,
+          signals: preloadedSignals,
+          outcomes: preloadedOutcomes,
+          observations: preloadedObservations,
+          coverageAssertionRecords: preloadedCoverage,
         });
     issued = new Date(clock());
     if (Number.isNaN(issued.getTime())) throw new TypeError("Forecast clock returned an invalid time");
@@ -187,8 +201,80 @@ export async function generateInMemoryForecast(store, config, {
     config,
     knowledgeCutoff: cutoff,
   });
+
+  // Match offline dataset-export allocation when an active authority window
+  // straddles the 168-hour published forecast boundary so online and offline
+  // tempered-baseline conditioning stay bit-for-bit aligned.
+  let allocationHazardEntries = refractory.hazardEntries;
+  const selectedAuthority = selectAuthorityTimingSignalAsOf({
+    signals: built.signals,
+    observations: built.observations,
+    outcomes: built.outcomes,
+    config,
+    knowledgeCutoff: cutoff,
+    horizonStart: firstTarget,
+  });
+  const assertedEndMs = Date.parse(
+    selectedAuthority?.data?.claim?.asserted_time_range?.end,
+  );
+  const publishedEndMs = Date.parse(hazardEntries.at(-1).end);
+  if (Number.isFinite(assertedEndMs) && assertedEndMs > publishedEndMs) {
+    const endOffset = Math.ceil((assertedEndMs - firstTarget.getTime()) / HOUR_MS);
+    const allocContext = built.context ?? prepareAsOfFeatureContext({
+      config,
+      knowledgeCutoff: cutoff,
+      signals: built.signals,
+      outcomes: built.outcomes,
+      observations: built.observations,
+      confirmationIdentityIds: confirmationIdentityIds(config),
+      expectedExtractor: extractorContract(config),
+      targetScope: config.target,
+      authorityTimingPolicy: config.model.authority_timing,
+      evidenceCarryoverPolicy: config.model.evidence_carryover,
+      outcomeCoverageProviders: new Set(config.model.outcome_coverage_providers),
+    });
+    const extraRawEntries = [];
+    for (let offset = hazardEntries.length; offset < endOffset; offset += 1) {
+      const slotStart = addHours(firstTarget, offset);
+      const slotEnd = addHours(slotStart, 1);
+      const vector = featureVectorForPreparedTarget(allocContext, slotStart);
+      const predicted = predictAnyModelHazard(
+        activeModel,
+        featuresToArray(vector.features),
+      );
+      if (
+        !Number.isFinite(predicted.probability) ||
+        predicted.probability < 0 ||
+        predicted.probability > 1
+      ) {
+        throw new Error(`Model produced invalid allocation hazard at slot ${offset}`);
+      }
+      extraRawEntries.push({
+        start: toUtcIso(slotStart),
+        end: toUtcIso(slotEnd),
+        hazard: predicted.probability,
+        interval80: predicted.interval80,
+      });
+    }
+    if (extraRawEntries.length > 0) {
+      const extraRefractory = conditionPostOutcomeRefractoryHazards({
+        hazardEntries: extraRawEntries,
+        signals: built.signals,
+        observations: built.observations,
+        outcomes: built.outcomes,
+        config,
+        knowledgeCutoff: cutoff,
+      });
+      allocationHazardEntries = [
+        ...refractory.hazardEntries,
+        ...extraRefractory.hazardEntries,
+      ];
+    }
+  }
+
   const conditioned = conditionAuthorityTimingHazards({
     hazardEntries: refractory.hazardEntries,
+    allocationHazardEntries,
     signals: built.signals,
     observations: built.observations,
     outcomes: built.outcomes,

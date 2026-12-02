@@ -50,10 +50,10 @@ Commands:
   batch train --dataset DIR --output DIR [--now ISO]
       Train a portable model-bundle/1 from a training-bundle/1 directory (Node CPU).
 
-  batch publish-model --bundle DIR [--force-provisional] [--skip-live-guard] [--now ISO]
+  batch publish-model --bundle DIR [--force] [--force-provisional] [--skip-live-guard] [--now ISO]
       Validate and atomically deploy model-bundle/1 into models/ and published/.
 
-  batch optimize [--publish] [--force-provisional] [--keep-artifacts DIR] [--now ISO]
+  batch optimize [--publish] [--force] [--force-provisional] [--keep-artifacts DIR] [--now ISO]
       Run export-dataset -> Node CPU train -> optional publish-model in one command.
 
   batch reprocess [--apply] [--now ISO]
@@ -76,6 +76,39 @@ Commands:
 
 const command = process.argv[2] ?? "help";
 const subcommand = command === "batch" ? (process.argv[3] ?? "help") : null;
+const isHelpCommand = ["help", "--help", "-h"].includes(command) ||
+  (command === "batch" && ["help", "--help", "-h"].includes(subcommand));
+const knownCommands = new Set([
+  "demo-seed",
+  "batch",
+  "migrate-v1",
+  "collector-once",
+  "ingest-x",
+  "ingest-gateway",
+  "ingest-rsshub",
+  "ingest-archive",
+  "ingest-timeline",
+  "confirm-reset",
+  "process",
+  "status",
+]);
+const knownBatchSubcommands = new Set([
+  "export-dataset",
+  "train",
+  "publish-model",
+  "optimize",
+  "reprocess",
+]);
+
+if (
+  isHelpCommand ||
+  !knownCommands.has(command) ||
+  (command === "batch" && !knownBatchSubcommands.has(subcommand))
+) {
+  printHelp();
+  process.exit(0);
+}
+
 const nowArgument = argument("--now");
 const now = new Date(nowArgument ?? new Date().toISOString());
 if (Number.isNaN(now.getTime())) {
@@ -83,19 +116,23 @@ if (Number.isNaN(now.getTime())) {
   process.exit(1);
 }
 
-const config = await loadConfig({
-  overrides: command === "demo-seed" ? DEMO_CONFIG_OVERRIDES : {},
-});
+const needsConfig = !(command === "batch" && subcommand === "train");
+const config = needsConfig
+  ? await loadConfig({
+      overrides: command === "demo-seed" ? DEMO_CONFIG_OVERRIDES : {},
+    })
+  : null;
 
-const needsStore = ![
-  "help",
-  "--help",
-  "-h",
-  "migrate-v1",
-].includes(command) && !(command === "batch" && ["train", "help"].includes(subcommand));
+const needsStore = command !== "migrate-v1" &&
+  !(command === "batch" && subcommand === "train");
+
+const readOnlyStore = command === "status" ||
+  (command === "batch" && subcommand === "export-dataset") ||
+  (command === "batch" && subcommand === "reprocess" && !process.argv.includes("--apply")) ||
+  (command === "batch" && subcommand === "optimize" && !process.argv.includes("--publish"));
 
 const store = needsStore
-  ? await new JsonlStore(config.runtime.data_dir).init()
+  ? await new JsonlStore(config.runtime.data_dir, { readOnly: readOnlyStore }).init()
   : null;
 
 try {
@@ -194,6 +231,7 @@ try {
       if (!bundleDir) throw new TypeError("batch publish-model requires --bundle DIR");
       const result = await publishModelBundle(store, config, {
         bundleDir,
+        force: process.argv.includes("--force"),
         forceProvisional: process.argv.includes("--force-provisional"),
         skipLiveGuard: process.argv.includes("--skip-live-guard"),
         now,
@@ -234,6 +272,7 @@ try {
         if (process.argv.includes("--publish")) {
           publishResult = await publishModelBundle(store, config, {
             bundleDir,
+            force: process.argv.includes("--force"),
             forceProvisional: process.argv.includes("--force-provisional"),
             skipLiveGuard: process.argv.includes("--skip-live-guard"),
             now,

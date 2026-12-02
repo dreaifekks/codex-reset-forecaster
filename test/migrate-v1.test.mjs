@@ -13,6 +13,10 @@ import { hashLabel } from "../src/core/hash.mjs";
 import { addHours } from "../src/core/time.mjs";
 import { generateDemoHistory } from "../src/demo/history.mjs";
 import {
+  MODEL_VERSION_PREFIX,
+  modelReleaseFromVersion,
+} from "../src/model/model-version.mjs";
+import {
   PORTABLE_MODEL_SCHEMA_VERSION,
   RIDGE_ARCHITECTURE,
   assertPortableModel,
@@ -92,7 +96,7 @@ function makeForecastInput(sequence, emittedAt) {
       start: addHours(new Date(emittedAt), 1).toISOString(),
       end: addHours(new Date(emittedAt), 169).toISOString(),
     },
-    serving_stage: "validated",
+    serving_stage: "provisional",
     probabilities: Array.from({ length: 168 }, (_, i) =>
       Math.min(0.99, (i + 1) / 300)
     ),
@@ -105,8 +109,32 @@ function makeForecastInput(sequence, emittedAt) {
   };
 }
 
-test("migrate-v1 losslessly migrates canonical facts, strips v1 bloat, preserves exact cursors for zero-duplicate Telegram cutover, and leaves source untouched", async (t) => {
-  const workDir = await fs.mkdtemp(path.join(os.tmpdir(), "reset-migrate-v1-"));
+function makeV1CalibrationSnapshot(now, modelRelease) {
+  return {
+    schema_version: "probability-profile-snapshot/1",
+    generated_at: now.toISOString(),
+    profiles: UI_NOTIFICATION_HORIZON_HOURS.map((horizonHours) => ({
+      horizon_hours: horizonHours,
+      context_generation_hash: `sha256:${"e".repeat(64)}`,
+      cached_at: now.toISOString(),
+      expires_at: addHours(now, 1).toISOString(),
+      profile: {
+        schema_version: "notification-threshold-calibration/1",
+        status: "available",
+        horizon_hours: horizonHours,
+        model_release: modelRelease,
+        evaluation_cutoff: now.toISOString(),
+        sample_count: 100,
+        event_count: 4,
+        distribution_summary: { mean_probability: 0.12 },
+        points: [{ probability: 0.5, sample_count_above: 20, confidence_above: 0.2 }],
+      },
+    })),
+  };
+}
+
+test("migrate-v1 handles real production v1 layout (records/, nested blob://, bad 0.1.0 champion + valid 0.3.2 challenger, 28-item calibration array, stream/2, process:true zero-duplicate ticks)", async (t) => {
+  const workDir = await fs.mkdtemp(path.join(os.tmpdir(), "reset-migrate-v1-real-"));
   t.after(() => fs.rm(workDir, { recursive: true, force: true }));
 
   const seedDir = path.join(workDir, "seed-v2");
@@ -123,6 +151,7 @@ test("migrate-v1 losslessly migrates canonical facts, strips v1 bloat, preserves
       runtime: {
         data_dir: v2Dir,
         provisional_bootstrap: { enabled: true, minimum_outcomes: 3 },
+        publication: { enabled: true },
       },
       model: {
         max_iterations: 450,
@@ -132,7 +161,7 @@ test("migrate-v1 losslessly migrates canonical facts, strips v1 bloat, preserves
     },
   });
 
-  // Generate authentic canonical facts + legacy ridge model in seedDir, then lay them out in v1 directory structure
+  // Seed authentic canonical facts + valid 0.3.2 challenger model
   const seedStore = await new JsonlStore(seedDir).init();
   await new FixtureProvider({
     items: generateDemoHistory({ now, days: 42 }),
@@ -143,14 +172,18 @@ test("migrate-v1 losslessly migrates canonical facts, strips v1 bloat, preserves
   const legacyTrained = await trainChallenger(seedStore, config, {
     trainingCutoff: now,
   });
+  const modelRelease =
+    modelReleaseFromVersion(legacyTrained.model.model_version) ?? MODEL_VERSION_PREFIX;
 
+  // Build authentic production v1 directory structure: records/, audit/, blobs/, state/, models/, indexes/
+  await fs.mkdir(path.join(v1Dir, "records"), { recursive: true });
   await fs.mkdir(path.join(v1Dir, "audit"), { recursive: true });
   await fs.mkdir(path.join(v1Dir, "blobs"), { recursive: true });
   await fs.mkdir(path.join(v1Dir, "state"), { recursive: true });
   await fs.mkdir(path.join(v1Dir, "models", "artifacts"), { recursive: true });
   await fs.mkdir(path.join(v1Dir, "indexes"), { recursive: true });
 
-  // Copy canonical jsonls into v1 root (with an intentional truncated tail on raw_observation.jsonl!)
+  // Copy canonical jsonls into <v1Dir>/records/<type>.jsonl (with truncated tail on raw_observation!)
   for (const type of [
     "raw_observation",
     "normalized_signal",
@@ -163,51 +196,153 @@ test("migrate-v1 losslessly migrates canonical facts, strips v1 bloat, preserves
       if (type === "raw_observation") {
         content += '{"record_id":"obs_power_loss_half_line","broken":true';
       }
-      await fs.writeFile(path.join(v1Dir, `${type}.jsonl`), content, "utf8");
+      await fs.writeFile(path.join(v1Dir, "records", `${type}.jsonl`), content, "utf8");
     } catch (error) {
       if (error.code !== "ENOENT") throw error;
     }
   }
-  await fs.copyFile(
-    seedStore.auditPath("coverage_assertion"),
-    path.join(v1Dir, "audit", "coverage_assertion.jsonl"),
-  );
-  // Copy referenced blobs into v1 blobs/
-  await fs.cp(seedStore.blobsDir, path.join(v1Dir, "blobs"), { recursive: true });
 
-  // Add heavy v1 bloat that must be dropped
+  // Copy seed blobs and also construct 3-level nested blob:// chain referenced by coverage_assertion + coverage-candidates
+  await fs.cp(seedStore.blobsDir, path.join(v1Dir, "blobs"), { recursive: true });
+  const snapHash = "1".repeat(64);
+  const obsHash = "2".repeat(64);
+  const attHash = "3".repeat(64);
+  const candSnapHash = "4".repeat(64);
+  const candObsHash = "5".repeat(64);
+
+  await writeJson(
+    path.join(v1Dir, "blobs", "historical_monitor-archive-snapshots", `${snapHash}.json`),
+    { source_url: "https://codex-resets.com/", coverage_grid: [{ date: "2026-07-20", count: 0 }] },
+  );
+  await writeJson(
+    path.join(v1Dir, "blobs", "historical_monitor-coverage-observations", `${obsHash}.json`),
+    {
+      observation_version: "historical-daily-ledger-observation/1",
+      archive_snapshot_ref: `blob://historical_monitor-archive-snapshots/${snapHash}.json`,
+    },
+  );
+  await writeJson(
+    path.join(v1Dir, "blobs", "historical_monitor-coverage-attestations", `${attHash}.json`),
+    {
+      evidence_version: "historical-daily-ledger-evidence/1",
+      archive_snapshot_ref: `blob://historical_monitor-archive-snapshots/${snapHash}.json`,
+      stability_observation: {
+        ref: `blob://historical_monitor-coverage-observations/${obsHash}.json`,
+      },
+    },
+  );
+  await writeJson(
+    path.join(v1Dir, "blobs", "historical_monitor-archive-snapshots", `${candSnapHash}.json`),
+    { source_url: "https://codex-resets.com/", coverage_grid: [{ date: "2026-07-21", count: 0 }] },
+  );
+  await writeJson(
+    path.join(v1Dir, "blobs", "historical_monitor-coverage-observations", `${candObsHash}.json`),
+    {
+      observation_version: "historical-daily-ledger-observation/1",
+      archive_snapshot_ref: `blob://historical_monitor-archive-snapshots/${candSnapHash}.json`,
+    },
+  );
+  await writeJson(
+    path.join(v1Dir, "state", "historical-monitor-coverage-candidates.json"),
+    {
+      schema_version: "historical-monitor-coverage-candidates/1",
+      candidates: {
+        "2026-07-21": {
+          first_observation_ref: `blob://historical_monitor-coverage-observations/${candObsHash}.json`,
+        },
+      },
+    },
+  );
+
+  // Append an extra coverage_assertion referencing the 3-level attestation blob:// chain
+  const covSeedText = await fs.readFile(seedStore.auditPath("coverage_assertion"), "utf8");
+  const nestedCovAssertion = {
+    assertion_id: "cov_nested_blob_chain",
+    revision: 1,
+    supersedes: null,
+    provider: "historical_monitor",
+    start: "2026-07-20T00:00:00.000Z",
+    end: "2026-07-21T00:00:00.000Z",
+    mode: "authoritative_daily_tibo_ledger",
+    adequacy: "negative_label_eligible",
+    evidence_refs: [
+      {
+        ref: `blob://historical_monitor-coverage-attestations/${attHash}.json`,
+        sha256: `sha256:${"a".repeat(64)}`,
+        method: "contiguous_daily_grid+x_oembed+snowflake",
+        exhausted_at: "2026-07-22T12:00:00.000Z",
+      },
+    ],
+    rationale: "nested blob closure check",
+    asserted_at: "2026-07-22T12:00:00.000Z",
+    replay_available_at: null,
+  };
   await fs.writeFile(
-    path.join(v1Dir, "feature_snapshot.jsonl"),
-    `${"x".repeat(200_000)}\n`,
+    path.join(v1Dir, "audit", "coverage_assertion.jsonl"),
+    `${covSeedText}${JSON.stringify(nestedCovAssertion)}\n`,
     "utf8",
   );
-  await fs.writeFile(
-    path.join(v1Dir, "indexes", "feature_snapshot.exact.jsonl"),
-    `${"i".repeat(50_000)}\n`,
-    "utf8",
-  );
+
+  // Heavy v1 bloat that must be dropped
+  await fs.writeFile(path.join(v1Dir, "records", "feature_snapshot.jsonl"), `${"x".repeat(200_000)}\n`);
+  await fs.writeFile(path.join(v1Dir, "records", "prediction.jsonl"), `${"p".repeat(100_000)}\n`);
+  await fs.writeFile(path.join(v1Dir, "records", "prediction_settlement.jsonl"), `${"s".repeat(20_000)}\n`);
+  await fs.writeFile(path.join(v1Dir, "indexes", "feature_snapshot.exact.jsonl"), `${"i".repeat(50_000)}\n`);
   await fs.mkdir(path.join(v1Dir, "blobs", "issued-evaluation"), { recursive: true });
   await fs.writeFile(
     path.join(v1Dir, "blobs", "issued-evaluation", "giant.json"),
     `${JSON.stringify({ pad: "z".repeat(300_000) })}\n`,
-    "utf8",
-  );
-  await fs.writeFile(
-    path.join(v1Dir, "prediction.jsonl"),
-    `${"p".repeat(100_000)}\n`,
-    "utf8",
-  );
-  await fs.writeFile(
-    path.join(v1Dir, "prediction_settlement.jsonl"),
-    `${"s".repeat(20_000)}\n`,
-    "utf8",
   );
 
-  // Add v1 models/champion.json + provider state + traffic monitor + web-push
+  // Real prod model layout: broken 0.1.0 champion.json + valid 0.3.2 challenger.json!
   await writeJson(path.join(v1Dir, "models", "champion.json"), {
-    ...legacyTrained.model,
-    promoted_at: now.toISOString(),
+    artifact_version: "reset-model-artifact/0.1.0",
+    model_version: "reset-model/0.1.0-broken",
+    artifact_hash: "f".repeat(64),
+    feature_schema_version: "reset-features/0.1.0",
+    feature_names: ["legacy_feature_only"],
+    weights: [-4, 0.1],
+    means: [0],
+    scales: [1],
+    converged: true,
   });
+  await writeJson(path.join(v1Dir, "models", "challenger.json"), legacyTrained.model);
+
+  // Incompatible old 0.2.1 champion-evaluation.json & stale 0.3.0 walk-forward-summary.json
+  await writeJson(path.join(v1Dir, "state", "champion-evaluation.json"), {
+    evaluation_version: "reset-evaluation/0.2.1",
+    mode: "walk_forward",
+    generated_at: "2026-05-01T00:00:00.000Z",
+    provenance: {
+      model_contract_hash: `sha256:${"0".repeat(64)}`,
+      evaluation_contract_hash: `sha256:${"0".repeat(64)}`,
+      feature_schema_version: "reset-features/0.2.0",
+    },
+    candidate: {
+      model_version: "reset-model/0.1.0-broken",
+      artifact_hash: "f".repeat(64),
+    },
+    metrics: { evaluated_windows: 2000, evaluated_events: 25, event_window_recall: 0.9 },
+    gate: { passed: true },
+  });
+  await writeJson(path.join(v1Dir, "state", "walk-forward-summary.json"), {
+    evaluation_version: "reset-evaluation/0.3.0",
+    mode: "walk_forward",
+    generated_at: "2026-07-01T00:00:00.000Z",
+    provenance: {
+      model_contract_hash: `sha256:${"1".repeat(64)}`,
+      evaluation_contract_hash: `sha256:${"2".repeat(64)}`,
+      feature_schema_version: config.feature_schema_version,
+    },
+    candidate: {
+      model_version: legacyTrained.model.model_version,
+      artifact_hash: legacyTrained.model.artifact_hash,
+    },
+    metrics: { evaluated_windows: 500, evaluated_events: 5 },
+    gate: { passed: false },
+  });
+
+  // Provider state + delivery state
   await writeJson(path.join(v1Dir, "state", "x-provider.json"), {
     last_success_at: now.toISOString(),
     last_error: null,
@@ -223,12 +358,12 @@ test("migrate-v1 losslessly migrates canonical facts, strips v1 bloat, preserves
     alerts: [],
     buckets: [],
   });
-  await writeJson(path.join(v1Dir, "state", "web-push-subscriptions.json"), {
-    schema_version: "web-push-subscriptions/1",
-    subscriptions: [],
+  await writeJson(path.join(v1Dir, "state", "web-push.json"), {
+    schema_version: "web-push-state/1",
+    subscriptions: {},
   });
 
-  // Add v1 publication-event.jsonl (3 events -> cursor = 3) + publication-projection.json
+  // Real v1 publication-event.jsonl (cursor = 3) + valid publication-projection-state/1 seeded with migrated outcomes
   const v1Events = [
     makePublicationEvent(1, "2026-07-22T15:00:00.000Z"),
     makePublicationEvent(2, "2026-07-22T16:00:00.000Z"),
@@ -240,52 +375,42 @@ test("migrate-v1 losslessly migrates canonical facts, strips v1 bloat, preserves
     "utf8",
   );
   await writeJson(path.join(v1Dir, "state", "publication-projection.json"), {
-    schema_version: "publication-projection/2",
-    initialized_at: "2026-07-20T00:00:00.000Z",
+    schema_version: "publication-projection-state/1",
+    initialized_at: now.toISOString(),
+    updated_at: now.toISOString(),
+    policy_hash: `sha256:${"b".repeat(64)}`,
     outcomes: {},
-    authority_signal_ids: [],
+    seen_authority_signal_refs: [],
+    active_authority_signal_ref: null,
     probability_watch: { active: false },
+    last_prediction_ref: null,
   });
 
-  // Add v1 notification-forecast-inputs.json (14 inputs -> next_sequence = 15)
+  // Real v1 state/notification-forecast-inputs.json (notification-forecast-input-stream/2, seq 11665..11678, next=11679)
   const v1Inputs = Array.from({ length: 14 }, (_, idx) =>
     makeForecastInput(
-      idx + 1,
+      11665 + idx,
       new Date(Date.UTC(2026, 6, 22, 10, idx * 10)).toISOString(),
     )
   );
   await writeJson(path.join(v1Dir, "state", "notification-forecast-inputs.json"), {
-    schema_version: "notification-forecast-input-state/1",
-    next_sequence: 15,
+    schema_version: "notification-forecast-input-stream/2",
+    next_sequence: 11679,
+    last_input_id: v1Inputs.at(-1).input_id,
     outcome_revision_gate: v1Inputs.at(-1).outcome_revision_gate,
     inputs: v1Inputs,
   });
 
-  // Add v1 state/probability-profile-snapshot.json covering all 28 UI horizons
-  await writeJson(path.join(v1Dir, "state", "probability-profile-snapshot.json"), {
-    schema_version: "probability-profile-snapshot/1",
-    generated_at: now.toISOString(),
-    profiles: UI_NOTIFICATION_HORIZON_HOURS.map((horizonHours) => ({
-      horizon_hours: horizonHours,
-      context_generation_hash: `sha256:${"e".repeat(64)}`,
-      cached_at: now.toISOString(),
-      expires_at: addHours(now, 1).toISOString(),
-      profile: {
-        schema_version: "notification-threshold-calibration/1",
-        status: "available",
-        horizon_hours: horizonHours,
-        evaluation_cutoff: now.toISOString(),
-        sample_count: 100,
-        event_count: 4,
-        points: [{ probability: 0.5, sample_count_above: 20, confidence_above: 0.2 }],
-      },
-    })),
-  });
+  // Real v1 state/probability-profile-snapshot.json (28-element array matching 0.3.2 release)
+  await writeJson(
+    path.join(v1Dir, "state", "probability-profile-snapshot.json"),
+    makeV1CalibrationSnapshot(now, modelRelease),
+  );
 
-  // Snapshot source raw_observation.jsonl (with truncated tail) to verify source is NEVER mutated
-  const sourceRawBefore = await fs.readFile(path.join(v1Dir, "raw_observation.jsonl"), "utf8");
+  // Snapshot source raw_observation.jsonl to verify source is NEVER mutated
+  const sourceRawPath = path.join(v1Dir, "records", "raw_observation.jsonl");
+  const sourceRawBefore = await fs.readFile(sourceRawPath, "utf8");
 
-  // Run migration!
   const report = await migrateV1ToV2({
     sourceDir: v1Dir,
     targetDir: v2Dir,
@@ -293,19 +418,12 @@ test("migrate-v1 losslessly migrates canonical facts, strips v1 bloat, preserves
     now,
   });
 
-  // 1. Source directory strictly untouched
-  assert.equal(
-    await fs.readFile(path.join(v1Dir, "raw_observation.jsonl"), "utf8"),
-    sourceRawBefore,
-    "migrate-v1 must never modify sourceDir",
-  );
+  // 1. Source untouched, truncated tail dropped, bloat stripped
+  assert.equal(await fs.readFile(sourceRawPath, "utf8"), sourceRawBefore);
   assert.ok(report.canonical.raw_observation.dropped_trailing_bytes > 0);
-  assert.ok(
-    report.target_bytes < report.source_bytes,
-    `v2 (${report.target_bytes}B) must be significantly smaller than bloated v1 (${report.source_bytes}B)`,
-  );
-
-  // 2. Bloat files absent in v2
+  assert.ok(report.canonical.raw_observation.records > 0);
+  assert.ok(report.canonical.reset_outcome.records >= 3);
+  assert.ok(report.target_bytes < report.source_bytes);
   for (const forbidden of [
     "feature_snapshot.jsonl",
     "prediction.jsonl",
@@ -316,24 +434,53 @@ test("migrate-v1 losslessly migrates canonical facts, strips v1 bloat, preserves
     await assert.rejects(fs.stat(path.join(v2Dir, forbidden)));
   }
 
-  // 3. Portable active model & 28-horizon calibration profiles & delivery state present
+  // 2. Recursive 3-level blob:// closure copied + historical-monitor-coverage-candidates.json copied
+  assert.ok(report.other_states_copied.includes("historical-monitor-coverage-candidates.json"));
+  for (const expectedBlob of [
+    `canonical/blobs/historical_monitor-coverage-attestations/${attHash}.json`,
+    `canonical/blobs/historical_monitor-coverage-observations/${obsHash}.json`,
+    `canonical/blobs/historical_monitor-archive-snapshots/${snapHash}.json`,
+    `canonical/blobs/historical_monitor-coverage-observations/${candObsHash}.json`,
+    `canonical/blobs/historical_monitor-archive-snapshots/${candSnapHash}.json`,
+  ]) {
+    assert.equal((await fs.stat(path.join(v2Dir, expectedBlob))).isFile(), true);
+  }
+
+  // 3. Broken 0.1.0 champion skipped, valid 0.3.2 challenger migrated as provisional portable-model/1
+  assert.equal(report.skipped_models.length, 1);
+  assert.equal(report.skipped_models[0].file, "champion.json");
+  assert.equal(report.active_model.source, "challenger.json");
+  assert.equal(report.active_model.validation_status, "provisional");
+
   const v2Store = await new JsonlStore(v2Dir).init();
   const activeModel = await v2Store.readActiveModel();
   assert.equal(activeModel.schema_version, PORTABLE_MODEL_SCHEMA_VERSION);
   assert.equal(activeModel.architecture, RIDGE_ARCHITECTURE);
+  assert.equal(activeModel.validation_status, "provisional");
   assertPortableModel(activeModel, {
     featureNames: legacyTrained.model.feature_names,
     featureSchemaVersion: config.feature_schema_version,
   });
+
+  // 4. Incompatible old evaluation summaries NOT rebranded onto new model; 28-horizon calibration migrated
+  assert.equal(report.evaluation_summary_migrated, false);
+  assert.equal(report.skipped_evaluations.length, 2);
+  assert.equal(await v2Store.readPublishedJson("evaluation-summary", null), null);
+
+  assert.equal(report.calibration_profiles_migrated, true);
   const calProfiles = await v2Store.readPublishedJson("calibration-profiles");
   assert.equal(calProfiles.schema_version, CALIBRATION_PROFILES_SCHEMA_VERSION);
+  assert.equal(calProfiles.model_release, modelRelease);
   assert.equal(Object.keys(calProfiles.horizons).length, 28);
+
+  // 5. Delivery files migrated
   const deliveryTraffic = JSON.parse(
     await fs.readFile(path.join(v2Dir, "delivery", "traffic-monitor.json"), "utf8"),
   );
   assert.equal(deliveryTraffic.next_alert_sequence, 4);
+  assert.ok(report.delivery_migrated.includes("web-push.json"));
 
-  // 4. forecaster-web serves 200 immediately AND Telegram ForecasterClient resumes with ZERO duplicates!
+  // 6. forecaster-web serves 200 immediately + ForecasterClient uses real `horizonHours` + TWO real process:true rounds emit ZERO duplicate events!
   const publishedReader = createPublishedReader(v2Dir);
   const server = http.createServer(createRequestHandler({
     publishedReader,
@@ -349,30 +496,184 @@ test("migrate-v1 losslessly migrates canonical facts, strips v1 bloat, preserves
   assert.equal(health.http_status, 200);
   assert.equal(health.display_available, true);
   assert.equal(health.forecast.status, "fresh");
-  assert.ok(health.current_prediction_ref?.snapshot_url);
 
-  // Pre-migration Telegram cursors: events after=3, forecast-inputs after=14
-  const eventsPage = await client.getNotificationEvents(3);
-  assert.deepEqual(eventsPage.events, []);
-  assert.equal(eventsPage.cursor, "3");
+  // Pre-migration cursors: events after=3, forecast-inputs after=11678
+  const eventsPage0 = await client.getNotificationEvents(3);
+  assert.deepEqual(eventsPage0.events, []);
+  assert.equal(eventsPage0.cursor, "3");
 
-  const inputsPage = await client.getForecastInputs(14, { horizons: [4, 24] });
-  assert.deepEqual(inputsPage.inputs, []);
-  assert.equal(inputsPage.cursor, "14");
+  const inputsPage0 = await client.getForecastInputs(11678, { horizonHours: [4, 24] });
+  assert.deepEqual(inputsPage0.inputs, []);
+  assert.equal(inputsPage0.cursor, "11678");
 
-  // Run one fresh collector tick on v2 -> forecast-inputs advances seamlessly to sequence 15 (no 409!)
-  const nextTick = addHours(now, 0.5);
-  await v2Store.writeState("x-provider", {
-    last_success_at: nextTick.toISOString(),
-    last_error: null,
+  // Run TWO real collector rounds with process: true -> zero duplicate publication events, seamless forecast-input sequence 11679 -> 11680!
+  for (const [offsetHours, expectedSeq] of [[0.5, 11679], [1.0, 11680]]) {
+    const tick = addHours(now, offsetHours);
+    await v2Store.writeState("x-provider", {
+      last_success_at: tick.toISOString(),
+      last_error: null,
+    });
+    await collectAndProject(v2Store, config, {
+      now: tick,
+      collect: false,
+      process: true,
+      projectNotifications: true,
+    });
+    const evPage = await client.getNotificationEvents(3);
+    assert.deepEqual(
+      evPage.events,
+      [],
+      `process:true round at +${offsetHours}h must emit zero duplicate publication events`,
+    );
+    assert.equal(evPage.cursor, "3");
+
+    const inPage = await client.getForecastInputs(expectedSeq - 1, {
+      horizonHours: [4, 24],
+    });
+    assert.equal(inPage.inputs.length, 1);
+    assert.equal(inPage.inputs[0].sequence, expectedSeq);
+    assert.deepEqual(
+      inPage.inputs[0].horizon_probabilities.map((p) => p.horizon_hours),
+      [4, 24],
+    );
+    assert.equal(inPage.cursor, String(expectedSeq));
+  }
+});
+
+test("migrate-v1 rejects mid-file corrupt JSON, missing required coverage blobs, empty source dirs, and handles mismatched calibration release and legacy /1 input streams", async (t) => {
+  const workDir = await fs.mkdtemp(path.join(os.tmpdir(), "reset-migrate-v1-edges-"));
+  t.after(() => fs.rm(workDir, { recursive: true, force: true }));
+  const now = new Date("2026-07-22T18:00:00.000Z");
+  const config = await loadConfig({
+    overrides: {
+      providers: { x: { enabled: true }, rsshub_x_timeline: { enabled: false } },
+      runtime: { provisional_bootstrap: { enabled: true, minimum_outcomes: 3 } },
+      model: { max_iterations: 450, minimum_outcomes: 3, outcome_coverage_providers: ["x"] },
+    },
   });
-  await collectAndProject(v2Store, config, {
-    now: nextTick,
-    collect: false,
-    process: false,
+
+  // A. Wrong/empty source directory fails fast instead of silently migrating an empty DB
+  const emptySrc = path.join(workDir, "empty-src");
+  await fs.mkdir(emptySrc, { recursive: true });
+  await assert.rejects(
+    migrateV1ToV2({ sourceDir: emptySrc, targetDir: path.join(workDir, "empty-dst"), config, now }),
+    /not look like a valid v1 data directory/,
+  );
+
+  // B. Mid-file corrupt complete JSONL line (terminated by '\n') throws with line number
+  const corruptMidSrc = path.join(workDir, "corrupt-mid-src");
+  await fs.mkdir(path.join(corruptMidSrc, "records"), { recursive: true });
+  await fs.writeFile(
+    path.join(corruptMidSrc, "records", "raw_observation.jsonl"),
+    '{"record_id":"obs_1","revision":1}\n{BROKEN_MID_FILE_LINE\n{"record_id":"obs_2","revision":1}\n',
+    "utf8",
+  );
+  await assert.rejects(
+    migrateV1ToV2({
+      sourceDir: corruptMidSrc,
+      targetDir: path.join(workDir, "corrupt-mid-dst"),
+      config,
+      now,
+    }),
+    /:2: invalid JSON in complete line/,
+  );
+
+  // C. Missing required nested coverage blob throws explicitly
+  const missingBlobSrc = path.join(workDir, "missing-blob-src");
+  await fs.mkdir(path.join(missingBlobSrc, "records"), { recursive: true });
+  await fs.mkdir(path.join(missingBlobSrc, "audit"), { recursive: true });
+  const missingAtt = "a".repeat(64);
+  const missingObs = "b".repeat(64);
+  await writeJson(
+    path.join(missingBlobSrc, "blobs", "historical_monitor-coverage-attestations", `${missingAtt}.json`),
+    { stability_observation: { ref: `blob://historical_monitor-coverage-observations/${missingObs}.json` } },
+  );
+  await fs.writeFile(
+    path.join(missingBlobSrc, "audit", "coverage_assertion.jsonl"),
+    `${JSON.stringify({
+      assertion_id: "cov_missing",
+      revision: 1,
+      adequacy: "negative_label_eligible",
+      revoked: false,
+      evidence_refs: [{ ref: `blob://historical_monitor-coverage-attestations/${missingAtt}.json` }],
+    })}\n`,
+    "utf8",
+  );
+  await assert.rejects(
+    migrateV1ToV2({
+      sourceDir: missingBlobSrc,
+      targetDir: path.join(workDir, "missing-blob-dst"),
+      config,
+      now,
+    }),
+    /Required coverage evidence blob\(s\) missing/,
+  );
+
+  // D. Legacy /1 notification-forecast-inputs.json + mismatched calibration model_release
+  const seedDir = path.join(workDir, "seed-legacy");
+  const seedStore = await new JsonlStore(seedDir).init();
+  await new FixtureProvider({
+    items: generateDemoHistory({ now, days: 42 }),
+    name: "x",
+    now: () => now,
+  }).collect(seedStore);
+  await processRecords(seedStore, config, { now });
+  const trained = await trainChallenger(seedStore, config, { trainingCutoff: now });
+
+  const legacySrc = path.join(workDir, "legacy-v1-src");
+  const legacyDst = path.join(workDir, "legacy-v1-dst");
+  await fs.mkdir(path.join(legacySrc, "records"), { recursive: true });
+  await fs.mkdir(path.join(legacySrc, "audit"), { recursive: true });
+  await fs.mkdir(path.join(legacySrc, "state"), { recursive: true });
+  await fs.mkdir(path.join(legacySrc, "models"), { recursive: true });
+  for (const type of ["raw_observation", "normalized_signal", "event_candidate", "impact_episode", "reset_outcome"]) {
+    try {
+      await fs.copyFile(seedStore.recordPath(type), path.join(legacySrc, "records", `${type}.jsonl`));
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+    }
+  }
+  await fs.copyFile(seedStore.auditPath("coverage_assertion"), path.join(legacySrc, "audit", "coverage_assertion.jsonl"));
+  await fs.cp(seedStore.blobsDir, path.join(legacySrc, "blobs"), { recursive: true });
+  await writeJson(path.join(legacySrc, "models", "challenger.json"), trained.model);
+  await writeJson(
+    path.join(legacySrc, "state", "probability-profile-snapshot.json"),
+    makeV1CalibrationSnapshot(now, "reset-model/0.2.0"),
+  );
+  await writeJson(path.join(legacySrc, "state", "notification-forecast-inputs.json"), {
+    schema_version: "notification-forecast-input-stream/1",
+    next_sequence: 500,
+    inputs: [{ sequence: 499, legacy: true }],
   });
-  const nextInputsPage = await client.getForecastInputs(14, { horizons: [4, 24] });
-  assert.equal(nextInputsPage.inputs.length, 1);
-  assert.equal(nextInputsPage.inputs[0].sequence, 15);
-  assert.equal(nextInputsPage.cursor, "15");
+
+  const legacyReport = await migrateV1ToV2({
+    sourceDir: legacySrc,
+    targetDir: legacyDst,
+    config,
+    now,
+  });
+  assert.equal(legacyReport.calibration_profiles_migrated, false);
+  assert.match(legacyReport.calibration_profiles_skipped_reason, /calibration_model_release_mismatch/);
+  assert.equal(legacyReport.forecast_inputs.legacy_stream_reset, true);
+  assert.equal(legacyReport.forecast_inputs.count, 0);
+  assert.equal(legacyReport.forecast_inputs.tail_sequence, 499);
+  assert.equal(legacyReport.forecast_inputs.next_sequence, 500);
+
+  // Old cursor (< 499) receives 409 retention_gap with cursor=499; caught-up cursor (499) returns 200 []
+  const reader = createPublishedReader(legacyDst);
+  const server = http.createServer(createRequestHandler({ publishedReader: reader, config, now: () => now }));
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const client = new ForecasterClient({ apiBase: `http://127.0.0.1:${server.address().port}` });
+
+  const staleRes = await client.getForecastInputs(450, { horizonHours: [4] });
+  assert.equal(staleRes.resetRequired, true);
+  assert.equal(staleRes.resetReason, "retention_gap");
+  assert.equal(staleRes.cursor, "499");
+  assert.ok(staleRes.outcomeRevisionGate.current_outcomes.length >= 3);
+
+  const caughtUp = await client.getForecastInputs(499, { horizonHours: [4] });
+  assert.equal(caughtUp.resetRequired, false);
+  assert.deepEqual(caughtUp.inputs, []);
+  assert.equal(caughtUp.cursor, "499");
 });

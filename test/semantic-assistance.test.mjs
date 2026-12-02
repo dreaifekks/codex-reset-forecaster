@@ -67,16 +67,22 @@ function observation(text, id, config, {
   });
 }
 
-test("semantic assistance configuration is disabled safely and requires a secret file when enabled", async () => {
+test("semantic assistance configuration loads without token_file and requires a secret file at call time", async () => {
   const disabled = await loadConfig();
   assert.equal(disabled.extractor.semantic_assistance.enabled, false);
   assert.equal(disabled.extractor.semantic_assistance.token_file, null);
+  const enabledWithoutToken = await loadConfig({
+    overrides: {
+      extractor: { semantic_assistance: { enabled: true } },
+    },
+  });
+  assert.equal(enabledWithoutToken.extractor.semantic_assistance.enabled, true);
+  assert.equal(enabledWithoutToken.extractor.semantic_assistance.token_file, null);
+  const assessor = new OpenAICompatibleSemanticTimingAssessor({
+    policy: enabledWithoutToken.extractor.semantic_assistance,
+  });
   await assert.rejects(
-    loadConfig({
-      overrides: {
-        extractor: { semantic_assistance: { enabled: true } },
-      },
-    }),
+    assessor.token(),
     /requires a token_file/,
   );
   await assert.rejects(

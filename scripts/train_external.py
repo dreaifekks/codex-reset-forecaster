@@ -514,16 +514,18 @@ def train_ridge_model(
     d = feature_count + 1
     w = [math.log(base_rate / (1.0 - base_rate))] + [priors[j] for j in range(1, d)]
 
-    # Fast NumPy vectorized objective/gradient when numpy is available
+    # Fast NumPy vectorized objective/gradient when numpy is available (unless stdlib explicitly requested)
     use_numpy = False
     np_mod = None
-    try:
-        import numpy as _np  # type: ignore
+    if backend_name != "python-stdlib-cpu":
+        try:
+            import numpy as _np  # type: ignore
 
-        use_numpy = True
-        np_mod = _np
-    except ImportError:
-        use_numpy = False
+            use_numpy = True
+            np_mod = _np
+        except ImportError:
+            use_numpy = False
+    actual_backend = "python-numpy-cpu" if use_numpy else "python-stdlib-cpu"
 
     if use_numpy and np_mod is not None:
         neg_arr = np_mod.asarray(neg_z, dtype=np_mod.float64) if neg_z else np_mod.zeros((0, feature_count), dtype=np_mod.float64)
@@ -694,7 +696,7 @@ def train_ridge_model(
         ),
         "event_count": len(event_intervals),
         "example_count": len(neg_rows) + len(event_intervals),
-        "backend_name": backend_name,
+        "backend_name": actual_backend,
     }
 
 
@@ -1216,27 +1218,38 @@ def train_mlp_model(
 
     members = []
     losses = []
+    actual_backend = backend_name
     for m_idx in range(max(1, ensemble_size)):
         m_seed = seed + m_idx * 101
         if backend_name.startswith("pytorch-"):
+            actual_backend = backend_name
             layers, loss = _train_single_mlp_torch(
                 neg_z, ev_z, feature_count, hidden_dims, activation,
                 epochs, lr, weight_decay, base_logit, m_seed, backend_mod, backend_name,
             )
         elif backend_name.startswith("jax-"):
+            actual_backend = backend_name
             layers, loss = _train_single_mlp_jax(
                 neg_z, ev_z, feature_count, hidden_dims, activation,
                 epochs, lr, weight_decay, base_logit, m_seed, backend_mod,
+            )
+        elif backend_name == "python-stdlib-cpu":
+            actual_backend = "python-stdlib-cpu"
+            layers, loss = _train_single_mlp_stdlib(
+                neg_z, ev_z, feature_count, hidden_dims, activation,
+                epochs, lr, weight_decay, base_logit, m_seed,
             )
         else:
             try:
                 import numpy as _np  # type: ignore
 
+                actual_backend = "python-numpy-cpu"
                 layers, loss = _train_single_mlp_numpy(
                     neg_z, ev_z, feature_count, hidden_dims, activation,
                     epochs, lr, weight_decay, base_logit, m_seed, _np,
                 )
             except ImportError:
+                actual_backend = "python-stdlib-cpu"
                 layers, loss = _train_single_mlp_stdlib(
                     neg_z, ev_z, feature_count, hidden_dims, activation,
                     epochs, lr, weight_decay, base_logit, m_seed,
@@ -1273,7 +1286,7 @@ def train_mlp_model(
         ),
         "event_count": len(event_intervals),
         "example_count": len(neg_rows) + len(event_intervals),
-        "backend_name": backend_name,
+        "backend_name": actual_backend,
     }
 
 
@@ -1979,10 +1992,14 @@ def main() -> int:
     validation_status = "validated" if gate["passed"] else "provisional"
 
     trained_at = format_iso(datetime.now(timezone.utc))
+    effective_backend = fitted_full["backend_name"]
     training_data_hash = sha256_hex({
-        "negative_count": len(full_neg),
-        "event_count": len(full_ev),
         "training_cutoff": manifest["knowledge_cutoff"],
+        "negative_rows": full_neg,
+        "event_intervals": [
+            {"rows": rows, "exposures": exps}
+            for rows, exps in full_ev
+        ],
     })
     fit_sig_hash = sha256_hex({
         "architecture": fitted_full["architecture"],
@@ -2008,7 +2025,7 @@ def main() -> int:
         "family": fitted_full["family"],
         "artifact_version": MODEL_ARTIFACT_VERSION,
         "model_version": model_version,
-        "compute_backend": backend_name,
+        "compute_backend": effective_backend,
         "validation_status": validation_status,
         "trained_at": trained_at,
         "training_cutoff": manifest["knowledge_cutoff"],
@@ -2047,14 +2064,14 @@ def main() -> int:
         "evidence_mode": manifest["evidence_mode"],
         "generated_at": trained_at,
         "evaluation_cutoff": manifest["evaluation_cutoff"],
-        "compute_backend": backend_name,
+        "compute_backend": effective_backend,
         "validation_status": validation_status,
         "outcome_coverage_providers": manifest["outcome_coverage_providers"],
         "model": {
             "model_version": model_version,
             "artifact_hash": artifact_hash,
             "architecture": fitted_full["architecture"],
-            "compute_backend": backend_name,
+            "compute_backend": effective_backend,
             "feature_schema_version": manifest["feature_schema_version"],
             "model_contract_hash": manifest["model_contract_hash"],
             "training_cutoff": manifest["knowledge_cutoff"],
@@ -2126,7 +2143,7 @@ def main() -> int:
         "model_version": model_version,
         "artifact_hash": artifact_hash,
         "model_release": MODEL_VERSION_PREFIX,
-        "compute_backend": backend_name,
+        "compute_backend": effective_backend,
         "source_mode": "walk_forward",
         "horizons": horizons_map,
     }
@@ -2137,7 +2154,7 @@ def main() -> int:
         "model_version": model_version,
         "artifact_hash": artifact_hash,
         "architecture": fitted_full["architecture"],
-        "compute_backend": backend_name,
+        "compute_backend": effective_backend,
         "validation_status": validation_status,
         "training_cutoff": manifest["knowledge_cutoff"],
         "feature_schema_version": manifest["feature_schema_version"],
@@ -2159,7 +2176,7 @@ def main() -> int:
         "ok": True,
         "output_dir": str(output_dir.resolve()),
         "architecture": fitted_full["architecture"],
-        "compute_backend": backend_name,
+        "compute_backend": effective_backend,
         "model_version": model_version,
         "artifact_hash": artifact_hash,
         "validation_status": validation_status,

@@ -301,6 +301,8 @@ function portableModelFixture(appConfig, {
     trained_at: "2026-07-20T00:05:00.000Z",
     training_cutoff: "2026-07-20T00:00:00.000Z",
     training_data_hash: `sha256:${"d".repeat(64)}`,
+    event_count: 10,
+    example_count: 240,
     feature_schema_version: appConfig.feature_schema_version,
     model_contract_hash: modelContractHash(appConfig),
     feature_names: [...FEATURE_NAMES],

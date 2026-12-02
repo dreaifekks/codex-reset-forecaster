@@ -4,7 +4,11 @@ import path from "node:path";
 import { createInterface } from "node:readline";
 import { assertCanonicalRecord } from "../core/validate-record.mjs";
 import { sha256, stableStringify } from "../core/hash.mjs";
-import { repairJsonlDirectory, repairJsonlTail } from "./jsonl-repair.mjs";
+import {
+  inspectJsonlTail,
+  repairJsonlDirectory,
+  repairJsonlTail,
+} from "./jsonl-repair.mjs";
 
 export const CANONICAL_RECORD_TYPES = Object.freeze([
   "raw_observation",
@@ -61,9 +65,10 @@ export class JsonlStore {
   #scanChains = new Map();
   #repairedFiles = new Set();
 
-  constructor(root, { logger = console } = {}) {
+  constructor(root, { logger = console, readOnly = false } = {}) {
     this.root = path.resolve(root);
     this.logger = logger;
+    this.readOnly = Boolean(readOnly);
     this.canonicalDir = path.join(this.root, "canonical");
     this.recordsDir = this.canonicalDir;
     this.auditDir = path.join(this.canonicalDir, "audit");
@@ -72,12 +77,22 @@ export class JsonlStore {
     this.corruptTailsDir = path.join(this.stateDir, "corrupt-tails");
     this.modelsDir = path.join(this.root, "models");
     this.modelArtifactsDir = path.join(this.modelsDir, "artifacts");
+    this.modelBundlesDir = path.join(this.modelsDir, "bundles");
     this.publishedDir = path.join(this.root, "published");
     this.deliveryDir = path.join(this.root, "delivery");
     this.lastRepairs = [];
   }
 
+  #assertWritable(operation) {
+    if (this.readOnly) {
+      throw new Error(`JsonlStore is read-only; cannot perform ${operation}`);
+    }
+  }
+
   async init() {
+    if (this.readOnly) {
+      return this;
+    }
     await Promise.all([
       fs.mkdir(this.canonicalDir, { recursive: true }),
       fs.mkdir(this.auditDir, { recursive: true }),
@@ -85,6 +100,7 @@ export class JsonlStore {
       fs.mkdir(this.stateDir, { recursive: true }),
       fs.mkdir(this.modelsDir, { recursive: true }),
       fs.mkdir(this.modelArtifactsDir, { recursive: true }),
+      fs.mkdir(this.modelBundlesDir, { recursive: true }),
       fs.mkdir(this.publishedDir, { recursive: true }),
     ]);
     const repairs = [
@@ -130,7 +146,7 @@ export class JsonlStore {
   }
 
   async #ensureFileRepaired(filePath) {
-    if (this.#repairedFiles.has(filePath)) return;
+    if (this.readOnly || this.#repairedFiles.has(filePath)) return;
     const result = await repairJsonlTail(filePath, {
       backupDir: this.corruptTailsDir,
       logger: this.logger,
@@ -139,7 +155,40 @@ export class JsonlStore {
     this.#repairedFiles.add(filePath);
   }
 
+  async #openReadStreamRange(filePath) {
+    if (this.readOnly) {
+      const inspection = await inspectJsonlTail(filePath);
+      if (!inspection.exists) return null;
+      if (inspection.truncatedBytes > 0) {
+        this.logger?.warn?.(
+          `[jsonl-store:readOnly] Ignoring ${inspection.truncatedBytes} incomplete trailing byte(s) in ${filePath}`,
+        );
+      }
+      if (inspection.validBytes === 0) return { empty: true, stream: null };
+      return {
+        empty: false,
+        stream: createReadStream(filePath, {
+          encoding: "utf8",
+          start: 0,
+          end: inspection.validBytes - 1,
+        }),
+      };
+    }
+    await this.#ensureFileRepaired(filePath);
+    try {
+      await fs.access(filePath);
+    } catch (error) {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    }
+    return {
+      empty: false,
+      stream: createReadStream(filePath, { encoding: "utf8" }),
+    };
+  }
+
   async #writeJsonAtomically(target, value, { mode = null } = {}) {
+    this.#assertWritable("writeJsonAtomically");
     await fs.mkdir(path.dirname(target), { recursive: true });
     const temporary = `${target}.${process.pid}.${Date.now()}.tmp`;
     const content = `${JSON.stringify(value, null, 2)}\n`;
@@ -225,14 +274,9 @@ export class JsonlStore {
 
   async #scanFile(type, visit) {
     const filePath = this.recordPath(type);
-    await this.#ensureFileRepaired(filePath);
-    try {
-      await fs.access(filePath);
-    } catch (error) {
-      if (error.code === "ENOENT") return;
-      throw error;
-    }
-    const input = createReadStream(filePath, { encoding: "utf8" });
+    const opened = await this.#openReadStreamRange(filePath);
+    if (!opened || opened.empty) return;
+    const input = opened.stream;
     const lines = createInterface({ input, crlfDelay: Infinity });
     let lineNumber = 0;
     const tail = [];
@@ -276,19 +320,14 @@ export class JsonlStore {
     if (!loading) {
       loading = (async () => {
         const filePath = this.recordPath(type);
-        await this.#ensureFileRepaired(filePath);
-        try {
-          await fs.access(filePath);
-        } catch (error) {
-          if (error.code === "ENOENT") {
-            const empty = [];
-            this.#recordsCache.set(type, empty);
-            return empty;
-          }
-          throw error;
+        const opened = await this.#openReadStreamRange(filePath);
+        if (!opened || opened.empty) {
+          const empty = [];
+          this.#recordsCache.set(type, empty);
+          return empty;
         }
         const loaded = [];
-        const input = createReadStream(filePath, { encoding: "utf8" });
+        const input = opened.stream;
         const lines = createInterface({ input, crlfDelay: Infinity });
         let lineNumber = 0;
         try {
@@ -384,6 +423,7 @@ export class JsonlStore {
   }
 
   async appendOrReuseMany(records) {
+    this.#assertWritable("appendOrReuseMany");
     if (!Array.isArray(records)) throw new TypeError("Records must be an array");
     if (records.length === 0) return [];
     const type = records[0]?.record_type;
@@ -476,6 +516,7 @@ export class JsonlStore {
   }
 
   async append(record) {
+    this.#assertWritable("append");
     const operation = async () => {
       assertCanonicalRecord(record);
       if (!CANONICAL_RECORD_TYPES.includes(record.record_type)) {
@@ -526,6 +567,7 @@ export class JsonlStore {
   }
 
   async writeBlob(namespace, id, payload) {
+    this.#assertWritable("writeBlob");
     const safeNamespace = String(namespace).replace(/[^a-zA-Z0-9_-]/g, "_");
     const safeId = sha256(String(id));
     const directory = path.join(this.blobsDir, safeNamespace);
@@ -568,25 +610,31 @@ export class JsonlStore {
 
   async allAudit(type) {
     const filePath = this.auditPath(type);
-    await this.#ensureFileRepaired(filePath);
+    const opened = await this.#openReadStreamRange(filePath);
+    if (!opened || opened.empty) return [];
+    const loaded = [];
+    const input = opened.stream;
+    const lines = createInterface({ input, crlfDelay: Infinity });
+    let lineNumber = 0;
     try {
-      return (await fs.readFile(filePath, "utf8"))
-        .split("\n")
-        .filter(Boolean)
-        .map((line, index) => {
-          try {
-            return JSON.parse(line);
-          } catch (error) {
-            throw new Error(`${type}.jsonl:${index + 1}: ${error.message}`);
-          }
-        });
-    } catch (error) {
-      if (error.code === "ENOENT") return [];
-      throw error;
+      for await (const line of lines) {
+        lineNumber += 1;
+        if (!line) continue;
+        try {
+          loaded.push(JSON.parse(line));
+        } catch (error) {
+          throw new Error(`${type}.jsonl:${lineNumber}: ${error.message}`);
+        }
+      }
+    } finally {
+      lines.close();
+      input.destroy();
     }
+    return loaded;
   }
 
   async appendAudit(type, event) {
+    this.#assertWritable("appendAudit");
     const operation = async () => {
       const events = await this.allAudit(type);
       const identity = event.assertion_id ?? event.event_id;
@@ -669,15 +717,115 @@ export class JsonlStore {
     return path.join(this.modelsDir, "active-model.json");
   }
 
+  activeBundlePointerPath() {
+    return path.join(this.modelsDir, "active-bundle.json");
+  }
+
+  modelBundleDir(artifactHash) {
+    if (!/^[a-f0-9]{64}$/.test(String(artifactHash))) {
+      throw new TypeError("Model artifact_hash must be a lowercase SHA-256 digest");
+    }
+    return path.join(this.modelBundlesDir, artifactHash);
+  }
+
+  async readActiveBundlePointer() {
+    try {
+      const parsed = JSON.parse(
+        await fs.readFile(this.activeBundlePointerPath(), "utf8"),
+      );
+      if (
+        !parsed ||
+        typeof parsed !== "object" ||
+        !/^[a-f0-9]{64}$/.test(parsed.artifact_hash ?? "")
+      ) {
+        return null;
+      }
+      return parsed;
+    } catch (error) {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    }
+  }
+
+  async writeActiveBundlePointer(pointer) {
+    this.#assertWritable("writeActiveBundlePointer");
+    if (!/^[a-f0-9]{64}$/.test(String(pointer?.artifact_hash ?? ""))) {
+      throw new TypeError("Active bundle pointer requires a lowercase SHA-256 artifact_hash");
+    }
+    await this.#writeJsonAtomically(this.activeBundlePointerPath(), pointer);
+  }
+
+  async writeVersionedBundle(artifactHash, {
+    manifest = null,
+    model,
+    evaluationSummary = null,
+    calibrationProfiles = null,
+  }) {
+    this.#assertWritable("writeVersionedBundle");
+    const bundleDir = this.modelBundleDir(artifactHash);
+    await fs.mkdir(bundleDir, { recursive: true });
+    await this.#writeJsonAtomically(path.join(bundleDir, "model.json"), model);
+    if (evaluationSummary !== null) {
+      await this.#writeJsonAtomically(
+        path.join(bundleDir, "evaluation-summary.json"),
+        evaluationSummary,
+      );
+    }
+    if (calibrationProfiles !== null) {
+      await this.#writeJsonAtomically(
+        path.join(bundleDir, "calibration-profiles.json"),
+        calibrationProfiles,
+      );
+    }
+    if (manifest !== null) {
+      await this.#writeJsonAtomically(path.join(bundleDir, "manifest.json"), manifest);
+    }
+    return bundleDir;
+  }
+
+  async readVersionedBundleFile(artifactHash, fileName, fallback = null) {
+    const bundleDir = this.modelBundleDir(artifactHash);
+    try {
+      return JSON.parse(await fs.readFile(path.join(bundleDir, fileName), "utf8"));
+    } catch (error) {
+      if (error.code === "ENOENT") return fallback;
+      throw error;
+    }
+  }
+
   async readActiveModel(options = {}) {
+    const pointer = await this.readActiveBundlePointer().catch(() => null);
+    if (pointer?.artifact_hash) {
+      try {
+        const bundled = await this.readVersionedBundleFile(
+          pointer.artifact_hash,
+          "model.json",
+          null,
+        );
+        if (bundled) return assertStoredModelArtifact(bundled);
+      } catch (error) {
+        if (!(options?.invalidAsNull && error.code === "INVALID_MODEL_ARTIFACT")) {
+          throw error;
+        }
+        return null;
+      }
+    }
     return this.readModel("active-model", options);
   }
 
-  async writeActiveModel(model) {
+  async writeActiveModel(model, { keepBundlePointer = false } = {}) {
+    this.#assertWritable("writeActiveModel");
     await this.writeModel("active-model", model);
+    if (!keepBundlePointer) {
+      const existingPointer = await this.readActiveBundlePointer().catch(() => null);
+      if (existingPointer && existingPointer.artifact_hash !== model?.artifact_hash) {
+        await fs.rm(this.activeBundlePointerPath(), { force: true });
+      }
+    }
   }
 
   async writeModelArtifact(artifactHash, model) {
+    this.#assertWritable("writeModelArtifact");
     if (!/^[a-f0-9]{64}$/.test(String(artifactHash))) {
       throw new TypeError("Model artifact_hash must be a lowercase SHA-256 digest");
     }
@@ -717,6 +865,7 @@ export class JsonlStore {
   }
 
   async writeModel(name, model) {
+    this.#assertWritable("writeModel");
     await fs.mkdir(this.modelArtifactsDir, { recursive: true });
     if (model?.artifact_hash) {
       if (!/^[a-f0-9]{64}$/.test(model.artifact_hash)) {

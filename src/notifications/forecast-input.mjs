@@ -201,23 +201,29 @@ function normalizedState(value) {
   let previous = null;
   for (const input of value.inputs) {
     assertInput(input);
-    if (previous !== null && input.sequence !== previous + 1) {
-      throw new TypeError("Stored notification forecast inputs are not contiguous");
+    if (previous !== null && input.sequence <= previous) {
+      throw new TypeError("Stored notification forecast inputs are not strictly ordered");
     }
     previous = input.sequence;
   }
   const tail = value.inputs.at(-1)?.sequence ?? 0;
-  if (value.inputs.length > 0 && tail !== value.next_sequence - 1) {
-    throw new TypeError("Stored notification forecast input tail is inconsistent");
+  if (value.inputs.length > 0 && tail > value.next_sequence - 1) {
+    throw new TypeError("Stored notification forecast input tail exceeds next_sequence");
   }
-  if (
-    value.last_input_id !== null &&
-    value.inputs.length > 0 &&
-    value.inputs.at(-1)?.input_id !== value.last_input_id
-  ) {
-    throw new TypeError("Stored notification forecast input identity is inconsistent");
+  const aligned = structuredClone(value);
+  if (aligned.inputs.length > 0) {
+    const lastInput = aligned.inputs.at(-1);
+    if (tail === aligned.next_sequence - 1) {
+      if (aligned.last_input_id !== null && lastInput.input_id !== aligned.last_input_id) {
+        throw new TypeError("Stored notification forecast input identity is inconsistent");
+      }
+    } else {
+      // Tail line was truncated by crash repair; keep monotonic next_sequence
+      // and align last_input_id to the last complete persisted record.
+      aligned.last_input_id = lastInput.input_id;
+    }
   }
-  return structuredClone(value);
+  return aligned;
 }
 
 function resetError(reason, cursor) {
@@ -288,15 +294,27 @@ export function createForecastInputStream(store, {
   }
 
   async function readPublishedFiles() {
-    if (!repairedOnce && backupDir) {
+    if (!repairedOnce && backupDir && !store?.readOnly) {
       await repairJsonlTail(jsonlPath, { backupDir });
       repairedOnce = true;
     }
     let inputs = [];
     try {
       const raw = await fs.readFile(jsonlPath, "utf8");
-      inputs = raw
-        .split("\n")
+      const hasTrailingNewline = raw.endsWith("\n");
+      const lines = raw.split("\n");
+      if (!hasTrailingNewline && lines.length > 0) {
+        const tailFragment = lines.pop();
+        if (tailFragment && tailFragment.trim().length > 0) {
+          try {
+            JSON.parse(tailFragment);
+            lines.push(tailFragment);
+          } catch {
+            // Incomplete trailing line without newline; ignore in memory.
+          }
+        }
+      }
+      inputs = lines
         .filter((line) => line.trim().length > 0)
         .map((line) => JSON.parse(line));
     } catch (error) {
@@ -511,11 +529,11 @@ export function createForecastInputProjector({
 
   async function runProject({ snapshot = null, emittedAt = new Date() } = {}) {
     const emitted = iso(emittedAt, "forecast input projection time");
+    const outcomeRevisionGate = await stream.currentOutcomeRevisionGate();
     const usable = usableForecastSnapshot(snapshot, emitted);
     if (!usable) {
       return { inserted: false, reason: "forecast_not_eligible" };
     }
-    const outcomeRevisionGate = await stream.currentOutcomeRevisionGate();
     const latestKnownAt = outcomeRevisionGate.latest_known_at;
     if (
       latestKnownAt !== null &&
@@ -569,6 +587,7 @@ export function createForecastInputProjector({
 }
 
 export {
+  assertInput as assertForecastInput,
   DEFAULT_RETAINED_INPUTS as DEFAULT_FORECAST_INPUT_RETENTION,
   INPUT_SCHEMA_VERSION as FORECAST_INPUT_SCHEMA_VERSION,
   META_SCHEMA_VERSION as FORECAST_INPUT_META_SCHEMA_VERSION,

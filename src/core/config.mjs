@@ -194,18 +194,11 @@ function validateSemanticAssistance(config) {
       "extractor.semantic_assistance must use the supported bounded fail-closed policy",
     );
   }
-  if (
-    policy.enabled &&
-    (typeof policy.token_file !== "string" || policy.token_file.trim().length === 0)
-  ) {
-    throw new TypeError(
-      "Enabled extractor semantic assistance requires a token_file",
-    );
-  }
   policy.base_url = baseUrl.toString().replace(/\/$/, "");
   policy.model = policy.model.trim();
   if (typeof policy.token_file === "string") {
-    policy.token_file = path.resolve(root, policy.token_file);
+    const trimmed = policy.token_file.trim();
+    policy.token_file = trimmed.length > 0 ? path.resolve(root, trimmed) : null;
   }
 }
 
@@ -464,24 +457,51 @@ function validatePublicationRuntime(config) {
   }
 }
 
+function semanticProvidersForHash(providers) {
+  if (!providers || typeof providers !== "object") return providers;
+  const normalized = {};
+  for (const [name, provider] of Object.entries(providers)) {
+    if (!provider || typeof provider !== "object" || Array.isArray(provider)) {
+      normalized[name] = provider;
+      continue;
+    }
+    const {
+      token_file: _tokenFile,
+      request_timeout_ms: _requestTimeoutMs,
+      max_response_bytes: _maxResponseBytes,
+      max_retries: _maxRetries,
+      verification_concurrency: _verificationConcurrency,
+      ...rest
+    } = provider;
+    if (name === "x_search_gateway" || name === "x") {
+      const { base_url: _baseUrl, ...semanticProvider } = rest;
+      normalized[name] = semanticProvider;
+    } else {
+      normalized[name] = rest;
+    }
+  }
+  return normalized;
+}
+
 function semanticConfigHash(config) {
   const {
     runtime: _runtime,
     config_hash: _configHash,
     ...semanticConfig
   } = config;
-  const semanticAssistance = semanticConfig.extractor?.semantic_assistance;
+  const {
+    token_file: _semanticTokenFile,
+    base_url: _semanticBaseUrl,
+    request_timeout_ms: _semanticTimeoutMs,
+    maximum_output_bytes: _semanticMaxOutputBytes,
+    ...semanticAssistance
+  } = semanticConfig.extractor?.semantic_assistance ?? {};
   return hashLabel({
     ...semanticConfig,
+    providers: semanticProvidersForHash(semanticConfig.providers),
     extractor: {
       ...semanticConfig.extractor,
-      semantic_assistance: {
-        ...semanticAssistance,
-        token_file: semanticAssistance?.enabled === true &&
-          semanticAssistance.token_file
-          ? "configured-file"
-          : null,
-      },
+      semantic_assistance: semanticAssistance,
     },
   });
 }
@@ -524,16 +544,24 @@ export async function loadConfig({ configPath = process.env.RESET_CONFIG, overri
     config.providers.x_search_gateway.base_url;
   config.providers.x_search_gateway.upstream_provider = process.env.X_SEARCH_GATEWAY_PROVIDER ??
     config.providers.x_search_gateway.upstream_provider;
-  config.providers.x_search_gateway.token_file = process.env.X_SEARCH_GATEWAY_TOKEN_FILE ??
+  const gatewayTokenFile = process.env.X_SEARCH_GATEWAY_TOKEN_FILE ??
     config.providers.x_search_gateway.token_file;
+  config.providers.x_search_gateway.token_file =
+    typeof gatewayTokenFile === "string" && gatewayTokenFile.trim().length > 0
+      ? gatewayTokenFile.trim()
+      : null;
   if (process.env.RSSHUB_X_ENABLED !== undefined) {
     config.providers.rsshub_x_timeline.enabled =
       process.env.RSSHUB_X_ENABLED === "true";
   }
   config.providers.rsshub_x_timeline.base_url = process.env.RSSHUB_BASE_URL ??
     config.providers.rsshub_x_timeline.base_url;
-  config.providers.x.token_file = process.env.X_BEARER_TOKEN_FILE ??
+  const xTokenFile = process.env.X_BEARER_TOKEN_FILE ??
     config.providers.x.token_file;
+  config.providers.x.token_file =
+    typeof xTokenFile === "string" && xTokenFile.trim().length > 0
+      ? xTokenFile.trim()
+      : null;
   if (process.env.RESET_SEMANTIC_ASSISTANCE_ENABLED !== undefined) {
     config.extractor.semantic_assistance.enabled =
       process.env.RESET_SEMANTIC_ASSISTANCE_ENABLED === "true";

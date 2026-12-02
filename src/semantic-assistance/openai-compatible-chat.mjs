@@ -85,6 +85,9 @@ function jsonObjectFromContent(content) {
 }
 
 async function readTokenFile(tokenFile, { readFile, stat }) {
+  if (typeof tokenFile !== "string" || tokenFile.trim().length === 0) {
+    throw new TypeError("Enabled extractor semantic assistance requires a token_file");
+  }
   let metadata;
   try {
     metadata = await stat(tokenFile);

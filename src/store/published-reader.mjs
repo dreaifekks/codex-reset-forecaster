@@ -62,8 +62,21 @@ function createStatCachedFile(filePath, parser, { keepLastGood = true } = {}) {
 }
 
 function parseJsonlSafe(raw) {
+  const hasTrailingNewline = raw.endsWith("\n");
+  const lines = raw.split("\n");
+  if (!hasTrailingNewline && lines.length > 0) {
+    const tail = lines.pop();
+    if (tail && tail.trim().length > 0 && !tail.includes("\0")) {
+      try {
+        JSON.parse(tail);
+        lines.push(tail);
+      } catch {
+        // Ignore incomplete trailing line without newline until collector repairs disk.
+      }
+    }
+  }
   const records = [];
-  for (const line of raw.split("\n")) {
+  for (const line of lines) {
     const trimmed = line.trim();
     if (!trimmed) continue;
     records.push(JSON.parse(trimmed));
@@ -88,12 +101,39 @@ function forecastInputResetError(reason, cursor) {
   return error;
 }
 
+function parseCalibrationProfilesJson(raw) {
+  const parsed = JSON.parse(raw);
+  if (parsed?.schema_version !== CALIBRATION_PROFILES_SCHEMA_VERSION) {
+    throw new TypeError("Unsupported calibration-profiles schema version");
+  }
+  const byHorizon = new Map();
+  if (Array.isArray(parsed.profiles)) {
+    for (const entry of parsed.profiles) {
+      const horizon = Number(entry?.horizon_hours ?? entry?.profile?.horizon_hours);
+      if (Number.isInteger(horizon) && entry?.profile) {
+        byHorizon.set(horizon, entry.profile);
+      }
+    }
+  } else if (parsed.horizons && typeof parsed.horizons === "object") {
+    for (const [key, profile] of Object.entries(parsed.horizons)) {
+      const horizon = Number(key);
+      if (Number.isInteger(horizon) && profile && typeof profile === "object") {
+        byHorizon.set(horizon, profile);
+      }
+    }
+  }
+  return { raw: parsed, byHorizon };
+}
+
 /**
  * Strictly read-only, fs.stat-cached reader over <data_dir>/published/
+ * (and versioned read-only model bundles under <data_dir>/models/bundles/<hash>/)
  * for forecaster-web. Zero JsonlStore, zero writes, zero canonical scans.
  */
 export function createPublishedReader(dataDir) {
-  const publishedDir = path.join(path.resolve(dataDir), "published");
+  const resolvedDataDir = path.resolve(dataDir);
+  const publishedDir = path.join(resolvedDataDir, "published");
+  const modelBundlesDir = path.join(resolvedDataDir, "models", "bundles");
 
   const servingSnapshotCache = createStatCachedFile(
     path.join(publishedDir, "serving-snapshot.json"),
@@ -103,31 +143,38 @@ export function createPublishedReader(dataDir) {
 
   const calibrationProfilesCache = createStatCachedFile(
     path.join(publishedDir, "calibration-profiles.json"),
-    (raw) => {
-      const parsed = JSON.parse(raw);
-      if (parsed?.schema_version !== CALIBRATION_PROFILES_SCHEMA_VERSION) {
-        throw new TypeError("Unsupported calibration-profiles schema version");
-      }
-      const byHorizon = new Map();
-      if (Array.isArray(parsed.profiles)) {
-        for (const entry of parsed.profiles) {
-          const horizon = Number(entry?.horizon_hours ?? entry?.profile?.horizon_hours);
-          if (Number.isInteger(horizon) && entry?.profile) {
-            byHorizon.set(horizon, entry.profile);
-          }
-        }
-      } else if (parsed.horizons && typeof parsed.horizons === "object") {
-        for (const [key, profile] of Object.entries(parsed.horizons)) {
-          const horizon = Number(key);
-          if (Number.isInteger(horizon) && profile && typeof profile === "object") {
-            byHorizon.set(horizon, profile);
-          }
-        }
-      }
-      return { raw: parsed, byHorizon };
-    },
+    parseCalibrationProfilesJson,
     { keepLastGood: true },
   );
+
+  const bundleCalibrationCaches = new Map();
+  function getBundleCalibrationCache(artifactHash) {
+    let cache = bundleCalibrationCaches.get(artifactHash);
+    if (!cache) {
+      cache = createStatCachedFile(
+        path.join(modelBundlesDir, artifactHash, "calibration-profiles.json"),
+        parseCalibrationProfilesJson,
+        { keepLastGood: true },
+      );
+      bundleCalibrationCaches.set(artifactHash, cache);
+      while (bundleCalibrationCaches.size > 4) {
+        bundleCalibrationCaches.delete(bundleCalibrationCaches.keys().next().value);
+      }
+    }
+    return cache;
+  }
+
+  async function readMatchedCalibrationProfiles() {
+    const snapshot = await servingSnapshotCache.read();
+    const expectedHash = snapshot?.active_model_artifact_hash ??
+      snapshot?.prediction?.data?.model?.artifact_hash ??
+      null;
+    if (expectedHash && /^[a-f0-9]{64}$/.test(expectedHash)) {
+      const bundled = await getBundleCalibrationCache(expectedHash).read().catch(() => null);
+      if (bundled) return bundled;
+    }
+    return calibrationProfilesCache.read();
+  }
 
   const evaluationSummaryCache = createStatCachedFile(
     path.join(publishedDir, "evaluation-summary.json"),
@@ -173,7 +220,7 @@ export function createPublishedReader(dataDir) {
   const calibrationProvider = {
     async get(horizonValue) {
       const horizonHours = parseProbabilityProfileHorizon(horizonValue);
-      const data = await calibrationProfilesCache.read();
+      const data = await readMatchedCalibrationProfiles();
       const profile = data?.byHorizon?.get(horizonHours) ?? null;
       if (!profile) {
         const error = new Error(
@@ -185,7 +232,7 @@ export function createPublishedReader(dataDir) {
       return profile;
     },
     async readAll() {
-      return calibrationProfilesCache.read();
+      return readMatchedCalibrationProfiles();
     },
   };
 

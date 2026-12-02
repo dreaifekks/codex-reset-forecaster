@@ -124,7 +124,36 @@ function usableForecastSnapshot(snapshot, emittedAt) {
   return { prediction, readiness };
 }
 
-function authorityKey(report) {
+function parseRefKey(value) {
+  if (typeof value !== "string") return null;
+  const atIndex = value.lastIndexOf("@");
+  if (atIndex <= 0) return null;
+  const recordId = value.slice(0, atIndex);
+  const revision = Number(value.slice(atIndex + 1));
+  if (!recordId || !Number.isInteger(revision) || revision < 1) return null;
+  return { record_id: recordId, revision };
+}
+
+function authorityEvidenceRoot(signal) {
+  return signal?.data?.provenance?.independence_group_id ??
+    signal?.data?.provenance?.root_evidence_id ??
+    null;
+}
+
+function authoritySubstantiveFingerprint(evidenceRoot, phase, assertedRange) {
+  if (!evidenceRoot || !assertedRange) return null;
+  const digest = hashLabel({
+    evidence_root: evidenceRoot,
+    phase: phase ?? null,
+    asserted_time_range: {
+      start: assertedRange.start ?? null,
+      end: assertedRange.end ?? null,
+    },
+  }).slice("sha256:".length, "sha256:".length + 24);
+  return `root:${evidenceRoot}:${digest}`;
+}
+
+function authorityDescriptor(report, signal = null) {
   const authority = report?.authority_conditioning;
   if (
     authority?.applied !== true ||
@@ -132,7 +161,22 @@ function authorityKey(report) {
     !authority.asserted_time_range ||
     !Number.isFinite(Date.parse(authority.asserted_time_range.end))
   ) return null;
-  return refKey(authority.signal_ref);
+  const signalRefKey = refKey(authority.signal_ref);
+  const evidenceRoot = authorityEvidenceRoot(signal);
+  const substantiveKey = authoritySubstantiveFingerprint(
+    evidenceRoot,
+    authority.phase ?? null,
+    authority.asserted_time_range,
+  );
+  return {
+    signalRefKey,
+    evidenceRoot,
+    substantiveKey,
+    entityKey: substantiveKey
+      ? `authority_window:${substantiveKey}`
+      : `authority_signal:${signalRefKey}`,
+    tagKey: evidenceRoot ?? authority.signal_ref.record_id,
+  };
 }
 
 function initialState({
@@ -140,10 +184,12 @@ function initialState({
   policyHash,
   outcomeItems,
   report,
+  authorityDesc,
   probability,
   openThreshold,
 }) {
-  const authority = authorityKey(report);
+  const authorityRef = authorityDesc?.signalRefKey ?? null;
+  const authorityFingerprint = authorityDesc?.substantiveKey ?? null;
   return {
     schema_version: STATE_SCHEMA_VERSION,
     initialized_at: emittedAt,
@@ -164,8 +210,9 @@ function initialState({
         };
       })(),
     ])),
-    seen_authority_signal_refs: authority ? [authority] : [],
-    active_authority_signal_ref: authority,
+    seen_authority_signal_refs: authorityRef ? [authorityRef] : [],
+    seen_authority_fingerprints: authorityFingerprint ? [authorityFingerprint] : [],
+    active_authority_signal_ref: authorityRef,
     probability_watch: probability === null ? null : {
       active: probability >= openThreshold,
       episode_id: null,
@@ -233,6 +280,7 @@ export function createPublicationProjector({
   publicBaseUrl = config.runtime.public_base_url,
   ledger = createPublicationLedger(store),
   loadOutcomes = () => loadOutcomePublicationProjection(store, config),
+  resolveSignal = null,
 } = {}) {
   const policy = config.runtime.publication;
   const policyDescriptor = {
@@ -240,6 +288,69 @@ export function createPublicationProjector({
     hash: hashLabel(policy),
   };
   let projectionTail = Promise.resolve();
+  const signalLookupCache = new Map();
+
+  async function lookupSignal(ref) {
+    const key = refKey(ref);
+    if (!key) return null;
+    if (signalLookupCache.has(key)) return signalLookupCache.get(key);
+    let signal = null;
+    if (typeof resolveSignal === "function") {
+      signal = await resolveSignal(ref);
+    } else if (typeof store?.allByRefs === "function") {
+      signal = (await store.allByRefs("normalized_signal", [ref]))[0] ?? null;
+    }
+    if (signal) {
+      signalLookupCache.set(key, signal);
+      while (signalLookupCache.size > 512) {
+        signalLookupCache.delete(signalLookupCache.keys().next().value);
+      }
+    }
+    return signal;
+  }
+
+  async function resolveReportAuthority(report) {
+    const signalRef = report?.authority_conditioning?.applied === true
+      ? report.authority_conditioning.signal_ref
+      : null;
+    const signal = signalRef ? await lookupSignal(signalRef) : null;
+    return authorityDescriptor(report, signal);
+  }
+
+  async function hasSeenAuthority(state, authorityDesc) {
+    if (!authorityDesc) return true;
+    if (state.seen_authority_signal_refs.includes(authorityDesc.signalRefKey)) {
+      return true;
+    }
+    const seenFingerprints = Array.isArray(state.seen_authority_fingerprints)
+      ? state.seen_authority_fingerprints
+      : [];
+    if (
+      authorityDesc.substantiveKey &&
+      seenFingerprints.includes(authorityDesc.substantiveKey)
+    ) {
+      return true;
+    }
+    if (!authorityDesc.substantiveKey) return false;
+    // Check prior seen_authority_signal_refs (e.g. migrated from v1 or prior extractor
+    // version) to avoid resending when the same evidence root is re-extracted with a
+    // new normalized_signal ID and identical phase + asserted_time_range.
+    for (const priorKey of state.seen_authority_signal_refs) {
+      const priorRef = parseRefKey(priorKey);
+      if (!priorRef) continue;
+      const priorSignal = await lookupSignal(priorRef);
+      if (!priorSignal) continue;
+      const priorFingerprint = authoritySubstantiveFingerprint(
+        authorityEvidenceRoot(priorSignal),
+        priorSignal.data?.claim?.phase ?? null,
+        priorSignal.data?.claim?.asserted_time_range ?? null,
+      );
+      if (priorFingerprint === authorityDesc.substantiveKey) {
+        return true;
+      }
+    }
+    return false;
+  }
 
   async function runProject({
     snapshot = null,
@@ -253,6 +364,7 @@ export function createPublicationProjector({
     const report = usable
       ? forecastReport(usable.prediction, usable.readiness, publicBaseUrl)
       : null;
+    const authorityDesc = await resolveReportAuthority(report);
     const probability = report?.probabilities?.next_4h ?? null;
     const latestOutcomeKnownAt = outcomeItems.reduce((latest, item) => {
       const candidate = item.outcome?.data?.known_at ?? null;
@@ -276,6 +388,7 @@ export function createPublicationProjector({
         policyHash: policyDescriptor.hash,
         outcomeItems,
         report,
+        authorityDesc,
         probability,
         openThreshold: policy.probability_alert.open_threshold,
       });
@@ -288,6 +401,9 @@ export function createPublicationProjector({
       !Array.isArray(state.seen_authority_signal_refs)
     ) {
       throw new Error("Stored publication projection state is invalid");
+    }
+    if (!Array.isArray(state.seen_authority_fingerprints)) {
+      state.seen_authority_fingerprints = [];
     }
 
     const pending = [];
@@ -457,44 +573,56 @@ export function createPublicationProjector({
       };
     }
 
-    const authority = authorityKey(report);
     const forecastIncludesLatestOutcomes = latestOutcomeKnownAt === null ||
       Date.parse(report?.knowledge_cutoff) >=
         Date.parse(latestOutcomeKnownAt);
     if (
       usable &&
       forecastIncludesLatestOutcomes &&
-      authority &&
-      Date.parse(report.authority_conditioning.asserted_time_range.end) > Date.parse(emitted) &&
-      !state.seen_authority_signal_refs.includes(authority)
+      authorityDesc &&
+      Date.parse(report.authority_conditioning.asserted_time_range.end) > Date.parse(emitted)
     ) {
-      const notification = authorityNotification(report);
-      const candidate = publicationEvent({
-        eventType: "forecast.authority_window.opened.v1",
-        entityKey: `authority_signal:${authority}`,
-        topic: "authority",
-        emittedAt: emitted,
-        expiresAt: earliestTimestamp(
-          report.authority_conditioning.asserted_time_range.end,
-          addMilliseconds(
-            emitted,
-            policy.authority_max_delivery_delay_hours * 3_600_000,
+      const alreadySeen = await hasSeenAuthority(state, authorityDesc);
+      if (!alreadySeen) {
+        const notification = authorityNotification(report, {
+          tagKey: authorityDesc.tagKey,
+        });
+        const candidate = publicationEvent({
+          eventType: "forecast.authority_window.opened.v1",
+          entityKey: authorityDesc.entityKey,
+          topic: "authority",
+          emittedAt: emitted,
+          expiresAt: earliestTimestamp(
+            report.authority_conditioning.asserted_time_range.end,
+            addMilliseconds(
+              emitted,
+              policy.authority_max_delivery_delay_hours * 3_600_000,
+            ),
           ),
-        ),
-        policy: policyDescriptor,
-        source: {
-          prediction_ref: report.prediction_ref,
-          signal_ref: report.authority_conditioning.signal_ref,
-        },
-        report: { forecast: report },
-        notification,
-      });
-      const appended = await ledger.append(candidate);
-      if (appended.inserted) pending.push(appended.event);
-      state.seen_authority_signal_refs.push(authority);
-      state.seen_authority_signal_refs = state.seen_authority_signal_refs.slice(-256);
+          policy: policyDescriptor,
+          source: {
+            prediction_ref: report.prediction_ref,
+            signal_ref: report.authority_conditioning.signal_ref,
+          },
+          report: { forecast: report },
+          notification,
+        });
+        const appended = await ledger.append(candidate);
+        if (appended.inserted) pending.push(appended.event);
+      }
+      if (!state.seen_authority_signal_refs.includes(authorityDesc.signalRefKey)) {
+        state.seen_authority_signal_refs.push(authorityDesc.signalRefKey);
+        state.seen_authority_signal_refs = state.seen_authority_signal_refs.slice(-256);
+      }
+      if (
+        authorityDesc.substantiveKey &&
+        !state.seen_authority_fingerprints.includes(authorityDesc.substantiveKey)
+      ) {
+        state.seen_authority_fingerprints.push(authorityDesc.substantiveKey);
+        state.seen_authority_fingerprints = state.seen_authority_fingerprints.slice(-256);
+      }
     }
-    state.active_authority_signal_ref = authority;
+    state.active_authority_signal_ref = authorityDesc?.signalRefKey ?? null;
 
     const minimumRank = STAGE_RANK.get(policy.probability_alert.minimum_stage);
     const stageRank = STAGE_RANK.get(report?.serving_stage) ?? 0;

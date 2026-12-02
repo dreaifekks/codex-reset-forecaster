@@ -1,5 +1,4 @@
 import {
-  adequateCoverageIntervals,
   coverageAssertions,
   normalizeCoverageIntervals,
   verifiedCoverageAssertionRevisions,
@@ -22,7 +21,7 @@ import {
   normalizeCoverageWaitingSummary,
 } from "../core/coverage-waiting.mjs";
 import { FEATURE_NAMES } from "../model/features.mjs";
-import { modelContractHash } from "../model/contract.mjs";
+import { evaluationContractHash, modelContractHash } from "../model/contract.mjs";
 import {
   assertPortableModel,
   isPortableModel,
@@ -156,6 +155,13 @@ export function assessOfflineEvaluationCompatibility(
     reasons.push("model_contract_hash_mismatch");
   }
   if (
+    evaluationSummary.provenance?.evaluation_contract_hash &&
+    evaluationSummary.provenance.evaluation_contract_hash !==
+      evaluationContractHash(config)
+  ) {
+    reasons.push("evaluation_contract_hash_mismatch");
+  }
+  if (
     activeModel?.artifact_hash &&
     evaluationSummary.model?.artifact_hash !== activeModel.artifact_hash
   ) {
@@ -240,10 +246,11 @@ export async function buildCollectorReadiness(store, config, {
     assertionRevisions,
     (assertion) => assertion.assertion_id,
   );
-  const coverage = await adequateCoverageIntervals(
-    store,
-    config.model.outcome_coverage_providers,
-    { config },
+  const coverage = normalizeCoverageIntervals(
+    verifiedLatestAssertions.filter((assertion) =>
+      assertion.adequacy === "negative_label_eligible" &&
+      assertion.revoked !== true
+    ),
   );
   const observations = latestRevisions(observationRevisions);
   const currentOutcomes = latestRevisions(outcomes);

@@ -40,6 +40,7 @@ export function startScheduler({
   afterRun = null,
   afterState = null,
   heartbeatIntervalMs = 30_000,
+  keepAlive = true,
 }) {
   const modelLoader = createActiveModelLoader(store);
   let timer = null;
@@ -104,7 +105,7 @@ export function startScheduler({
     timer = setTimeout(() => {
       void triggerExecute();
     }, waitMs);
-    timer.unref?.();
+    if (!keepAlive) timer.unref?.();
   }
 
   function triggerExecute() {
@@ -200,7 +201,7 @@ export function startScheduler({
     heartbeatTimer = setInterval(() => {
       void writeHeartbeat();
     }, heartbeatIntervalMs);
-    heartbeatTimer.unref?.();
+    if (!keepAlive) heartbeatTimer.unref?.();
     void writeHeartbeat();
   }
 

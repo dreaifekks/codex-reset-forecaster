@@ -18,11 +18,9 @@ import {
 } from "../providers/raw.mjs";
 import { RSSHUB_X_QUARANTINE_MEDIA_TYPE } from "../providers/rsshub-x-provider.mjs";
 import {
-  adequateCoverageIntervals,
-  coverageAssertions,
+  normalizeCoverageIntervals,
   verifiedCoverageAssertionRevisions,
 } from "./coverage.mjs";
-import { coverageAssertionRevisions } from "../model/coverage-as-of.mjs";
 import { selectCurrentRelevantSignals } from "./signal-selection.mjs";
 import { impactEpisodeContract } from "./impact-episodes.mjs";
 import {
@@ -87,45 +85,124 @@ const TIMELINE_PROVIDER_RANK = new Map([
   ["historical_monitor", 1],
 ]);
 
+async function statStampOrNull(filePath) {
+  try {
+    const stats = await fs.stat(filePath);
+    return `${stats.ino}:${stats.size}:${stats.mtimeMs}`;
+  } catch (error) {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  }
+}
+
+function latestCoverageByAssertionId(revisions) {
+  const latest = new Map();
+  for (const assertion of revisions) {
+    if (!assertion?.assertion_id) continue;
+    const previous = latest.get(assertion.assertion_id);
+    if (!previous || assertion.revision > previous.revision) {
+      latest.set(assertion.assertion_id, assertion);
+    }
+  }
+  return [...latest.values()];
+}
+
+async function readActiveModelAndBundle(store) {
+  const pointer = typeof store.readActiveBundlePointer === "function"
+    ? await store.readActiveBundlePointer().catch(() => null)
+    : null;
+  if (pointer?.artifact_hash && typeof store.readVersionedBundleFile === "function") {
+    const model = await store.readActiveModel();
+    const evaluationSummary = await store.readVersionedBundleFile(
+      pointer.artifact_hash,
+      "evaluation-summary.json",
+      null,
+    );
+    return {
+      model,
+      evaluationSummary,
+      fromBundle: true,
+    };
+  }
+  const model = await store.readActiveModel();
+  return {
+    model,
+    evaluationSummary: null,
+    fromBundle: false,
+  };
+}
+
 /**
- * fs.stat-cached hot-reloader for <data_dir>/models/active-model.json.
- * Swapping active-model.json via `batch publish-model` takes effect on the
- * next collector tick without restarting the process.
+ * fs.stat-cached hot-reloader for <data_dir>/models/active-bundle.json
+ * and <data_dir>/models/active-model.json.
+ * Swapping the active bundle via `batch publish-model` atomically loads the
+ * matched model + evaluation summary on the next collector tick without restart.
  */
 export function createActiveModelLoader(store) {
   let lastStamp = null;
   let cachedModel = null;
+  let cachedEvaluationSummary = null;
+  let cachedFromBundle = false;
   let cachedError = null;
 
   async function load() {
-    const filePath = store.activeModelPath();
-    let stats;
-    try {
-      stats = await fs.stat(filePath);
-    } catch (error) {
-      if (error.code === "ENOENT") {
-        lastStamp = null;
-        cachedModel = null;
-        cachedError = null;
-        return { model: null, error: null, reloaded: false };
-      }
-      throw error;
-    }
-    const stamp = `${stats.ino}:${stats.size}:${stats.mtimeMs}`;
-    if (stamp === lastStamp) {
-      return { model: cachedModel, error: cachedError, reloaded: false };
-    }
-    try {
-      const model = await store.readActiveModel();
-      lastStamp = stamp;
-      cachedModel = model;
+    const [bundleStamp, activeStamp] = await Promise.all([
+      typeof store.activeBundlePointerPath === "function"
+        ? statStampOrNull(store.activeBundlePointerPath())
+        : Promise.resolve(null),
+      statStampOrNull(store.activeModelPath()),
+    ]);
+    if (!bundleStamp && !activeStamp) {
+      lastStamp = null;
+      cachedModel = null;
+      cachedEvaluationSummary = null;
+      cachedFromBundle = false;
       cachedError = null;
-      return { model, error: null, reloaded: true };
+      return {
+        model: null,
+        evaluationSummary: null,
+        fromBundle: false,
+        error: null,
+        reloaded: false,
+      };
+    }
+    const stamp = `${bundleStamp ?? "none"}|${activeStamp ?? "none"}`;
+    if (stamp === lastStamp) {
+      return {
+        model: cachedModel,
+        evaluationSummary: cachedEvaluationSummary,
+        fromBundle: cachedFromBundle,
+        error: cachedError,
+        reloaded: false,
+      };
+    }
+    try {
+      const loaded = await readActiveModelAndBundle(store);
+      lastStamp = stamp;
+      cachedModel = loaded.model;
+      cachedEvaluationSummary = loaded.evaluationSummary;
+      cachedFromBundle = loaded.fromBundle;
+      cachedError = null;
+      return {
+        model: loaded.model,
+        evaluationSummary: loaded.evaluationSummary,
+        fromBundle: loaded.fromBundle,
+        error: null,
+        reloaded: true,
+      };
     } catch (error) {
       lastStamp = stamp;
       cachedModel = null;
+      cachedEvaluationSummary = null;
+      cachedFromBundle = false;
       cachedError = error;
-      return { model: null, error, reloaded: true };
+      return {
+        model: null,
+        evaluationSummary: null,
+        fromBundle: false,
+        error,
+        reloaded: true,
+      };
     }
   }
 
@@ -814,11 +891,9 @@ export async function collectAndProject(store, config, {
       outcomes,
       observations,
       impactEpisodes,
-      assertions,
-      verifiedAssertions,
       coverageRevisions,
       providerStates,
-      evaluationSummary,
+      publishedEvaluationSummary,
       loadedModel,
     ] = await Promise.all([
       store.all("normalized_signal", { latestOnly: false }),
@@ -827,13 +902,7 @@ export async function collectAndProject(store, config, {
       config.impact_tracking?.enabled === true
         ? store.all("impact_episode")
         : Promise.resolve([]),
-      coverageAssertions(store, config.model.outcome_coverage_providers),
       verifiedCoverageAssertionRevisions(
-        store,
-        config.model.outcome_coverage_providers,
-        { config },
-      ),
-      coverageAssertionRevisions(
         store,
         config.model.outcome_coverage_providers,
         { config },
@@ -842,14 +911,23 @@ export async function collectAndProject(store, config, {
       store.readPublishedJson("evaluation-summary", null),
       modelLoader
         ? modelLoader.load()
-        : store.readActiveModel()
-            .then((model) => ({ model, error: null, reloaded: true }))
-            .catch((error) => ({ model: null, error, reloaded: false })),
+        : readActiveModelAndBundle(store)
+            .then((loaded) => ({ ...loaded, error: null, reloaded: true }))
+            .catch((error) => ({
+              model: null,
+              evaluationSummary: null,
+              fromBundle: false,
+              error,
+              reloaded: false,
+            })),
     ]);
 
     modelReloaded = loadedModel.reloaded === true;
     const activeModel = loadedModel.model;
     const activeModelError = loadedModel.error;
+    const evaluationSummary = loadedModel.fromBundle
+      ? loadedModel.evaluationSummary
+      : publishedEvaluationSummary;
     const modelCompat = activeModelError
       ? { compatible: false, reason: activeModelError.message }
       : assessActiveModelCompatibility(activeModel, config);
@@ -860,10 +938,12 @@ export async function collectAndProject(store, config, {
       collection,
       knowledgeCutoff,
     );
-    const adequateCoverage = await adequateCoverageIntervals(
-      store,
-      config.model.outcome_coverage_providers,
-      { config },
+    const latestAssertions = latestCoverageByAssertionId(coverageRevisions);
+    const adequateCoverage = normalizeCoverageIntervals(
+      latestAssertions.filter((assertion) =>
+        assertion.adequacy === "negative_label_eligible" &&
+        assertion.revoked !== true
+      ),
     );
 
     let prediction = previousSnapshot?.prediction ?? null;
@@ -876,6 +956,10 @@ export async function collectAndProject(store, config, {
         knowledgeCutoff,
         horizonStart,
         clock: currentTime,
+        signals,
+        outcomes,
+        observations,
+        coverageAssertionRecords: coverageRevisions,
         enforceGuard: config.model.live_forecast_promotion_guard?.enabled === true,
         assessGuard: assessPromotionGuard,
       });
@@ -926,8 +1010,8 @@ export async function collectAndProject(store, config, {
       observations,
       signals,
       outcomes,
-      assertions,
-      verifiedAssertions,
+      assertions: latestAssertions,
+      verifiedAssertions: coverageRevisions,
     });
 
     const outcomeProjection = projectLatestOutcomeEligibility({
@@ -977,6 +1061,8 @@ export async function collectAndProject(store, config, {
       serving_config_hash: snapshotConfig.serving_config_hash,
       config: snapshotConfig,
       materialized_at: finishedAt.toISOString(),
+      active_model_artifact_hash:
+        prediction?.data?.model?.artifact_hash ?? activeModel?.artifact_hash ?? null,
       runtime_watermark: runtimeWatermark(runtimeState),
       prediction_ref: predictionReference(prediction),
       prediction_hash: prediction ? hashLabel(prediction) : null,
@@ -996,11 +1082,15 @@ export async function collectAndProject(store, config, {
     let notificationResult = null;
     let forecastInputResult = null;
     if (projectNotifications) {
+      const signalsByRef = new Map(
+        signals.map((signal) => [exactRecordKey(signal), signal]),
+      );
       const pubProjector = publicationProjector ?? createPublicationProjector({
         store,
         config,
         ledger: createPublicationLedger(store),
         loadOutcomes: async () => outcomeProjection,
+        resolveSignal: (ref) => signalsByRef.get(exactRecordKey(ref)) ?? null,
       });
       const inputProjector = forecastInputProjector ?? createForecastInputProjector({
         store,
