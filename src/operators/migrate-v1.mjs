@@ -11,6 +11,7 @@ import { DeliveryStore } from "../store/delivery-store.mjs";
 import {
   assertPortableModel,
   buildPortableRidgeModel,
+  computePortableModelHash,
   isPortableModel,
   OFFLINE_EVALUATION_SUMMARY_SCHEMA_VERSION,
 } from "../model/portable-model.mjs";
@@ -201,15 +202,64 @@ async function directorySizeBytes(rootDir) {
   return total;
 }
 
+const LEGACY_V1_TZDATA_VERSIONS = [
+  "2024a", "2024b", "2025a", "2025b", "2025c",
+  "2026a", "2026b", "2026c", "2026d", "2027a", "unknown",
+];
+
+function findMatchingV1Contract(config, candidate) {
+  const currentModelHash = modelContractHash(config);
+  const currentEvalHash = evaluationContractHash(config);
+  if (candidate?.model_contract_hash === currentModelHash) {
+    return {
+      modelContractHash: currentModelHash,
+      evaluationContractHash: currentEvalHash,
+      migratedFromLegacyTzdata: null,
+    };
+  }
+  if (config.timezone_database_version === "utc") {
+    const tzCandidates = new Set();
+    if (
+      typeof candidate?.timezone_database_version === "string" &&
+      candidate.timezone_database_version.trim().length > 0
+    ) {
+      tzCandidates.add(candidate.timezone_database_version.trim());
+    }
+    if (process.versions.tz) {
+      tzCandidates.add(`tzdata-${process.versions.tz}`);
+    }
+    for (const version of LEGACY_V1_TZDATA_VERSIONS) {
+      tzCandidates.add(`tzdata-${version}`);
+    }
+    for (const tzVersion of tzCandidates) {
+      const legacyConfig = { ...config, timezone_database_version: tzVersion };
+      const legacyModelHash = modelContractHash(legacyConfig);
+      if (candidate?.model_contract_hash === legacyModelHash) {
+        return {
+          modelContractHash: legacyModelHash,
+          evaluationContractHash: evaluationContractHash(legacyConfig),
+          migratedFromLegacyTzdata: tzVersion,
+        };
+      }
+    }
+  }
+  return {
+    modelContractHash: currentModelHash,
+    evaluationContractHash: currentEvalHash,
+    migratedFromLegacyTzdata: null,
+  };
+}
+
 function validateAndConvertV1Model(candidate, { validationStatus, config }) {
   const expectedContractHash = modelContractHash(config);
   const expectedEvalContractHash = evaluationContractHash(config);
+  const matchedContract = findMatchingV1Contract(config, candidate);
 
   if (isPortableModel(candidate)) {
     assertPortableModel(candidate, {
       featureNames: FEATURE_NAMES,
       featureSchemaVersion: config.feature_schema_version,
-      modelContractHash: expectedContractHash,
+      modelContractHash: matchedContract.modelContractHash,
       requireConverged: true,
     });
     if (validationStatus === "provisional") {
@@ -225,7 +275,20 @@ function validateAndConvertV1Model(candidate, { validationStatus, config }) {
         );
       }
     }
-    return { portable: candidate, sourceV1: candidate };
+    if (matchedContract.migratedFromLegacyTzdata) {
+      const rebased = structuredClone(candidate);
+      rebased.model_contract_hash = expectedContractHash;
+      rebased.evaluation_contract_hash = expectedEvalContractHash;
+      rebased.artifact_hash = computePortableModelHash(rebased);
+      assertPortableModel(rebased, {
+        featureNames: FEATURE_NAMES,
+        featureSchemaVersion: config.feature_schema_version,
+        modelContractHash: expectedContractHash,
+        requireConverged: true,
+      });
+      return { portable: rebased, sourceV1: candidate, matchedContract };
+    }
+    return { portable: candidate, sourceV1: candidate, matchedContract };
   }
 
   if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
@@ -241,7 +304,7 @@ function validateAndConvertV1Model(candidate, { validationStatus, config }) {
   assertModelCompatibility(candidate, {
     featureNames: FEATURE_NAMES,
     featureSchemaVersion: config.feature_schema_version,
-    modelContractHash: expectedContractHash,
+    modelContractHash: matchedContract.modelContractHash,
     requireConverged: true,
   });
   if (validationStatus === "provisional") {
@@ -260,9 +323,8 @@ function validateAndConvertV1Model(candidate, { validationStatus, config }) {
   const portable = buildPortableRidgeModel(candidate, {
     validationStatus,
     computeBackend: "migrated-v1",
-    modelContractHash: candidate.model_contract_hash,
-    evaluationContractHash:
-      candidate.evaluation_contract_hash ?? expectedEvalContractHash,
+    modelContractHash: expectedContractHash,
+    evaluationContractHash: expectedEvalContractHash,
     featureSchemaVersion: candidate.feature_schema_version,
   });
   assertPortableModel(portable, {
@@ -271,10 +333,17 @@ function validateAndConvertV1Model(candidate, { validationStatus, config }) {
     modelContractHash: expectedContractHash,
     requireConverged: true,
   });
-  return { portable, sourceV1: candidate };
+  return { portable, sourceV1: candidate, matchedContract };
 }
 
-function convertV1EvaluationSummary(v1Eval, activeModel, activeV1Model, config, nowIso) {
+function convertV1EvaluationSummary(
+  v1Eval,
+  activeModel,
+  activeV1Model,
+  config,
+  nowIso,
+  { matchedContract = null } = {},
+) {
   if (!v1Eval || typeof v1Eval !== "object" || Array.isArray(v1Eval)) {
     return { summary: null, reason: "evaluation_missing_or_invalid" };
   }
@@ -283,6 +352,10 @@ function convertV1EvaluationSummary(v1Eval, activeModel, activeV1Model, config, 
   }
   const expectedModelContract = modelContractHash(config);
   const expectedEvalContract = evaluationContractHash(config);
+  const sourceModelContract =
+    matchedContract?.modelContractHash ?? expectedModelContract;
+  const sourceEvalContract =
+    matchedContract?.evaluationContractHash ?? expectedEvalContract;
 
   if (v1Eval.schema_version === OFFLINE_EVALUATION_SUMMARY_SCHEMA_VERSION) {
     if (v1Eval.model?.artifact_hash !== activeModel.artifact_hash) {
@@ -314,10 +387,10 @@ function convertV1EvaluationSummary(v1Eval, activeModel, activeV1Model, config, 
   }
   const provenance = v1Eval.provenance ?? {};
   const candidate = v1Eval.candidate ?? {};
-  if (provenance.model_contract_hash !== expectedModelContract) {
+  if (provenance.model_contract_hash !== sourceModelContract) {
     return { summary: null, reason: "model_contract_hash_mismatch" };
   }
-  if (provenance.evaluation_contract_hash !== expectedEvalContract) {
+  if (provenance.evaluation_contract_hash !== sourceEvalContract) {
     return { summary: null, reason: "evaluation_contract_hash_mismatch" };
   }
   if (provenance.feature_schema_version !== config.feature_schema_version) {
@@ -328,7 +401,7 @@ function convertV1EvaluationSummary(v1Eval, activeModel, activeV1Model, config, 
     candidate.artifact_hash !== activeV1Model.artifact_hash ||
     (
       candidate.model_contract_hash !== undefined &&
-      candidate.model_contract_hash !== expectedModelContract
+      candidate.model_contract_hash !== sourceModelContract
     )
   ) {
     return { summary: null, reason: "evaluation_candidate_model_mismatch" };
@@ -371,7 +444,17 @@ function convertV1EvaluationSummary(v1Eval, activeModel, activeV1Model, config, 
         : [],
       provenance: {
         ...provenance,
+        model_contract_hash: expectedModelContract,
+        evaluation_contract_hash: expectedEvalContract,
         source_v1_model_artifact_hash: activeV1Model.artifact_hash,
+        ...(matchedContract?.migratedFromLegacyTzdata
+          ? {
+              source_v1_model_contract_hash: sourceModelContract,
+              source_v1_evaluation_contract_hash: sourceEvalContract,
+              source_v1_timezone_database_version:
+                matchedContract.migratedFromLegacyTzdata,
+            }
+          : {}),
         migrated_from_v1: true,
       },
       metrics: v1Eval.metrics,
@@ -758,6 +841,7 @@ export async function migrateV1ToV2({
   let activeModel = null;
   let activeV1Model = null;
   let activeModelSource = null;
+  let activeMatchedContract = null;
 
   for (const [fileName, validationStatus] of [
     ["champion.json", "validated"],
@@ -785,6 +869,7 @@ export async function migrateV1ToV2({
       activeModel = converted.portable;
       activeV1Model = converted.sourceV1;
       activeModelSource = fileName;
+      activeMatchedContract = converted.matchedContract;
       break;
     } catch (error) {
       report.skipped_models.push({
@@ -823,6 +908,7 @@ export async function migrateV1ToV2({
       activeV1Model,
       config,
       nowIso,
+      { matchedContract: activeMatchedContract },
     );
     if (result.summary) {
       convertedEval = result.summary;

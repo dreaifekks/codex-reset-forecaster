@@ -17,6 +17,7 @@ import {
   validateModelBundle,
 } from "../src/model/batch-publish.mjs";
 import { trainModelBundleFromDataset } from "../src/model/batch-train.mjs";
+import { evaluationContractHash, modelContractHash } from "../src/model/contract.mjs";
 import { exportTrainingBundle } from "../src/model/dataset-export.mjs";
 import {
   FEATURE_NAMES,
@@ -36,6 +37,8 @@ import {
   publicationDeliveryKey,
 } from "../src/notifications/ledger.mjs";
 import { createPublicationProjector } from "../src/notifications/projector.mjs";
+import { trainChallenger } from "../src/model/training.mjs";
+import { migrateV1ToV2 } from "../src/operators/migrate-v1.mjs";
 import {
   collectAndProject,
   createActiveModelLoader,
@@ -1838,4 +1841,188 @@ test("Round-2 Item 7: replacing a validated model compares Brier/ECE on shared o
     force: true,
   });
   assert.equal(resForcedDisjoint.published, true);
+});
+
+// ---------------------------------------------------------------------------
+// Cross-environment tzdata stability, RESET_HOST/RESET_PORT, & migrate-v1 legacy tzdata-* compat
+// ---------------------------------------------------------------------------
+test("tzdata cross-environment stability: default/system resolves to utc, RESET_HOST/RESET_PORT work, and migrate-v1 upgrades legacy tzdata-2026a models", async (t) => {
+  const defaultCfg = await loadConfig();
+  const legacySystemCfg = await loadConfig({
+    overrides: { timezone_database_version: "system" },
+  });
+  const customTzCfg = await loadConfig({
+    overrides: { timezone_database_version: "tzdata-custom-test" },
+  });
+  assert.equal(defaultCfg.timezone_database_version, "utc");
+  assert.equal(legacySystemCfg.timezone_database_version, "utc");
+  assert.equal(defaultCfg.config_hash, legacySystemCfg.config_hash);
+  assert.equal(modelContractHash(defaultCfg), modelContractHash(legacySystemCfg));
+  assert.equal(customTzCfg.timezone_database_version, "tzdata-custom-test");
+  assert.notEqual(defaultCfg.config_hash, customTzCfg.config_hash);
+  assert.notEqual(modelContractHash(defaultCfg), modelContractHash(customTzCfg));
+
+  // Verify RESET_HOST & RESET_PORT fallbacks and HOST/PORT precedence
+  const inspectBind = `
+    import { loadConfig } from "./src/core/config.mjs";
+    const c = await loadConfig();
+    console.log(JSON.stringify({ host: c.runtime.host, port: c.runtime.port }));
+  `;
+  const runBind = async (envOverrides) => {
+    const env = { ...process.env, ...envOverrides };
+    for (const [k, v] of Object.entries(envOverrides)) {
+      if (v === undefined) delete env[k];
+    }
+    const { stdout } = await execFileAsync(
+      "node",
+      ["--input-type=module", "-e", inspectBind],
+      { cwd: projectRoot, env },
+    );
+    return JSON.parse(stdout);
+  };
+  const viaResetEnv = await runBind({
+    HOST: undefined,
+    PORT: undefined,
+    RESET_HOST: "127.0.0.1",
+    RESET_PORT: "9876",
+  });
+  assert.deepEqual(viaResetEnv, { host: "127.0.0.1", port: 9876 });
+
+  const viaPrimaryEnv = await runBind({
+    HOST: "0.0.0.0",
+    PORT: "8788",
+    RESET_HOST: "127.0.0.1",
+    RESET_PORT: "9876",
+  });
+  assert.deepEqual(viaPrimaryEnv, { host: "0.0.0.0", port: 8788 });
+
+  // Verify migrate-v1 upgrades a v1 model trained under legacy container tzdata-2026a
+  // to clean current "utc" model_contract_hash and serves 200 OK via forecaster-web!
+  const workDir = await fs.mkdtemp(path.join(os.tmpdir(), "reset-tzdata-migrate-"));
+  t.after(() => fs.rm(workDir, { recursive: true, force: true }));
+  const seedDir = path.join(workDir, "seed");
+  const v1Dir = path.join(workDir, "v1");
+  const v2Dir = path.join(workDir, "v2");
+  const now = new Date("2026-07-22T18:00:00.000Z");
+
+  const sharedOverrides = {
+    providers: {
+      x: { enabled: true },
+      rsshub_x_timeline: { enabled: false },
+    },
+    runtime: {
+      data_dir: v2Dir,
+      provisional_bootstrap: { enabled: true, minimum_outcomes: 3 },
+      publication: { enabled: true },
+    },
+    model: {
+      max_iterations: 450,
+      minimum_outcomes: 3,
+      outcome_coverage_providers: ["x"],
+    },
+  };
+  const v1ContainerConfig = await loadConfig({
+    overrides: {
+      ...sharedOverrides,
+      timezone_database_version: "tzdata-2026a",
+    },
+  });
+  const v2HostConfig = await loadConfig({ overrides: sharedOverrides });
+  assert.equal(v2HostConfig.timezone_database_version, "utc");
+  assert.notEqual(
+    modelContractHash(v1ContainerConfig),
+    modelContractHash(v2HostConfig),
+  );
+
+  const seedStore = await new JsonlStore(seedDir).init();
+  await new FixtureProvider({
+    items: generateDemoHistory({ now, days: 42 }),
+    name: "x",
+    now: () => now,
+  }).collect(seedStore);
+  await processRecords(seedStore, v1ContainerConfig, { now });
+  const legacyTrained = await trainChallenger(seedStore, v1ContainerConfig, {
+    trainingCutoff: now,
+  });
+  assert.equal(
+    legacyTrained.model.model_contract_hash,
+    modelContractHash(v1ContainerConfig),
+  );
+
+  // Stage v1 layout with the tzdata-2026a challenger + matching walk-forward summary
+  await fs.mkdir(path.join(v1Dir, "records"), { recursive: true });
+  await fs.mkdir(path.join(v1Dir, "audit"), { recursive: true });
+  await fs.mkdir(path.join(v1Dir, "state"), { recursive: true });
+  await fs.mkdir(path.join(v1Dir, "models"), { recursive: true });
+  for (const type of ["raw_observation", "normalized_signal", "event_candidate", "impact_episode", "reset_outcome"]) {
+    try {
+      await fs.copyFile(seedStore.recordPath(type), path.join(v1Dir, "records", `${type}.jsonl`));
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+    }
+  }
+  await fs.copyFile(seedStore.auditPath("coverage_assertion"), path.join(v1Dir, "audit", "coverage_assertion.jsonl"));
+  await fs.cp(seedStore.blobsDir, path.join(v1Dir, "blobs"), { recursive: true });
+  await writeJson(path.join(v1Dir, "models", "challenger.json"), legacyTrained.model);
+  await writeJson(path.join(v1Dir, "state", "x-provider.json"), {
+    last_success_at: now.toISOString(),
+    last_error: null,
+  });
+  await writeJson(path.join(v1Dir, "state", "walk-forward-summary.json"), {
+    evaluation_version: "reset-evaluation/0.3.0",
+    generated_at: now.toISOString(),
+    evaluation_cutoff: now.toISOString(),
+    provenance: {
+      model_contract_hash: modelContractHash(v1ContainerConfig),
+      evaluation_contract_hash: evaluationContractHash(v1ContainerConfig),
+      feature_schema_version: v1ContainerConfig.feature_schema_version,
+    },
+    candidate: {
+      model_version: legacyTrained.model.model_version,
+      artifact_hash: legacyTrained.model.artifact_hash,
+      model_contract_hash: modelContractHash(v1ContainerConfig),
+    },
+    metrics: { evaluated_windows: 168, evaluated_events: 2, brier_score: 0.08 },
+    gate: { passed: false },
+    folds: [],
+    events: [],
+  });
+
+  const report = await migrateV1ToV2({
+    sourceDir: v1Dir,
+    targetDir: v2Dir,
+    config: v2HostConfig,
+    now,
+  });
+  assert.ok(report.active_model);
+  assert.equal(report.evaluation_summary_migrated, true);
+
+  const v2Store = await new JsonlStore(v2Dir).init();
+  const migratedModel = await v2Store.readActiveModel();
+  assert.equal(
+    migratedModel.model_contract_hash,
+    modelContractHash(v2HostConfig),
+  );
+  assert.equal(
+    migratedModel.evaluation_contract_hash,
+    evaluationContractHash(v2HostConfig),
+  );
+  const migratedEval = await v2Store.readPublishedJson("evaluation-summary");
+  assert.equal(migratedEval.model.model_contract_hash, modelContractHash(v2HostConfig));
+  assert.equal(
+    migratedEval.provenance.evaluation_contract_hash,
+    evaluationContractHash(v2HostConfig),
+  );
+  assert.equal(migratedEval.provenance.source_v1_timezone_database_version, "tzdata-2026a");
+
+  // forecaster-web serves 200 OK with clean utc host config
+  const server = http.createServer(createRequestHandler({
+    publishedReader: createPublishedReader(v2Dir),
+    config: v2HostConfig,
+    now: () => now,
+  }));
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const res = await fetch(`http://127.0.0.1:${server.address().port}/api/forecast/current`);
+  assert.equal(res.status, 200);
 });

@@ -1056,9 +1056,9 @@ h2 {
   visibility: hidden;
 }
 
-.status-popover:hover .status-tooltip,
-.status-popover:focus-within .status-tooltip,
-.status-popover.open .status-tooltip {
+.status-popover:not(.dismissed):hover .status-tooltip,
+.status-popover.open .status-tooltip,
+.status-popover > [aria-expanded="true"] + .status-tooltip {
   opacity: 1;
   transform: translateY(0);
   visibility: visible;

@@ -608,10 +608,10 @@ test("covered end-to-end pipeline passes the meaningful 80% gate and serves the 
   assert.match(appScript, /实时来源正常/);
   assert.match(appScript, /负标签按审计延迟成熟/);
   assert.doesNotMatch(appScript, /data_quality\?\.score/);
-  assert.match(page, /app\.js\?v=v08-1/);
+  assert.match(page, /app\.js\?v=v08-2/);
   assert.doesNotMatch(page, /lite-mode-notice/);
   assert.doesNotMatch(appScript, /lite_mode/);
-  assert.match(page, /styles\.css\?v=seo-i18n-1/);
+  assert.match(page, /styles\.css\?v=v08-2/);
   assert.match(
     page,
     /href="https:\/\/t\.me\/codex_reset_7day_bot"[\s\S]*?target="_blank"[\s\S]*?rel="noopener noreferrer"[\s\S]*?>Telegram Bot<\/a>/,
@@ -638,7 +638,10 @@ test("covered end-to-end pipeline passes the meaningful 80% gate and serves the 
   assert.doesNotMatch(`${mainHeading}\n${historyHeading}`, /repository-link/);
   assert.doesNotMatch(`${page}\n${accuracyPage}`, /repository-link-label|repository-url/);
   assert.doesNotMatch(`${page}\n${accuracyPage}\n${styles}`, /repository-strip/);
-  assert.match(accuracyPage, /styles\.css\?v=seo-i18n-1/);
+  assert.match(accuracyPage, /styles\.css\?v=v08-2/);
+  assert.match(appScript, /window\.addEventListener\(\s*"scroll"[\s\S]*?hideHeatTooltip\(\)[\s\S]*?passive:\s*true/);
+  assert.doesNotMatch(styles, /\.status-popover:focus-within\s+\.status-tooltip/);
+  assert.match(styles, /\.status-popover\s*>\s*\[aria-expanded="true"\]\s*\+\s*\.status-tooltip/);
   assert.match(styles, /\.header-brand-group\s*\{[\s\S]*?display:\s*flex;[\s\S]*?align-items:\s*center;/);
   assert.match(styles, /\.repository-link\s*\{[\s\S]*?width:\s*28px;[\s\S]*?height:\s*28px;/);
   assert.match(styles, /\.page-shell\s*\{[\s\S]*?padding:\s*44px 24px 40px;/);

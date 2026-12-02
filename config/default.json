@@ -3,7 +3,7 @@
   "taxonomy_version": "reset-taxonomy/0.3.1",
   "feature_schema_version": "reset-features/0.3.1",
   "deduplication_version": "reset-dedup/0.2.3",
-  "timezone_database_version": "system",
+  "timezone_database_version": "utc",
   "extractor": {
     "model": "deterministic-rules",
     "model_version": "0.3.4",

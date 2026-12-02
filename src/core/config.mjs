@@ -513,8 +513,8 @@ export async function loadConfig({ configPath = process.env.RESET_CONFIG, overri
   if (configPath) fileConfig = JSON.parse(await fs.readFile(path.resolve(configPath), "utf8"));
   const config = merge(merge(defaults, fileConfig), overrides);
   config.runtime.data_dir = path.resolve(root, process.env.RESET_DATA_DIR ?? config.runtime.data_dir);
-  config.runtime.host = process.env.HOST ?? config.runtime.host;
-  config.runtime.port = Number(process.env.PORT ?? config.runtime.port);
+  config.runtime.host = process.env.HOST ?? process.env.RESET_HOST ?? config.runtime.host;
+  config.runtime.port = Number(process.env.PORT ?? process.env.RESET_PORT ?? config.runtime.port);
   if (process.env.RESET_SCHEDULER_ENABLED !== undefined) {
     config.runtime.scheduler_enabled = process.env.RESET_SCHEDULER_ENABLED === "true";
   }
@@ -581,8 +581,8 @@ export async function loadConfig({ configPath = process.env.RESET_CONFIG, overri
   }
   config.providers.historical_monitor.base_url = process.env.HISTORICAL_MONITOR_URL ??
     config.providers.historical_monitor.base_url;
-  if (config.timezone_database_version === "system") {
-    config.timezone_database_version = `tzdata-${process.versions.tz ?? "unknown"}`;
+  if (!config.timezone_database_version || config.timezone_database_version === "system") {
+    config.timezone_database_version = "utc";
   }
   if (process.env.X_ENABLED !== undefined) {
     config.providers.x.enabled = process.env.X_ENABLED === "true";

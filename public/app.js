@@ -396,6 +396,13 @@ document.querySelector(".heatmap-scroll")?.addEventListener(
   },
   { passive: true },
 );
+window.addEventListener(
+  "scroll",
+  () => {
+    if (heatTooltipTrigger) hideHeatTooltip();
+  },
+  { passive: true },
+);
 
 function showHourlySlotDetail(slot, cumulativeProbability) {
   const detail = document.querySelector("#heat-detail");
@@ -1085,20 +1092,34 @@ function setStatus(kind, text) {
 const statusPopover = document.querySelector(".status-popover");
 const sourceStatus = document.querySelector("#source-status");
 
-function closeStatusTooltip() {
-  statusPopover?.classList.remove("open");
-  sourceStatus?.setAttribute("aria-expanded", "false");
+function setStatusTooltipOpen(open, { dismissed = false } = {}) {
+  statusPopover?.classList.toggle("open", open);
+  statusPopover?.classList.toggle("dismissed", dismissed);
+  sourceStatus?.setAttribute("aria-expanded", String(open));
+}
+
+function closeStatusTooltip({ dismissed = false } = {}) {
+  setStatusTooltipOpen(false, { dismissed });
 }
 
 sourceStatus?.addEventListener("click", () => {
   const open = !statusPopover.classList.contains("open");
-  statusPopover.classList.toggle("open", open);
-  sourceStatus.setAttribute("aria-expanded", String(open));
+  setStatusTooltipOpen(open, { dismissed: !open });
+});
+sourceStatus?.addEventListener("focus", () => {
+  if (!statusPopover?.classList.contains("dismissed")) {
+    setStatusTooltipOpen(true);
+  }
+});
+sourceStatus?.addEventListener("blur", () => {
+  closeStatusTooltip({ dismissed: false });
+});
+statusPopover?.addEventListener("mouseleave", () => {
+  statusPopover.classList.remove("dismissed");
 });
 sourceStatus?.addEventListener("keydown", (event) => {
   if (event.key !== "Escape") return;
-  closeStatusTooltip();
-  sourceStatus.focus();
+  closeStatusTooltip({ dismissed: true });
 });
 document.addEventListener("click", (event) => {
   if (!statusPopover?.contains(event.target)) closeStatusTooltip();

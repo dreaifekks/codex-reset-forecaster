@@ -1572,7 +1572,7 @@ test("core source roles and confirmation identities are not tied to the X adapte
     sourceRoleForIdentity(providerNeutral, "fixture_confirming_team"),
     "product_team_member",
   );
-  assert.match(providerNeutral.timezone_database_version, /^tzdata-/);
+  assert.equal(providerNeutral.timezone_database_version, "utc");
 });
 
 test("target and identity-role policy changes replay exact observations and exclude old signals", async (t) => {
