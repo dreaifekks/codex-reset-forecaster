@@ -1,19 +1,67 @@
 name: codex-reset-forecaster
 
 services:
-  reset-forecaster:
+  forecaster-web:
     build: .
     restart: unless-stopped
     user: "${RESET_UID:-1000}:${RESET_GID:-1000}"
     read_only: true
+    mem_limit: "${RESET_WEB_MEMORY_LIMIT:-256m}"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    command: ["node", "src/web-server.mjs"]
+    ports:
+      - "127.0.0.1:${RESET_HOST_PORT:-8799}:8787"
+    networks:
+      default:
+        aliases:
+          - forecaster-web
+          - reset-forecaster
+    environment:
+      RESET_CONFIG: "${RESET_CONFIG:-/app/config/default.json}"
+      RESET_DATA_DIR: "/data"
+      RESET_PUBLIC_BASE_URL: "${RESET_PUBLIC_BASE_URL:-https://codexreset.dreaife.tokyo}"
+      RESET_PUBLICATION_ENABLED: "${RESET_PUBLICATION_ENABLED:-false}"
+      WEB_PUSH_ENABLED: "${WEB_PUSH_ENABLED:-false}"
+      WEB_PUSH_VAPID_KEYS_FILE: "${WEB_PUSH_VAPID_KEYS_FILE:-/run/secrets/web-push-vapid.json}"
+      WEB_PUSH_VAPID_SUBJECT: "${WEB_PUSH_VAPID_SUBJECT:-}"
+      TRAFFIC_MONITOR_ENABLED: "${TRAFFIC_MONITOR_ENABLED:-true}"
+      FORECASTER_OPERATIONS_TOKEN_FILE: "${FORECASTER_OPERATIONS_TOKEN_FILE:-}"
+    volumes:
+      - reset-forecaster-data:/data
+      - ./config:/app/config:ro
+      - "${WEB_PUSH_VAPID_KEYS_FILE_HOST:-/dev/null}:/run/secrets/web-push-vapid.json:ro"
+      - "${FORECASTER_OPERATIONS_TOKEN_FILE_HOST:-/dev/null}:/run/secrets/forecaster-operations-token:ro"
+    healthcheck:
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8787/api/live').then(r=>{if(r.status!==200)process.exit(1)}).catch(()=>process.exit(1))"]
+    stop_grace_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+  forecaster-collector:
+    build: .
+    restart: unless-stopped
+    user: "${RESET_UID:-1000}:${RESET_GID:-1000}"
+    read_only: true
+    mem_limit: "${RESET_COLLECTOR_MEMORY_LIMIT:-512m}"
     cap_drop:
       - ALL
     security_opt:
       - no-new-privileges:true
     tmpfs:
       - /tmp:size=64m,mode=1777
-    ports:
-      - "127.0.0.1:${RESET_HOST_PORT:-8799}:8787"
+    command: ["node", "src/collector.mjs"]
     environment:
       X_BEARER_TOKEN_FILE: "${X_BEARER_TOKEN_FILE:-}"
       X_SEARCH_GATEWAY_ENABLED: "${X_SEARCH_GATEWAY_ENABLED:-false}"
@@ -28,15 +76,10 @@ services:
       HISTORICAL_MONITOR_ENABLED: "${HISTORICAL_MONITOR_ENABLED:-false}"
       HISTORICAL_MONITOR_URL: "${HISTORICAL_MONITOR_URL:-https://codex-resets.com/}"
       RESET_CONFIG: "${RESET_CONFIG:-/app/config/default.json}"
-      RESET_SCHEDULER_ENABLED: "${RESET_SCHEDULER_ENABLED:-true}"
+      RESET_DATA_DIR: "/data"
       RESET_RUN_ON_START: "${RESET_RUN_ON_START:-true}"
       RESET_PUBLIC_BASE_URL: "${RESET_PUBLIC_BASE_URL:-https://codexreset.dreaife.tokyo}"
       RESET_PUBLICATION_ENABLED: "${RESET_PUBLICATION_ENABLED:-false}"
-      WEB_PUSH_ENABLED: "${WEB_PUSH_ENABLED:-false}"
-      WEB_PUSH_VAPID_KEYS_FILE: "${WEB_PUSH_VAPID_KEYS_FILE:-/run/secrets/web-push-vapid.json}"
-      WEB_PUSH_VAPID_SUBJECT: "${WEB_PUSH_VAPID_SUBJECT:-}"
-      TRAFFIC_MONITOR_ENABLED: "${TRAFFIC_MONITOR_ENABLED:-true}"
-      FORECASTER_OPERATIONS_TOKEN_FILE: "${FORECASTER_OPERATIONS_TOKEN_FILE:-}"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
@@ -45,9 +88,13 @@ services:
       - "${X_BEARER_TOKEN_FILE_HOST:-/dev/null}:/run/secrets/x-bearer-token:ro"
       - "${X_SEARCH_GATEWAY_TOKEN_FILE_HOST:-/dev/null}:/run/secrets/x-search-gateway-token:ro"
       - "${RESET_SEMANTIC_ASSISTANCE_TOKEN_FILE_HOST:-/dev/null}:/run/secrets/semantic-assistance-token:ro"
-      - "${WEB_PUSH_VAPID_KEYS_FILE_HOST:-/dev/null}:/run/secrets/web-push-vapid.json:ro"
-      - "${FORECASTER_OPERATIONS_TOKEN_FILE_HOST:-/dev/null}:/run/secrets/forecaster-operations-token:ro"
-    stop_grace_period: 120s
+    healthcheck:
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+      test: ["CMD", "node", "src/collector-healthcheck.mjs"]
+    stop_grace_period: 60s
     logging:
       driver: json-file
       options:
@@ -71,7 +118,7 @@ services:
       TELEGRAM_BOT_TOKEN_FILE: "/run/secrets/telegram-bot-token"
       TELEGRAM_BOT_LOCALE: "zh-CN"
       TELEGRAM_BOT_API_BASE: "${TELEGRAM_BOT_API_BASE:-https://api.telegram.org}"
-      FORECASTER_API_BASE: "http://reset-forecaster:8787"
+      FORECASTER_API_BASE: "http://forecaster-web:8787"
       FORECASTER_PUBLIC_BASE_URL: "${RESET_PUBLIC_BASE_URL:-https://codexreset.dreaife.tokyo}"
       TELEGRAM_ADMIN_USER_IDS: "${TELEGRAM_ADMIN_USER_IDS:-}"
       TELEGRAM_BLOCKED_USER_IDS: "${TELEGRAM_BLOCKED_USER_IDS:-}"
@@ -87,7 +134,7 @@ services:
       TELEGRAM_DISPLAY_TIME_ZONE: "${TELEGRAM_DISPLAY_TIME_ZONE:-Asia/Tokyo}"
       TELEGRAM_BOT_DATA_DIR: "/bot-data"
     depends_on:
-      reset-forecaster:
+      forecaster-web:
         condition: service_healthy
     volumes:
       - reset-forecaster-bot-data:/bot-data
@@ -123,7 +170,7 @@ services:
       TELEGRAM_BOT_TOKEN_FILE: "/run/secrets/telegram-bot-token"
       TELEGRAM_BOT_LOCALE: "en"
       TELEGRAM_BOT_API_BASE: "${TELEGRAM_BOT_API_BASE:-https://api.telegram.org}"
-      FORECASTER_API_BASE: "http://reset-forecaster:8787"
+      FORECASTER_API_BASE: "http://forecaster-web:8787"
       FORECASTER_PUBLIC_BASE_URL: "${TELEGRAM_EN_PUBLIC_BASE_URL:-https://codexreset.dreaife.tokyo/en}"
       TELEGRAM_ADMIN_USER_IDS: "${TELEGRAM_EN_ADMIN_USER_IDS:-}"
       TELEGRAM_BLOCKED_USER_IDS: "${TELEGRAM_EN_BLOCKED_USER_IDS:-}"
@@ -139,7 +186,7 @@ services:
       TELEGRAM_DISPLAY_TIME_ZONE: "${TELEGRAM_EN_DISPLAY_TIME_ZONE:-Asia/Tokyo}"
       TELEGRAM_BOT_DATA_DIR: "/bot-data"
     depends_on:
-      reset-forecaster:
+      forecaster-web:
         condition: service_healthy
     volumes:
       - reset-forecaster-bot-en-data:/bot-data
@@ -161,7 +208,7 @@ services:
 volumes:
   reset-forecaster-data:
     external: true
-    name: "${RESET_DATA_VOLUME:-codex-reset-forecaster-data-v1}"
+    name: "${RESET_DATA_VOLUME:-codex-reset-forecaster-data-v2}"
   reset-forecaster-bot-data:
     name: "${TELEGRAM_BOT_DATA_VOLUME:-codex-reset-forecaster-bot-data-v1}"
   reset-forecaster-bot-en-data:

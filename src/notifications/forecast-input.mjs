@@ -1,12 +1,17 @@
+import fs from "node:fs/promises";
+import path from "node:path";
 import { normalizeNotificationOutcomeRevisionGate as normalizeOutcomeRevisionGate } from "./subscription-policy.mjs";
 import { hashLabel } from "../core/hash.mjs";
 import { loadOutcomePublicationProjection } from "../query/history-results.mjs";
 import { usableForecastSnapshot } from "./projector.mjs";
+import { repairJsonlTail } from "../store/jsonl-repair.mjs";
 
 const STATE_KEY = "notification-forecast-inputs";
 const STATE_SCHEMA_VERSION = "notification-forecast-input-stream/2";
+const META_SCHEMA_VERSION = "forecast-inputs-meta/1";
 const LEGACY_STATE_SCHEMA_VERSION = "notification-forecast-input-stream/1";
 const INPUT_SCHEMA_VERSION = "notification-forecast-input/2";
+const DEFAULT_RETAINED_INPUTS = 2016;
 const STREAMS_BY_STORE = new WeakMap();
 
 function iso(value, label) {
@@ -91,8 +96,6 @@ export function notificationOutcomeRevisionGate(items = []) {
   return {
     revision_token: `outcome_gate_${hashLabel(revisions).slice("sha256:".length)}`,
     latest_known_at: latestKnownAt,
-    // The shared transition still applies subscriber-relative timing before a
-    // changed eligible outcome is allowed to close an episode.
     closes_episode: revisions.some((item) => item.status === "eligible_confirmed"),
     current_outcomes: revisions,
   };
@@ -177,9 +180,6 @@ function emptyState() {
 function normalizedState(value) {
   if (value === null || value === undefined) return emptyState();
   if (value?.schema_version === LEGACY_STATE_SCHEMA_VERSION) {
-    // The first stream contract did not retain the projection clock. It is
-    // rebuildable delivery state, so reset it instead of fabricating emitted_at
-    // from the model's issued_at timestamp.
     return emptyState();
   }
   if (
@@ -207,11 +207,12 @@ function normalizedState(value) {
     previous = input.sequence;
   }
   const tail = value.inputs.at(-1)?.sequence ?? 0;
-  if (tail !== value.next_sequence - 1) {
+  if (value.inputs.length > 0 && tail !== value.next_sequence - 1) {
     throw new TypeError("Stored notification forecast input tail is inconsistent");
   }
   if (
     value.last_input_id !== null &&
+    value.inputs.length > 0 &&
     value.inputs.at(-1)?.input_id !== value.last_input_id
   ) {
     throw new TypeError("Stored notification forecast input identity is inconsistent");
@@ -227,22 +228,52 @@ function resetError(reason, cursor) {
   return error;
 }
 
+async function writeTextAtomic(filePath, content) {
+  await fs.mkdir(path.dirname(filePath), { recursive: true });
+  const tempPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
+  await fs.writeFile(tempPath, content, "utf8");
+  await fs.rename(tempPath, filePath);
+}
+
+/**
+ * Bounded rolling forecast input stream.
+ * - v2 layout: stores rolling JSONL entries in <data_dir>/published/forecast-inputs.jsonl
+ *   and metadata in <data_dir>/published/forecast-inputs-meta.json (with JSONL tail repair).
+ *   Appends in O(1) while count < retainedInputs; trims atomically via temp+rename when full.
+ * - Fallback: works against state-only mock stores in unit tests.
+ */
 export function createForecastInputStream(store, {
-  retainedInputs = 512,
+  retainedInputs = DEFAULT_RETAINED_INPUTS,
   clock = () => new Date(),
 } = {}) {
+  const usesPublishedFiles = typeof store?.publishedDir === "string";
   if (
-    typeof store?.readState !== "function" ||
-    typeof store?.writeState !== "function"
+    !usesPublishedFiles &&
+    (
+      typeof store?.readState !== "function" ||
+      typeof store?.writeState !== "function"
+    )
   ) {
-    throw new TypeError("Forecast input stream requires readState/writeState");
+    throw new TypeError("Forecast input stream requires a v2 store or readState/writeState");
   }
   if (!Number.isSafeInteger(retainedInputs) || retainedInputs < 32) {
     throw new TypeError("retainedInputs must be an integer of at least 32");
   }
   const existing = STREAMS_BY_STORE.get(store);
-  if (existing) return existing;
+  if (existing && existing.retainedInputs === retainedInputs) return existing;
+
+  const jsonlPath = usesPublishedFiles
+    ? path.join(store.publishedDir, "forecast-inputs.jsonl")
+    : null;
+  const metaPath = usesPublishedFiles
+    ? path.join(store.publishedDir, "forecast-inputs-meta.json")
+    : null;
+  const backupDir = usesPublishedFiles && store.corruptTailsDir
+    ? store.corruptTailsDir
+    : null;
+
   let operationTail = Promise.resolve();
+  let repairedOnce = false;
   let outcomeRevisionGateLoader = async () => ({
     revision_token: null,
     latest_known_at: null,
@@ -256,7 +287,85 @@ export function createForecastInputStream(store, {
     return result;
   }
 
+  async function readPublishedFiles() {
+    if (!repairedOnce && backupDir) {
+      await repairJsonlTail(jsonlPath, { backupDir });
+      repairedOnce = true;
+    }
+    let inputs = [];
+    try {
+      const raw = await fs.readFile(jsonlPath, "utf8");
+      inputs = raw
+        .split("\n")
+        .filter((line) => line.trim().length > 0)
+        .map((line) => JSON.parse(line));
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+    }
+    let meta = null;
+    try {
+      meta = JSON.parse(await fs.readFile(metaPath, "utf8"));
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+    }
+    if (!meta && inputs.length === 0) {
+      return emptyState();
+    }
+    const lastInput = inputs.at(-1) ?? null;
+    const nextSequence = Number.isSafeInteger(meta?.next_sequence) && meta.next_sequence >= 1
+      ? Math.max(meta.next_sequence, (lastInput?.sequence ?? 0) + 1)
+      : (lastInput?.sequence ?? 0) + 1;
+    const lastInputId = lastInput?.input_id ?? meta?.last_input_id ?? null;
+    const outcomeRevisionGate = meta?.outcome_revision_gate ??
+      lastInput?.outcome_revision_gate ??
+      emptyState().outcome_revision_gate;
+    return normalizedState({
+      schema_version: STATE_SCHEMA_VERSION,
+      next_sequence: nextSequence,
+      last_input_id: lastInputId,
+      inputs,
+      outcome_revision_gate: outcomeRevisionGate,
+    });
+  }
+
+  async function writePublishedMeta(state) {
+    await writeTextAtomic(
+      metaPath,
+      `${JSON.stringify({
+        schema_version: META_SCHEMA_VERSION,
+        next_sequence: state.next_sequence,
+        tail_sequence: state.next_sequence - 1,
+        floor_sequence: state.inputs[0]?.sequence ?? state.next_sequence,
+        retained_count: state.inputs.length,
+        retained_limit: retainedInputs,
+        last_input_id: state.last_input_id,
+        outcome_revision_gate: state.outcome_revision_gate,
+        updated_at: iso(clock(), "forecast inputs meta updated_at"),
+      }, null, 2)}\n`,
+    );
+  }
+
+  async function persistState(state, { appendedInput = null, trimmed = false } = {}) {
+    const validated = normalizedState(state);
+    if (!usesPublishedFiles) {
+      await store.writeState(STATE_KEY, validated);
+      return;
+    }
+    await fs.mkdir(path.dirname(jsonlPath), { recursive: true });
+    if (appendedInput && !trimmed) {
+      await fs.appendFile(jsonlPath, `${JSON.stringify(appendedInput)}\n`, "utf8");
+    } else if (trimmed || appendedInput) {
+      const content = validated.inputs.map((entry) => JSON.stringify(entry)).join("\n") +
+        (validated.inputs.length > 0 ? "\n" : "");
+      await writeTextAtomic(jsonlPath, content);
+    }
+    await writePublishedMeta(validated);
+  }
+
   async function read() {
+    if (usesPublishedFiles) {
+      return readPublishedFiles();
+    }
     return normalizedState(await store.readState(STATE_KEY, null));
   }
 
@@ -284,7 +393,7 @@ export function createForecastInputStream(store, {
           : observedAt,
     };
     state.outcome_revision_gate = effective;
-    await store.writeState(STATE_KEY, normalizedState(state));
+    await persistState(state);
     return effective;
   }
 
@@ -326,9 +435,9 @@ export function createForecastInputStream(store, {
     return enqueue(async () => {
       const state = await read();
       const outcomeRevisionGate = await resolveCurrentOutcomeRevisionGate(state);
-      const tail = state.next_sequence - 1;
+      const tailSeq = state.next_sequence - 1;
       const floor = state.inputs[0]?.sequence ?? state.next_sequence;
-      if (numericCursor > tail) throw resetError("ahead_of_tail", tail);
+      if (numericCursor > tailSeq) throw resetError("ahead_of_tail", tailSeq);
       if (numericCursor < floor - 1) throw resetError("retention_gap", floor - 1);
       const remaining = state.inputs.filter((input) => input.sequence > numericCursor);
       const inputs = remaining.slice(0, limit);
@@ -360,15 +469,18 @@ export function createForecastInputStream(store, {
       state.next_sequence += 1;
       state.last_input_id = input.input_id;
       state.inputs.push(input);
+      let trimmed = false;
       if (state.inputs.length > retainedInputs) {
         state.inputs.splice(0, state.inputs.length - retainedInputs);
+        trimmed = true;
       }
-      await store.writeState(STATE_KEY, normalizedState(state));
+      await persistState(state, { appendedInput: input, trimmed });
       return { inserted: true, input: structuredClone(input) };
     });
   }
 
   const stream = {
+    retainedInputs,
     all,
     getCursor,
     latest,
@@ -385,7 +497,11 @@ export function createForecastInputStream(store, {
 export function createForecastInputProjector({
   store,
   config,
-  stream = createForecastInputStream(store),
+  stream = createForecastInputStream(store, {
+    retainedInputs:
+      config?.runtime?.publication?.forecast_input_retention ??
+      DEFAULT_RETAINED_INPUTS,
+  }),
   loadOutcomes = () => loadOutcomePublicationProjection(store, config),
 } = {}) {
   let projectionTail = Promise.resolve();
@@ -453,7 +569,9 @@ export function createForecastInputProjector({
 }
 
 export {
+  DEFAULT_RETAINED_INPUTS as DEFAULT_FORECAST_INPUT_RETENTION,
   INPUT_SCHEMA_VERSION as FORECAST_INPUT_SCHEMA_VERSION,
+  META_SCHEMA_VERSION as FORECAST_INPUT_META_SCHEMA_VERSION,
   STATE_KEY as FORECAST_INPUT_STATE_KEY,
   STATE_SCHEMA_VERSION as FORECAST_INPUT_STATE_SCHEMA_VERSION,
 };

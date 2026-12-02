@@ -1,0 +1,296 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "training-bundle.schema.json",
+  "title": "Compute-Agnostic Training Bundle Manifest (training-bundle/1)",
+  "description": "Self-contained causal training dataset and walk-forward fold manifest exported from canonical records for offline training on any compute backend (local CPU, local GPU, Colab GPU/TPU).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "exported_at",
+    "knowledge_cutoff",
+    "evaluation_cutoff",
+    "config_hash",
+    "feature_schema_version",
+    "taxonomy_version",
+    "deduplication_version",
+    "extractor",
+    "feature_names",
+    "model_contract_hash",
+    "evaluation_contract_hash",
+    "evidence_mode",
+    "as_of_mode",
+    "coverage_as_of_mode",
+    "outcome_coverage_providers",
+    "model_hyperparameters",
+    "priors",
+    "feature_support_policy",
+    "authority_timing_policy",
+    "post_outcome_refractory_policy",
+    "walk_forward_policy",
+    "calibration_horizons",
+    "lineage",
+    "counts",
+    "files"
+  ],
+  "properties": {
+    "schema_version": { "const": "training-bundle/1" },
+    "exported_at": { "$ref": "#/$defs/utcTimestamp" },
+    "knowledge_cutoff": { "$ref": "#/$defs/utcTimestamp" },
+    "evaluation_cutoff": { "$ref": "#/$defs/utcTimestamp" },
+    "config_hash": { "$ref": "#/$defs/sha256Label" },
+    "feature_schema_version": { "type": "string", "minLength": 1 },
+    "taxonomy_version": { "type": "string", "minLength": 1 },
+    "deduplication_version": { "type": "string", "minLength": 1 },
+    "extractor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "model",
+        "model_version",
+        "prompt_version",
+        "topic_relevance_policy_version",
+        "semantic_policy_hash"
+      ],
+      "properties": {
+        "model": { "type": "string", "minLength": 1 },
+        "model_version": { "type": "string", "minLength": 1 },
+        "prompt_version": { "type": "string", "minLength": 1 },
+        "topic_relevance_policy_version": { "type": "string", "minLength": 1 },
+        "semantic_policy_hash": { "$ref": "#/$defs/sha256Label" }
+      }
+    },
+    "feature_names": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "model_contract_hash": { "$ref": "#/$defs/sha256Label" },
+    "evaluation_contract_hash": { "$ref": "#/$defs/sha256Label" },
+    "training_algorithm_signature": { "$ref": "#/$defs/sha256Label" },
+    "evidence_mode": {
+      "enum": ["historical_walk_forward", "archive_replay", "synthetic_replay"]
+    },
+    "as_of_mode": {
+      "enum": ["live", "archive_replay", "synthetic_replay"]
+    },
+    "coverage_as_of_mode": {
+      "enum": ["live", "archive_replay", "synthetic_replay"]
+    },
+    "outcome_coverage_providers": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "model_hyperparameters": {
+      "type": "object",
+      "required": [
+        "lambda",
+        "learning_rate",
+        "gradient_tolerance",
+        "objective_tolerance",
+        "hessian_step",
+        "standardized_feature_clip",
+        "max_iterations",
+        "minimum_outcomes",
+        "minimum_live_evaluation_windows",
+        "minimum_live_evaluation_events",
+        "calibrator"
+      ],
+      "properties": {
+        "lambda": { "type": "number", "exclusiveMinimum": 0 },
+        "learning_rate": { "type": "number", "exclusiveMinimum": 0 },
+        "gradient_tolerance": { "type": "number", "exclusiveMinimum": 0 },
+        "objective_tolerance": { "type": "number", "exclusiveMinimum": 0 },
+        "hessian_step": { "type": "number", "exclusiveMinimum": 0 },
+        "standardized_feature_clip": { "type": "number", "exclusiveMinimum": 0 },
+        "max_iterations": { "type": "integer", "minimum": 1 },
+        "minimum_outcomes": { "type": "integer", "minimum": 1 },
+        "minimum_live_evaluation_windows": { "type": "integer", "minimum": 1 },
+        "minimum_live_evaluation_events": { "type": "integer", "minimum": 1 },
+        "calibrator": { "type": "object" }
+      }
+    },
+    "priors": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["policy_version", "coefficient_priors"],
+      "properties": {
+        "policy_version": { "const": "raw-feature-logit-per-unit/1" },
+        "coefficient_priors": {
+          "type": "object",
+          "additionalProperties": { "type": "number" }
+        }
+      }
+    },
+    "feature_support_policy": { "type": "object" },
+    "authority_timing_policy": { "type": "object" },
+    "post_outcome_refractory_policy": { "type": "object" },
+    "walk_forward_policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "fold_length_hours",
+        "display_window_hours",
+        "top_window_hours_per_week",
+        "minimum_event_window_recall",
+        "require_brier_skill_above",
+        "maximum_expected_calibration_error",
+        "minimum_live_evaluation_windows",
+        "minimum_live_evaluation_events"
+      ],
+      "properties": {
+        "fold_length_hours": { "type": "integer", "minimum": 1 },
+        "display_window_hours": { "type": "integer", "minimum": 1 },
+        "top_window_hours_per_week": { "type": "integer", "minimum": 1 },
+        "minimum_event_window_recall": { "type": "number", "minimum": 0, "maximum": 1 },
+        "require_brier_skill_above": { "type": "number" },
+        "maximum_expected_calibration_error": { "type": "number", "minimum": 0, "maximum": 1 },
+        "minimum_live_evaluation_windows": { "type": "integer", "minimum": 1 },
+        "minimum_live_evaluation_events": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "calibration_horizons": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": { "type": "integer", "minimum": 1, "maximum": 168 }
+    },
+    "lineage": {
+      "type": "object",
+      "required": [
+        "training_outcome_snapshot_refs",
+        "training_outcome_snapshot_hash",
+        "training_coverage_assertion_refs",
+        "training_coverage_assertion_snapshot_hash"
+      ],
+      "properties": {
+        "training_outcome_snapshot_refs": { "type": "array" },
+        "training_outcome_snapshot_hash": { "$ref": "#/$defs/sha256Label" },
+        "training_coverage_assertion_refs": { "type": "array" },
+        "training_coverage_assertion_snapshot_hash": { "$ref": "#/$defs/sha256Label" }
+      }
+    },
+    "counts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "negative_examples",
+        "event_intervals",
+        "walk_forward_folds",
+        "rejected_folds"
+      ],
+      "properties": {
+        "negative_examples": { "type": "integer", "minimum": 0 },
+        "event_intervals": { "type": "integer", "minimum": 0 },
+        "walk_forward_folds": { "type": "integer", "minimum": 0 },
+        "rejected_folds": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "files": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["train_dataset", "walk_forward_folds"],
+      "properties": {
+        "train_dataset": { "type": "string", "minLength": 1 },
+        "walk_forward_folds": { "type": "string", "minLength": 1 },
+        "canonical_excerpt_outcomes": { "type": ["string", "null"] },
+        "canonical_excerpt_signals": { "type": ["string", "null"] }
+      }
+    }
+  },
+  "$defs": {
+    "utcTimestamp": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "Z$"
+    },
+    "sha256Label": {
+      "type": "string",
+      "pattern": "^sha256:[a-f0-9]{64}$"
+    },
+    "trainDataset": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "training_cutoff",
+        "feature_names",
+        "negative_examples",
+        "event_intervals",
+        "stats"
+      ],
+      "properties": {
+        "schema_version": { "const": "training-dataset/1" },
+        "training_cutoff": { "$ref": "#/$defs/utcTimestamp" },
+        "feature_names": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "negative_examples": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["slot", "row"],
+            "properties": {
+              "slot": { "type": "object" },
+              "row": { "type": "array", "items": { "type": "number" } }
+            }
+          }
+        },
+        "event_intervals": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["outcome_ref", "interval", "rows", "exposures"],
+            "properties": {
+              "outcome_ref": { "type": "object" },
+              "interval": { "type": "object" },
+              "rows": {
+                "type": "array",
+                "items": { "type": "array", "items": { "type": "number" } }
+              },
+              "exposures": {
+                "type": "array",
+                "items": { "type": "number", "minimum": 0, "maximum": 1 }
+              }
+            }
+          }
+        },
+        "stats": { "type": "object" }
+      }
+    },
+    "walkForwardFolds": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "evaluation_cutoff",
+        "fold_length_hours",
+        "display_window_hours",
+        "calibration_horizons",
+        "row_pool",
+        "folds",
+        "rejected_folds",
+        "fold_dispositions"
+      ],
+      "properties": {
+        "schema_version": { "const": "walk-forward-folds/1" },
+        "evaluation_cutoff": { "$ref": "#/$defs/utcTimestamp" },
+        "fold_length_hours": { "type": "integer", "minimum": 1 },
+        "display_window_hours": { "type": "integer", "minimum": 1 },
+        "calibration_horizons": {
+          "type": "array",
+          "items": { "type": "integer", "minimum": 1, "maximum": 168 }
+        },
+        "row_pool": {
+          "type": "array",
+          "items": { "type": "array", "items": { "type": "number" } }
+        },
+        "folds": { "type": "array" },
+        "rejected_folds": { "type": "array" },
+        "fold_dispositions": { "type": "array" }
+      }
+    }
+  }
+}

@@ -109,21 +109,29 @@
       "sample_sufficiency": 1,
       "independent_evidence_groups": 2
     },
-    "feature_snapshot_refs": [
-      { "record_id": "feat_example_008", "revision": 1 },
-      { "record_id": "feat_example_009", "revision": 1 },
-      { "record_id": "feat_example_010", "revision": 1 },
-      { "record_id": "feat_example_011", "revision": 1 }
-    ],
+    "feature_summary": {
+      "feature_schema_version": "reset-features/0.3.1",
+      "feature_vector_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "slot_count": 4,
+      "feature_count": 14,
+      "config_hash": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "extractor_semantic_policy_hash": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "source_record_count": 2,
+      "coverage_assertion_refs": [
+        { "assertion_id": "cov_example_001", "revision": 1 }
+      ]
+    },
     "model": {
       "family": "ridge_logistic_discrete_time_hazard",
+      "architecture": "ridge_logistic_hazard/1",
       "version": "reset-model/0.3.2-aaaaaaaaaaaa",
       "artifact_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "model_contract_hash": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
       "validation_status": "validated",
       "training_cutoff": "2026-07-20T00:00:00Z",
       "calibrator_version": "identity-hourly-hazard/1",
-      "training_data_hash": "sha256:example-training-data"
+      "training_data_hash": "sha256:example-training-data",
+      "compute_backend": "node-cpu"
     }
   }
 }

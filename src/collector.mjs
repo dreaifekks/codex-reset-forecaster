@@ -1,0 +1,65 @@
+import { loadConfig } from "./core/config.mjs";
+import { JsonlStore } from "./store/jsonl-store.mjs";
+import { collectAndProject } from "./pipeline/collect-and-project.mjs";
+import { startScheduler } from "./runtime/scheduler.mjs";
+
+function parseArgs(argv) {
+  const args = new Set(argv.slice(2));
+  return {
+    once: args.has("--once"),
+    noCollect: args.has("--no-collect"),
+  };
+}
+
+async function main() {
+  const options = parseArgs(process.argv);
+  const config = await loadConfig();
+  const store = new JsonlStore(config.runtime.data_dir);
+  await store.init();
+
+  if (options.once) {
+    const result = await collectAndProject(store, config, {
+      collect: !options.noCollect,
+      process: true,
+      projectNotifications: true,
+    });
+    console.log(JSON.stringify({
+      ok: true,
+      status: result.status,
+      prediction_id: result.forecast?.prediction?.record_id ?? null,
+      model_version: result.runtime_state?.last_model_version ?? null,
+      duration_ms: result.runtime_state?.last_run_duration_ms ?? null,
+    }, null, 2));
+    return;
+  }
+
+  const scheduler = startScheduler({
+    store,
+    config,
+    logger: console,
+  });
+
+  console.log(
+    `forecaster-collector started (data_dir=${config.runtime.data_dir}, ` +
+    `interval=${config.runtime.scheduler_interval_minutes}m, ` +
+    `run_on_start=${config.runtime.run_on_start})`,
+  );
+
+  let shuttingDown = false;
+  async function shutdown(signal) {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`forecaster-collector received ${signal}, shutting down...`);
+    scheduler.stop();
+    await scheduler.waitForIdle().catch(() => {});
+    process.exit(0);
+  }
+
+  process.on("SIGINT", () => void shutdown("SIGINT"));
+  process.on("SIGTERM", () => void shutdown("SIGTERM"));
+}
+
+main().catch((error) => {
+  console.error(error?.stack ?? error?.message ?? String(error));
+  process.exit(1);
+});

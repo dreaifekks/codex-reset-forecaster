@@ -1,11 +1,21 @@
-import { createRecord, producer, recordRef } from "../core/records.mjs";
+import { createRecord, producer } from "../core/records.mjs";
+import { assertCanonicalRecord } from "../core/validate-record.mjs";
 import {
   FORECAST_PRODUCER_NAME,
   FORECAST_PRODUCER_VERSION,
 } from "../core/prediction-contract.mjs";
 import { ceilHour, clamp, halfOpenRange } from "../core/time.mjs";
-import { FEATURE_NAMES, buildForecastFeatureSnapshots, dataQualityScore, featuresToArray } from "./features.mjs";
-import { assertModelCompatibility, predictHazard } from "./logistic-hazard.mjs";
+import {
+  FEATURE_NAMES,
+  buildInMemoryForecastFeatures,
+  dataQualityScore,
+} from "./features.mjs";
+import { assertModelCompatibility } from "./logistic-hazard.mjs";
+import {
+  assertPortableModel,
+  isPortableModel,
+  predictAnyModelHazard,
+} from "./portable-model.mjs";
 import { modelContractHash } from "./contract.mjs";
 import {
   conditionAuthorityTimingHazards,
@@ -14,6 +24,7 @@ import {
 import {
   conditionPostOutcomeRefractoryHazards,
 } from "./post-outcome-refractory.mjs";
+import { assessLiveForecastPromotionGuard } from "./live-forecast-guard.mjs";
 
 const MODEL_VALIDATION_STATUSES = new Set(["provisional", "validated"]);
 
@@ -58,24 +69,49 @@ export function deriveProbabilitySlots(hazardEntries, {
   };
 }
 
-export async function issueForecast(store, config, {
-  model = null,
-  validationStatus = "validated",
-  knowledgeCutoff = new Date(),
-  horizonStart = null,
-  clock = () => new Date(),
-  featureSnapshots = null,
-} = {}) {
-  if (!MODEL_VALIDATION_STATUSES.has(validationStatus)) {
-    throw new TypeError("Forecast model validation status must be provisional or validated");
+function assertCompatibleForecastModel(model, config) {
+  if (isPortableModel(model)) {
+    assertPortableModel(model, {
+      featureNames: FEATURE_NAMES,
+      featureSchemaVersion: config.feature_schema_version,
+      modelContractHash: modelContractHash(config),
+      requireConverged: true,
+    });
+    return;
   }
-  const champion = model ?? await store.readModel("champion");
-  if (!champion) throw new Error("No champion model is available; train and promote a model first");
-  assertModelCompatibility(champion, {
+  assertModelCompatibility(model, {
     featureNames: FEATURE_NAMES,
     featureSchemaVersion: config.feature_schema_version,
     modelContractHash: modelContractHash(config),
+    requireConverged: true,
   });
+}
+
+/**
+ * Millisecond-scale in-memory 168-slot forecast generation using the active
+ * portable model (ridge_logistic_hazard/1 or mlp_tabular_hazard/1).
+ * Never writes feature_snapshot.jsonl or prediction.jsonl.
+ */
+export async function generateInMemoryForecast(store, config, {
+  model = null,
+  validationStatus = null,
+  knowledgeCutoff = new Date(),
+  horizonStart = null,
+  clock = () => new Date(),
+  inMemoryFeatures = null,
+  enforceGuard = true,
+  assessGuard = assessLiveForecastPromotionGuard,
+} = {}) {
+  const activeModel = model ?? await store.readModel("active-model");
+  if (!activeModel) {
+    throw new Error("No active model is available at models/active-model.json");
+  }
+  assertCompatibleForecastModel(activeModel, config);
+  const resolvedValidationStatus =
+    validationStatus ?? activeModel.validation_status ?? "provisional";
+  if (!MODEL_VALIDATION_STATUSES.has(resolvedValidationStatus)) {
+    throw new TypeError("Forecast model validation status must be provisional or validated");
+  }
   const cutoff = new Date(knowledgeCutoff);
   if (Number.isNaN(cutoff.getTime())) throw new TypeError("Invalid forecast knowledge cutoff");
   let firstTarget = horizonStart === null ? ceilHour(cutoff) : new Date(horizonStart);
@@ -90,27 +126,15 @@ export async function issueForecast(store, config, {
   }
   if (issued.getTime() > firstTarget.getTime()) firstTarget = ceilHour(issued);
 
-  const existingPredictions = await store.all("prediction");
-  let snapshots = null;
+  let built = null;
   for (let attempt = 0; attempt < 4; attempt += 1) {
-    const existing = existingPredictions.find((prediction) =>
-    prediction.data.knowledge_cutoff === cutoff.toISOString() &&
-    prediction.data.model.version === champion.model_version &&
-    prediction.data.model.artifact_hash === champion.artifact_hash &&
-    prediction.data.model.validation_status === validationStatus &&
-    prediction.data.horizon.start === firstTarget.toISOString(),
-    );
-    if (existing) return { prediction: existing, inserted: false };
-    // Snapshots a caller already built for this cutoff stay valid until the
-    // horizon moves to the next hour.
-    snapshots = featureSnapshots?.[0].data.target.start === firstTarget.toISOString()
-      ? featureSnapshots
-      : (await buildForecastFeatureSnapshots(store, config, {
-        knowledgeCutoff: cutoff,
-        horizonStart: firstTarget,
-        horizonHours: 168,
-        createdAt: issued,
-      })).snapshots;
+    built = inMemoryFeatures?.slots?.[0]?.target?.start === firstTarget.toISOString()
+      ? inMemoryFeatures
+      : await buildInMemoryForecastFeatures(store, config, {
+          knowledgeCutoff: cutoff,
+          horizonStart: firstTarget,
+          horizonHours: 168,
+        });
     issued = new Date(clock());
     if (Number.isNaN(issued.getTime())) throw new TypeError("Forecast clock returned an invalid time");
     if (issued.getTime() < cutoff.getTime()) {
@@ -118,73 +142,93 @@ export async function issueForecast(store, config, {
     }
     if (issued.getTime() <= firstTarget.getTime()) break;
     firstTarget = ceilHour(issued);
-    snapshots = null;
+    built = null;
   }
-  if (!snapshots || issued.getTime() > firstTarget.getTime()) {
+  if (!built || issued.getTime() > firstTarget.getTime()) {
     throw new Error("Forecast computation repeatedly crossed its next hourly horizon boundary");
   }
-  const hazardEntries = snapshots.map((snapshot) => {
-    const prediction = predictHazard(champion, featuresToArray(snapshot.data.features));
+
+  let guardDecision = null;
+  if (enforceGuard && config.model?.live_forecast_promotion_guard?.enabled === true) {
+    guardDecision = await assessGuard({
+      candidate: activeModel,
+      previous: null,
+      snapshots: built.slots,
+      policy: config.model.live_forecast_promotion_guard,
+    });
+    if (!guardDecision.passed) {
+      return {
+        prediction: null,
+        blocked: true,
+        guard_decision: guardDecision,
+        feature_summary: built.featureSummary,
+      };
+    }
+  }
+
+  const hazardEntries = built.slots.map((slot) => {
+    const predicted = predictAnyModelHazard(activeModel, slot.row);
+    if (!Number.isFinite(predicted.probability) || predicted.probability < 0 || predicted.probability > 1) {
+      throw new Error(`Model produced invalid hazard at slot ${slot.slot_index}`);
+    }
     return {
-      start: snapshot.data.target.start,
-      end: snapshot.data.target.end,
-      hazard: prediction.probability,
-      interval80: prediction.interval80,
+      start: slot.target.start,
+      end: slot.target.end,
+      hazard: predicted.probability,
+      interval80: predicted.interval80,
     };
   });
-  const [signals, observations, outcomes] = await Promise.all([
-    store.all("normalized_signal", { latestOnly: false }),
-    store.all("raw_observation", { latestOnly: false }),
-    store.all("reset_outcome", { latestOnly: false }),
-  ]);
+
   const refractory = conditionPostOutcomeRefractoryHazards({
     hazardEntries,
-    signals,
-    observations,
-    outcomes,
+    signals: built.signals,
+    observations: built.observations,
+    outcomes: built.outcomes,
     config,
     knowledgeCutoff: cutoff,
   });
-  // Refractory suppression settles the completed cycle first. A genuinely new
-  // authority timing statement is then allowed to raise the next-event forecast.
   const conditioned = conditionAuthorityTimingHazards({
     hazardEntries: refractory.hazardEntries,
-    signals,
-    observations,
-    outcomes,
+    signals: built.signals,
+    observations: built.observations,
+    outcomes: built.outcomes,
     config,
     knowledgeCutoff: cutoff,
   });
   const probabilities = deriveProbabilitySlots(conditioned.hazardEntries);
   const recurrenceAnchor = latestRecurrenceAnchorAsOf({
-    signals,
-    observations,
-    outcomes,
+    signals: built.signals,
+    observations: built.observations,
+    outcomes: built.outcomes,
     config,
     knowledgeCutoff: cutoff,
   });
-  const publishedSnapshots = snapshots;
-  const qualityScore = publishedSnapshots.reduce(
-    (sum, snapshot) => sum + dataQualityScore(snapshot),
+
+  const qualityScore = built.slots.reduce(
+    (sum, slot) => sum + dataQualityScore(slot),
     0,
-  ) / publishedSnapshots.length;
+  ) / built.slots.length;
   const signalsById = new Map(
-    signals.map((signal) => [signal.record_id, signal]),
+    built.signals.map((signal) => [signal.record_id, signal]),
   );
   const sourceGroups = new Set();
-  for (const ref of snapshots.flatMap((snapshot) => snapshot.data.source_record_refs)) {
-    const group = signalsById.get(ref.record_id)?.data.provenance.independence_group_id;
+  for (const ref of built.sourceRecordRefs) {
+    const group = signalsById.get(ref.record_id)?.data?.provenance?.independence_group_id;
     if (group) sourceGroups.add(group);
   }
+  const trainingDataHash = String(activeModel.training_data_hash ?? "").startsWith("sha256:")
+    ? activeModel.training_data_hash
+    : `sha256:${activeModel.training_data_hash}`;
+
   const record = createRecord({
     recordType: "prediction",
-    naturalKey: `${champion.model_version}:${champion.artifact_hash}:${validationStatus}:${cutoff.toISOString()}:${firstTarget.toISOString()}`,
+    naturalKey: `${activeModel.model_version}:${activeModel.artifact_hash}:${resolvedValidationStatus}:${cutoff.toISOString()}:${firstTarget.toISOString()}`,
     createdAt: issued,
     producer: producer(
       FORECAST_PRODUCER_NAME,
       FORECAST_PRODUCER_VERSION,
       {
-        model_version: champion.model_version,
+        model_version: activeModel.model_version,
         feature_schema_version: config.feature_schema_version,
       },
     ),
@@ -194,8 +238,8 @@ export async function issueForecast(store, config, {
       event_process: "first_reset",
       scope: config.target,
       horizon: halfOpenRange(
-        publishedSnapshots[0].data.target.start,
-        publishedSnapshots.at(-1).data.target.end,
+        built.slots[0].target.start,
+        built.slots.at(-1).target.end,
         "hour",
       ),
       base_slot: "PT1H",
@@ -207,26 +251,42 @@ export async function issueForecast(store, config, {
       recurrence_anchor: recurrenceAnchor,
       data_quality: {
         score: clamp(qualityScore, 0, 1),
-        provider_coverage: publishedSnapshots[0].data.data_quality.provider_coverage,
-        outcome_sample_count:
-          publishedSnapshots[0].data.data_quality.outcome_sample_count,
-        sample_sufficiency:
-          publishedSnapshots[0].data.data_quality.sample_sufficiency,
+        provider_coverage: built.slots[0].data_quality.provider_coverage,
+        outcome_sample_count: built.slots[0].data_quality.outcome_sample_count,
+        sample_sufficiency: built.slots[0].data_quality.sample_sufficiency,
         independent_evidence_groups: sourceGroups.size,
       },
-      feature_snapshot_refs: snapshots.map(recordRef),
+      feature_summary: built.featureSummary,
       model: {
-        family: champion.family,
-        version: champion.model_version,
-        artifact_hash: champion.artifact_hash,
-        model_contract_hash: champion.model_contract_hash,
-        validation_status: validationStatus,
-        training_cutoff: champion.training_cutoff,
-        calibrator_version: champion.calibrator_version ?? null,
-        training_data_hash: `sha256:${champion.training_data_hash}`,
+        family: activeModel.family,
+        ...(activeModel.architecture ? { architecture: activeModel.architecture } : {}),
+        version: activeModel.model_version,
+        artifact_hash: activeModel.artifact_hash,
+        model_contract_hash: activeModel.model_contract_hash,
+        validation_status: resolvedValidationStatus,
+        training_cutoff: activeModel.training_cutoff,
+        calibrator_version: activeModel.calibrator_version ?? null,
+        training_data_hash: trainingDataHash,
+        ...(activeModel.compute_backend ? { compute_backend: activeModel.compute_backend } : {}),
       },
     },
   });
-  const result = await store.append(record);
-  return { prediction: record, inserted: result.inserted };
+  assertCanonicalRecord(record);
+  return {
+    prediction: record,
+    blocked: false,
+    guard_decision: guardDecision,
+    feature_summary: built.featureSummary,
+    slots_features: built.slots,
+  };
+}
+
+export async function issueForecast(store, config, options = {}) {
+  const result = await generateInMemoryForecast(store, config, options);
+  if (result.blocked) {
+    throw new Error(
+      `Online forecast guard blocked forecast issuance: ${result.guard_decision?.blockers?.join(", ")}`,
+    );
+  }
+  return result;
 }

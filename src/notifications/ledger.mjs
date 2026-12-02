@@ -1,7 +1,11 @@
+import fs from "node:fs/promises";
+import path from "node:path";
 import { hashLabel } from "../core/hash.mjs";
+import { repairJsonlTail } from "../store/jsonl-repair.mjs";
 
 const AUDIT_TYPE = "publication-event";
 const EVENT_SCHEMA_VERSION = "publication-event/1";
+const META_SCHEMA_VERSION = "publication-events-meta/1";
 const TOPICS = new Set(["authority", "outcome", "experimental_probability"]);
 const LEDGERS_BY_STORE = new WeakMap();
 const EVENT_CONTRACTS = new Map([
@@ -155,22 +159,79 @@ function assertEvent(event, { allowMissingSequence = false } = {}) {
   return event;
 }
 
+async function writeJsonAtomic(filePath, value) {
+  await fs.mkdir(path.dirname(filePath), { recursive: true });
+  const tempPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
+  await fs.writeFile(tempPath, `${JSON.stringify(value, null, 2)}\n`, "utf8");
+  await fs.rename(tempPath, filePath);
+}
+
+/**
+ * Creates a publication event ledger backed by:
+ * - v2 layout: <data_dir>/published/publication-events.jsonl +
+ *   <data_dir>/published/publication-events-meta.json (with JSONL tail repair)
+ * - fallback for audit-only mock stores in unit tests.
+ */
 export function createPublicationLedger(store) {
+  const usesPublishedFiles = typeof store?.publishedDir === "string";
   if (
-    typeof store?.allAudit !== "function" ||
-    typeof store?.appendAudit !== "function"
+    !usesPublishedFiles &&
+    (
+      typeof store?.allAudit !== "function" ||
+      typeof store?.appendAudit !== "function"
+    )
   ) {
-    throw new TypeError("Publication ledger requires an audit-capable store");
+    throw new TypeError("Publication ledger requires a v2 store or audit-capable store");
   }
   const existingLedger = LEDGERS_BY_STORE.get(store);
   if (existingLedger) return existingLedger;
 
+  const eventsFilePath = usesPublishedFiles
+    ? path.join(store.publishedDir, "publication-events.jsonl")
+    : null;
+  const metaFilePath = usesPublishedFiles
+    ? path.join(store.publishedDir, "publication-events-meta.json")
+    : null;
+  const backupDir = usesPublishedFiles && store.corruptTailsDir
+    ? store.corruptTailsDir
+    : null;
+
   let operationTail = Promise.resolve();
   let cachedEvents = null;
+  let repairedOnce = false;
+
+  async function readRawPublishedEvents() {
+    if (!repairedOnce && backupDir) {
+      await repairJsonlTail(eventsFilePath, { backupDir });
+      repairedOnce = true;
+    }
+    try {
+      const content = await fs.readFile(eventsFilePath, "utf8");
+      const lines = content.split("\n").filter((line) => line.trim().length > 0);
+      return lines.map((line) => JSON.parse(line));
+    } catch (error) {
+      if (error.code === "ENOENT") return [];
+      throw error;
+    }
+  }
+
+  async function writePublishedMeta(events) {
+    if (!usesPublishedFiles) return;
+    const cursor = events.at(-1)?.sequence ?? 0;
+    await writeJsonAtomic(metaFilePath, {
+      schema_version: META_SCHEMA_VERSION,
+      cursor,
+      count: events.length,
+      updated_at: new Date().toISOString(),
+    });
+  }
 
   async function loadEvents() {
     if (cachedEvents) return cachedEvents;
-    const events = sortedEvents(await store.allAudit(AUDIT_TYPE));
+    const rawEvents = usesPublishedFiles
+      ? await readRawPublishedEvents()
+      : await store.allAudit(AUDIT_TYPE);
+    const events = sortedEvents(rawEvents);
     let previous = 0;
     const identities = new Set();
     for (const event of events) {
@@ -254,14 +315,28 @@ export function createPublicationLedger(store) {
         revision: 1,
         supersedes: null,
       });
-      const result = await store.appendAudit(AUDIT_TYPE, event);
-      const stored = assertEvent(result.event);
-      cachedEvents = [...events, structuredClone(stored)];
-      return { inserted: result.inserted, event: structuredClone(stored) };
+      let stored = event;
+      let inserted = true;
+      if (usesPublishedFiles) {
+        await fs.mkdir(path.dirname(eventsFilePath), { recursive: true });
+        await fs.appendFile(eventsFilePath, `${JSON.stringify(event)}\n`, "utf8");
+        cachedEvents = [...events, structuredClone(event)];
+        await writePublishedMeta(cachedEvents);
+      } else {
+        const result = await store.appendAudit(AUDIT_TYPE, event);
+        stored = assertEvent(result.event);
+        inserted = result.inserted;
+        cachedEvents = [...events, structuredClone(stored)];
+      }
+      return { inserted, event: structuredClone(stored) };
     });
   }
 
-  const ledger = { all, append, getCursor, listAfter };
+  function invalidateCache() {
+    cachedEvents = null;
+  }
+
+  const ledger = { all, append, getCursor, listAfter, invalidateCache };
   LEDGERS_BY_STORE.set(store, ledger);
   return ledger;
 }
@@ -269,5 +344,6 @@ export function createPublicationLedger(store) {
 export {
   AUDIT_TYPE as PUBLICATION_AUDIT_TYPE,
   EVENT_SCHEMA_VERSION as PUBLICATION_EVENT_SCHEMA_VERSION,
+  META_SCHEMA_VERSION as PUBLICATION_META_SCHEMA_VERSION,
   TOPICS as PUBLICATION_TOPICS,
 };

@@ -7,9 +7,7 @@ const PREFIXES = {
   event_candidate: "evt",
   impact_episode: "imp",
   reset_outcome: "out",
-  feature_snapshot: "feat",
   prediction: "pred",
-  prediction_settlement: "set",
 };
 
 export const SCHEMA_VERSION = "reset-intel/0.2";

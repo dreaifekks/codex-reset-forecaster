@@ -1,22 +1,20 @@
 import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
-import { loadConfig } from "../src/core/config.mjs";
-import { hashLabel } from "../src/core/hash.mjs";
 import {
-  evaluationArtifactHash,
-  evaluationContractHash,
-  modelContractHash,
-} from "../src/model/contract.mjs";
+  CALIBRATION_PROFILES_SCHEMA_VERSION,
+  UI_NOTIFICATION_HORIZON_HOURS,
+} from "../src/core/calibration-contract.mjs";
 import {
-  recomputeFrozenIssuedEvaluationArtifact,
-} from "../src/model/issued-evaluation.mjs";
-import {
+  buildCalibrationProfilesArtifact,
   buildProbabilityThresholdProfile,
-  loadProbabilityThresholdProfiles,
   NOTIFICATION_THRESHOLD_CALIBRATION_VERSION,
   parseProbabilityProfileHorizon,
   selectLatestIssuedPredictionsByAnchor,
 } from "../src/query/probability-threshold-profile.mjs";
+import { createPublishedReader } from "../src/store/published-reader.mjs";
 
 const HOUR_MS = 3_600_000;
 const MODEL_RELEASE = "reset-model/0.3.2";
@@ -70,73 +68,6 @@ function outcome(id, start, end) {
       occurred_time_range: { start, end },
     },
   };
-}
-
-function issuedEvaluationFixture(appConfig, predictions) {
-  const rows = predictions.map((item, index) => ({
-    prediction_ref: { record_id: item.record_id, revision: item.revision },
-    settlement_ref: { record_id: `settlement_${index}`, revision: 1 },
-    issued_at: item.data.issued_at,
-    knowledge_cutoff: item.data.knowledge_cutoff,
-    window_start: item.data.slots[0].start,
-    window_end: item.data.slots[3].end,
-    probability: item.data.slots[0].rolling_4h_probability,
-    baseline_probability: 0.02,
-    label: 0,
-    model_version: item.data.model.version,
-  }));
-  const artifact = {
-    artifact_version: "reset-issued-evaluation-rows/0.1.0",
-    evaluation_contract_hash: evaluationContractHash(appConfig),
-    alert_policy: {
-      type: "fixed_top_n_per_calendar_week",
-      budget: 1,
-      tie_breaker: "probability_desc_then_window_start",
-    },
-    thresholds: {
-      minimum_event_window_recall:
-        appConfig.model.promotion.minimum_event_window_recall,
-      require_brier_skill_above:
-        appConfig.model.promotion.require_brier_skill_above,
-      maximum_expected_calibration_error:
-        appConfig.model.promotion.maximum_expected_calibration_error,
-    },
-    duplicate_predictions_excluded_count: 0,
-    rows,
-    alerts: [[...rows].sort((left, right) =>
-      right.probability - left.probability ||
-      left.window_start.localeCompare(right.window_start)
-    )[0]],
-    events: [],
-  };
-  const recomputed = recomputeFrozenIssuedEvaluationArtifact(artifact);
-  const rowSampleHash = hashLabel(artifact);
-  const rowSampleRef = "blob://issued-evaluation/test.json";
-  const predictionSnapshot = predictions.map((item) => ({
-    record_id: item.record_id,
-    revision: item.revision,
-    data_hash: hashLabel(item.data),
-  }));
-  const summary = {
-    evaluation_version: "reset-issued-evaluation/0.3.0",
-    mode: "as_issued",
-    evaluation_cutoff: "2026-08-02T00:00:00.000Z",
-    provenance: {
-      model_contract_hash: modelContractHash(appConfig),
-      evaluation_contract_hash: evaluationContractHash(appConfig),
-      row_sample_schema_version: artifact.artifact_version,
-      row_sample_ref: rowSampleRef,
-      row_sample_hash: rowSampleHash,
-      prediction_snapshot_refs: predictionSnapshot,
-      prediction_snapshot_hash: hashLabel(predictionSnapshot),
-    },
-    metrics: recomputed.metrics,
-    calibration: recomputed.calibration,
-    events: recomputed.events,
-    gate: recomputed.gate,
-  };
-  summary.evaluation_artifact_hash = evaluationArtifactHash(summary);
-  return { artifact, rowSampleRef, summary };
 }
 
 function profileForProbabilities(probabilities) {
@@ -483,75 +414,50 @@ test("latest issued prediction per anchor is deterministic and current-release o
   assert.equal(selected.excluded.incompatible_model_release, 1);
 });
 
-test("multi-horizon loading verifies and reads the frozen artifact only once", async () => {
-  const appConfig = await loadConfig({ configPath: "config/default.json" });
-  const predictions = [
-    prediction({
-      id: "context_1",
-      anchor: "2026-08-01T04:00:00.000Z",
-      hazard: 0.01,
-    }),
-    prediction({
-      id: "context_2",
-      anchor: "2026-08-01T08:00:00.000Z",
-      hazard: 0.02,
-    }),
-  ];
-  const fixture = issuedEvaluationFixture(appConfig, predictions);
-  const counts = {
-    rowSampleReads: 0,
-    issuedStateReads: 0,
-    predictionReads: 0,
-  };
-  const store = {
-    async readState(name, fallback) {
-      if (name === "issued-evaluation-summary") {
-        counts.issuedStateReads += 1;
-        return structuredClone(fixture.summary);
-      }
-      return structuredClone(fallback);
-    },
-    async readBlob(ref) {
-      assert.equal(ref, fixture.rowSampleRef);
-      counts.rowSampleReads += 1;
-      return structuredClone(fixture.artifact);
-    },
-    async allByRefs(type, refs) {
-      assert.equal(type, "prediction");
-      counts.predictionReads += 1;
-      const keys = new Set(refs.map((ref) => `${ref.record_id}@${ref.revision}`));
-      return structuredClone(predictions.filter((item) =>
-        keys.has(`${item.record_id}@${item.revision}`)
-      ));
-    },
-    async all() {
-      return [];
-    },
-    async allAudit() {
-      return [];
-    },
-  };
+test("precomputed calibration-profiles/1 covers all 28 UI horizons and is cached by published-reader", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "reset-cal-profiles-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  await fs.mkdir(path.join(dir, "published"), { recursive: true });
 
-  const profiles = await loadProbabilityThresholdProfiles(store, appConfig, {
-    horizons: [4, 24],
+  const rowsByHorizon = new Map(
+    UI_NOTIFICATION_HORIZON_HOURS.map((horizon) => [
+      horizon,
+      [{
+        window_start: "2026-08-01T00:00:00.000Z",
+        window_end: new Date(Date.parse("2026-08-01T00:00:00.000Z") + horizon * HOUR_MS).toISOString(),
+        probability: Math.min(0.95, 0.02 * horizon),
+        label: horizon >= 24 ? 1 : 0,
+        outcome_refs: horizon >= 24 ? [{ record_id: "out_1", revision: 1 }] : [],
+      }],
+    ]),
+  );
+  const artifact = buildCalibrationProfilesArtifact({
+    rowsByHorizon,
+    evaluationCutoff: "2026-08-02T00:00:00.000Z",
+    generatedAt: "2026-08-02T00:05:00.000Z",
+    modelVersion: `${MODEL_RELEASE}-batch`,
+    artifactHash: "a".repeat(64),
+    modelRelease: MODEL_RELEASE,
+    minimumWindows: 1,
+    minimumEvents: 1,
   });
+  assert.equal(artifact.schema_version, CALIBRATION_PROFILES_SCHEMA_VERSION);
+  assert.equal(Object.keys(artifact.horizons).length, 28);
 
-  assert.deepEqual([...profiles.keys()], [4, 24]);
-  assert.equal(profiles.get(4).horizon_hours, 4);
-  assert.equal(profiles.get(24).horizon_hours, 24);
-  assert.match(
-    profiles.get(4).lineage.context_generation_hash,
-    /^sha256:[a-f0-9]{64}$/,
+  await fs.writeFile(
+    path.join(dir, "published", "calibration-profiles.json"),
+    `${JSON.stringify(artifact)}\n`,
+    "utf8",
   );
-  assert.equal(
-    profiles.get(4).lineage.context_generation_hash,
-    profiles.get(24).lineage.context_generation_hash,
-  );
-  assert.deepEqual(counts, {
-    rowSampleReads: 1,
-    issuedStateReads: 1,
-    predictionReads: 1,
-  });
+  const reader = createPublishedReader(dir);
+  const fourHour = await reader.calibrationProvider.get(4);
+  const day = await reader.calibrationProvider.get(24);
+  assert.equal(fourHour.horizon_hours, 4);
+  assert.equal(day.horizon_hours, 24);
+  assert.equal(day.status, "available");
+  assert.equal(fourHour.sample_count, 1);
+  assert.equal(day.event_count, 1);
+  assert.equal((await reader.calibrationProvider.get(4)).horizon_hours, 4);
 });
 
 test("subscription calibration horizon accepts only integer hours from 1 through 168", () => {

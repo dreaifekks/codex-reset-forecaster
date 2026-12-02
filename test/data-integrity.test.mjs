@@ -230,7 +230,7 @@ test("coverage evidence is reverified and immutable blob collisions fail closed"
   assert.equal((await verifyCoverageAssertionEvidence(store, assertion)).valid, true);
 
   const [namespace, fileName] = manifestRef.slice("blob://".length).split("/");
-  await fs.unlink(path.join(store.root, "blobs", namespace, fileName));
+  await fs.unlink(path.join(store.blobsDir, namespace, fileName));
 
   const verification = await verifyCoverageAssertionEvidence(store, assertion);
   assert.equal(verification.valid, false);

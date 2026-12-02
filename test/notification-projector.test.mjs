@@ -7,9 +7,7 @@ import {
 } from "../src/core/outcome-contract.mjs";
 import { createPublicationLedger } from "../src/notifications/ledger.mjs";
 import { createPublicationProjector } from "../src/notifications/projector.mjs";
-import {
-  completedRunOwnsServingSnapshot,
-} from "../src/runtime/startup-projection.mjs";
+import { completedRuntimeState } from "../src/core/serving-snapshot-contract.mjs";
 
 function config() {
   return {
@@ -562,45 +560,17 @@ test("fresh revisions of an old outcome update audit state without notifying", a
   assert.equal(state.published_event_id, confirmed.events[0].event_id);
 });
 
-test("startup projection accepts only the forecast owned by the last completed run", () => {
-  const current = snapshot({
-    id: "prediction-current",
-    issuedAt: "2026-08-10T00:10:00.000Z",
-    probability: 0.2,
-  });
-  const runtimeState = {
+test("completedRuntimeState strips in-flight fields before snapshot watermarks", () => {
+  const sanitized = completedRuntimeState({
     last_success_at: "2026-08-10T00:11:00.000Z",
     last_prediction_id: "prediction-current",
-  };
-  assert.equal(
-    completedRunOwnsServingSnapshot(runtimeState, current),
-    true,
-  );
-  assert.equal(
-    completedRunOwnsServingSnapshot({
-      ...runtimeState,
-      last_prediction_id: "prediction-older",
-    }, current),
-    false,
-  );
-  assert.equal(
-    completedRunOwnsServingSnapshot({
-      ...runtimeState,
-      last_success_at: "2026-08-10T00:09:00.000Z",
-    }, current),
-    false,
-  );
-  assert.equal(
-    completedRunOwnsServingSnapshot(runtimeState, {
-      ...current,
-      readiness: {
-        ...current.readiness,
-        serving_ready: false,
-      },
-    }),
-    false,
-  );
-  assert.equal(completedRunOwnsServingSnapshot(runtimeState, null), false);
+    current_run_started_at: "2026-08-10T00:15:00.000Z",
+    last_run_started_at: "2026-08-10T00:15:00.000Z",
+  });
+  assert.equal(sanitized.last_success_at, "2026-08-10T00:11:00.000Z");
+  assert.equal(sanitized.last_prediction_id, "prediction-current");
+  assert.equal("current_run_started_at" in sanitized, false);
+  assert.equal("last_run_started_at" in sanitized, false);
 });
 
 test("an already handled confirmation cannot reopen a stale high-probability cycle", async () => {

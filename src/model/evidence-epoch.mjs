@@ -1,27 +1,15 @@
 import { timestampMillis } from "../core/time.mjs";
+import {
+  DEFAULT_POST_OUTCOME_EVIDENCE_POLICY,
+  POST_OUTCOME_EVIDENCE_POLICY_VERSION,
+  assertPostOutcomeEvidencePolicy,
+} from "../core/model-policies.mjs";
 
-export const POST_OUTCOME_EVIDENCE_POLICY_VERSION =
-  "post-outcome-evidence-carryover/1";
-
-export const DEFAULT_POST_OUTCOME_EVIDENCE_POLICY = Object.freeze({
-  version: POST_OUTCOME_EVIDENCE_POLICY_VERSION,
-  consume_outcome_lineage: true,
-  pre_outcome_multiplier: 0.5,
-});
-
-export function assertPostOutcomeEvidencePolicy(policy) {
-  if (
-    policy?.version !== POST_OUTCOME_EVIDENCE_POLICY_VERSION ||
-    typeof policy.consume_outcome_lineage !== "boolean" ||
-    !Number.isFinite(policy.pre_outcome_multiplier) ||
-    policy.pre_outcome_multiplier < 0 ||
-    policy.pre_outcome_multiplier > 1
-  ) {
-    throw new TypeError(
-      "model.evidence_carryover must use the supported post-outcome evidence policy",
-    );
-  }
-}
+export {
+  DEFAULT_POST_OUTCOME_EVIDENCE_POLICY,
+  POST_OUTCOME_EVIDENCE_POLICY_VERSION,
+  assertPostOutcomeEvidencePolicy,
+};
 
 function outcomeAnchorMillis(outcome) {
   const end = outcome?.data?.occurred_time_range?.end;

@@ -76,31 +76,32 @@ export RESET_CONFIG="$PWD/config/tibo-authority-live.json"
 export RESET_DATA_DIR="$PWD/data/tibo-authority"
 node src/cli.mjs ingest-archive
 node src/cli.mjs process
-node src/cli.mjs status
-RESET_SCHEDULER_ENABLED=true npm start
+node src/cli.mjs batch optimize --publish --force-provisional
+node src/cli.mjs collector-once --no-collect
+npm run start:web
 ```
 
-Without `RESET_SCHEDULER_ENABLED=true`, `npm start` only serves data that is
-already saved. With it, the service collects and forecasts every 10 minutes. A
-fresh data directory answers `503 waiting` until enough history and outcome
-coverage exist. See [operations](docs/operations.md) for live X credentials,
-RSSHub, and the source-stability rules.
+In production, the read-only web server (`forecaster-web`) and the background
+collector (`forecaster-collector`) run as separate processes, while offline
+model training runs on demand on local CPU, GPU, or Colab GPU/TPU. See
+[operations](docs/operations.md) for live credentials, offline training, and
+Docker deployment.
 
 ### Docker
 
 ```bash
 cp .env.example .env
-docker volume create codex-reset-forecaster-data-v1
+docker volume create codex-reset-forecaster-data-v2
 docker compose up --build -d
 curl http://127.0.0.1:8799/api/readiness
 ```
 
-The service listens on loopback port 8799. Set `RESET_PUBLIC_BASE_URL` in `.env`
-to your own public URL before enabling publication. Add `--profile telegram` (and
-`--profile telegram-en`) to run the bots once their
-token files are configured. `compose.cloudflare.yaml` attaches the service to a
-Cloudflare Tunnel network. `compose.lite.yaml` runs a serve-only instance from an
-exported model; see “Lite serving mode” in [operations](docs/operations.md).
+`forecaster-web` listens on loopback port 8799 and `forecaster-collector`
+refreshes evidence and forecasts every 10 minutes. Set `RESET_PUBLIC_BASE_URL`
+in `.env` to your own public URL before enabling publication. Add
+`--profile telegram` (and `--profile telegram-en`) to run the bots once their
+token files are configured. `compose.cloudflare.yaml` attaches `forecaster-web`
+to a Cloudflare Tunnel network.
 
 ## Configuration
 
@@ -122,12 +123,15 @@ exported model; see “Lite serving mode” in [operations](docs/operations.md).
 
 ```text
 src/providers/      Source adapters (X, RSSHub, X Search Gateway, archive, fixtures)
-src/pipeline/       Relevance, extraction, linking, outcomes, coverage
-src/model/          Features, hourly hazard model, training, evaluation, forecast
-src/notifications/  Publication ledger, Atom feeds, subscription rules
-src/web/, public/   HTTP server and website
+src/pipeline/       Relevance, extraction, linking, outcomes, coverage, collector loop
+src/model/          Features, portable inference, dataset export, offline batch training
+src/notifications/  Publication ledger, Atom feeds, bounded forecast inputs
+src/web/, public/   Read-only HTTP server (forecaster-web) and website
+src/web-server.mjs  Plane 1 web entrypoint
+src/collector.mjs   Plane 2 collector daemon entrypoint
 src/telegram/       Telegram bot runtime
-src/cli.mjs         Command-line entry point
+src/cli.mjs         Offline batch, migration, and operator CLI
+scripts/            Contract validator and compute-agnostic external Python trainer
 config/             Versioned deployment profiles
 schemas/, examples/ JSON Schemas and example records
 docs/               Design, contracts, operations, and status

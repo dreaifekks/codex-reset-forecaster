@@ -1,11 +1,12 @@
-import { runPipeline } from "../pipeline/run.mjs";
 import {
   aggregateCoverageWaiting,
   normalizeCoverageWaitingSummary,
 } from "../core/coverage-waiting.mjs";
-import { normalizeEvaluationWaiting } from "../model/evaluation.mjs";
+import {
+  collectAndProject,
+  createActiveModelLoader,
+} from "../pipeline/collect-and-project.mjs";
 
-const HOUR_MS = 3_600_000;
 const MINUTE_MS = 60_000;
 
 function untilNextCadence(now, delayMs, intervalMinutes) {
@@ -23,26 +24,50 @@ function untilNextRun(now, delayMs, intervalMinutes, preferredAt = null) {
   if (!Number.isFinite(preferredMs) || preferredMs <= now.getTime()) {
     return cadenceDelay;
   }
-  return Math.min(
-    cadenceDelay,
-    preferredMs - now.getTime() + delayMs,
-  );
+  return Math.min(cadenceDelay, preferredMs - now.getTime() + delayMs);
 }
 
+/**
+ * Serial scheduler for Plane 2 (forecaster-collector).
+ * Runs collectAndProject on scheduler_interval_minutes with zero online retraining.
+ */
 export function startScheduler({
   store,
   config,
   now = () => new Date(),
   logger = console,
-  run = runPipeline,
+  run = collectAndProject,
   afterRun = null,
   afterState = null,
+  heartbeatIntervalMs = 30_000,
 }) {
+  const modelLoader = createActiveModelLoader(store);
   let timer = null;
+  let heartbeatTimer = null;
   let stopped = false;
   let running = false;
   let scheduledFor = null;
   let currentExecution = null;
+  let currentHeartbeat = Promise.resolve();
+
+  function writeHeartbeat() {
+    if (stopped) return currentHeartbeat;
+    currentHeartbeat = currentHeartbeat.then(async () => {
+      if (stopped) return;
+      try {
+        const existing = (await store.readState("collector-runtime", null)) ?? {};
+        await store.writeState("collector-runtime", {
+          ...existing,
+          pid: process.pid,
+          heartbeat_at: now().toISOString(),
+          next_run_at: scheduledFor,
+        });
+      } catch {
+        // Heartbeat failure will be visible on the next cycle/healthcheck.
+      }
+    });
+    return currentHeartbeat;
+  }
 
   async function notifyFinalState(context) {
     for (const [name, callback] of [
@@ -54,7 +79,7 @@ export function startScheduler({
         await callback(context);
       } catch (error) {
         logger.error?.(
-          `forecast scheduler ${name} callback failed: ${error.stack ?? error.message}`,
+          `collector scheduler ${name} callback failed: ${error.stack ?? error.message}`,
         );
       }
     }
@@ -62,25 +87,24 @@ export function startScheduler({
 
   function schedule(preferredAt = null) {
     if (timer) clearTimeout(timer);
-    const delayMs = Math.max(0, Number(config.runtime.scheduler_delay_seconds ?? 5) * 1_000);
+    const delayMs = Math.max(
+      0,
+      Number(config.runtime.scheduler_delay_seconds ?? 5) * 1_000,
+    );
     const intervalMinutes = Number(
-      config.runtime.scheduler_interval_minutes ?? 60,
+      config.runtime.scheduler_interval_minutes ?? 10,
     );
     if (stopped) {
       scheduledFor = null;
       return;
     }
     const current = now();
-    const waitMs = untilNextRun(
-      current,
-      delayMs,
-      intervalMinutes,
-      preferredAt,
-    );
+    const waitMs = untilNextRun(current, delayMs, intervalMinutes, preferredAt);
     scheduledFor = new Date(current.getTime() + waitMs).toISOString();
     timer = setTimeout(() => {
       void triggerExecute();
     }, waitMs);
+    timer.unref?.();
   }
 
   function triggerExecute() {
@@ -99,29 +123,18 @@ export function startScheduler({
     const startedAt = now();
     let preferredNextRunAt = null;
     try {
-      const state = await store.readState("runtime", {});
-      const lastRetrainRequest = Date.parse(
-        state.last_retrain_requested_at ?? state.last_training_at ?? "",
-      );
-      const retrain = !config.runtime.lite_mode && (
-        !Number.isFinite(lastRetrainRequest) ||
-        startedAt.getTime() - lastRetrainRequest >=
-          config.runtime.retrain_interval_hours * HOUR_MS
-      );
-      await store.writeState("runtime", {
-        ...state,
-        current_run_started_at: startedAt.toISOString(),
-        last_run_started_at: startedAt.toISOString(),
-        last_retrain_requested_at: retrain
-          ? startedAt.toISOString()
-          : state.last_retrain_requested_at ?? state.last_training_at ?? null,
+      const result = await run(store, config, {
+        clock: now,
+        collect: true,
+        process: true,
+        projectNotifications: true,
+        modelLoader,
       });
-      const result = await run(store, config, { clock: now, collect: true, retrain });
       const finishedAt = now();
       const coverageWaiting = result.status === "waiting_for_coverage"
         ? normalizeCoverageWaitingSummary(result.coverage_waiting, {
-          now: finishedAt,
-        })
+            now: finishedAt,
+          })
         : null;
       const pendingCoverageRecheck = aggregateCoverageWaiting(
         Object.values(result.collection ?? {})
@@ -129,150 +142,66 @@ export function startScheduler({
           .map((entry) => entry.coverage_waiting),
         { now: finishedAt },
       );
-      const evaluationWaiting = result.status === "waiting_for_evaluation"
-        ? normalizeEvaluationWaiting(result.evaluation_waiting)
-        : null;
-      const promotionBlocked = result.status === "promotion_blocked"
-        ? result.promotion_guard ?? result.training?.promotion_guard ?? null
-        : null;
-      const waitingStatus = coverageWaiting
-        ? "waiting_for_coverage"
-        : evaluationWaiting
-          ? "waiting_for_evaluation"
-          : null;
-      const trainingError = result.status === "completed_with_training_error"
-        ? String(result.training?.error ?? "").trim() || null
-        : null;
       const nextCoverageRecheck = coverageWaiting ?? pendingCoverageRecheck;
       if (nextCoverageRecheck && !nextCoverageRecheck.recheck_due) {
         preferredNextRunAt = nextCoverageRecheck.earliest_recheck_at;
       }
-      if (
-        ["waiting_for_coverage", "waiting_for_evaluation"].includes(result.status) &&
-        !waitingStatus
-      ) {
-        throw new Error(`Pipeline returned invalid ${result.status} details`);
-      }
-      if (result.status === "completed_with_training_error" && !trainingError) {
-        throw new Error(
-          "Pipeline returned completed_with_training_error without error details",
-        );
-      }
-      if (
-        result.status === "promotion_blocked" &&
-        promotionBlocked?.passed !== false
-      ) {
-        throw new Error(
-          "Pipeline returned promotion_blocked without a rejected guard decision",
-        );
-      }
-      if (!waitingStatus && !promotionBlocked && !result.forecast?.prediction) {
-        throw new Error("Pipeline completed without issuing a forecast");
-      }
-      const finalState = {
-        ...state,
-        current_run_started_at: null,
-        last_run_started_at: startedAt.toISOString(),
-        last_success_at: finishedAt.toISOString(),
-        last_run_duration_ms: Math.max(0, finishedAt.getTime() - startedAt.getTime()),
-        last_status: trainingError
-          ? "degraded"
-          : promotionBlocked
-            ? "promotion_blocked"
-            : waitingStatus ?? "completed",
-        last_waiting: coverageWaiting,
-        last_evaluation_waiting: evaluationWaiting,
-        ...(trainingError
-          ? { last_failure_at: finishedAt.toISOString() }
-          : {}),
-        last_training_at: result.training?.succeeded
-          ? finishedAt.toISOString()
-          : state.last_training_at ?? null,
-        last_retrain_requested_at: retrain
-          ? startedAt.toISOString()
-          : state.last_retrain_requested_at ?? state.last_training_at ?? null,
-        last_evaluation_at: result.training?.evaluation
-          ? finishedAt.toISOString()
-          : state.last_evaluation_at ?? null,
-        last_promotion_status:
-          result.training?.promotion?.reason ??
-          (result.training?.promotion?.promoted ? "promoted" : null) ??
-          state.last_promotion_status ??
-          null,
-        last_promotion_guard:
-          promotionBlocked ??
-          result.training?.promotion_guard ??
-          state.last_promotion_guard ??
-          null,
-        last_prediction_id:
-          result.forecast?.prediction?.record_id ??
-          state.last_prediction_id ??
-          null,
-        last_collection: result.collection,
-        last_timing: result.timing ?? null,
-        last_error: trainingError,
-      };
-      await store.writeState("runtime", finalState);
       await notifyFinalState({
         status: "success",
         pipeline_status: result.status ?? "completed",
         started_at: startedAt.toISOString(),
         finished_at: finishedAt.toISOString(),
-        state: finalState,
+        state: result.runtime_state ?? null,
         result,
         error: null,
       });
-      if (coverageWaiting) {
+      if (result.model_reloaded) {
         logger.info?.(
-          `forecast pipeline waiting for coverage stability: ` +
-          `${coverageWaiting.candidate_count} candidate(s)`,
+          `collector hot-reloaded active model: ${result.runtime_state?.last_model_version ?? "none"}`,
         );
-      } else if (evaluationWaiting) {
+      }
+      if (result.status === "waiting_for_coverage") {
+        logger.info?.("collector waiting for coverage stability");
+      } else if (result.status === "promotion_blocked") {
         logger.info?.(
-          `forecast pipeline waiting for evaluation data: ` +
-          `${evaluationWaiting.evaluated_windows} window(s), ` +
-          `${evaluationWaiting.evaluated_events} event(s)`,
+          `collector blocked forecast by live guard: ${result.promotion_guard?.blockers?.join(", ") || "rejected"}`,
         );
-      } else if (trainingError) {
-        logger.error?.(
-          `forecast pipeline reused the stable champion after training failure: ` +
-          trainingError,
-        );
-      } else if (promotionBlocked) {
+      } else if (result.status === "no_active_model") {
         logger.info?.(
-          `forecast pipeline blocked candidate promotion: ` +
-          `${promotionBlocked.blockers?.join(", ") || "guard rejected"}`,
+          "collector projected canonical evidence (no compatible models/active-model.json published yet)",
         );
       } else {
-        logger.info?.(`forecast pipeline completed: ${result.forecast.prediction.record_id}`);
+        logger.info?.(
+          `collector round completed in ${result.runtime_state?.last_run_duration_ms ?? 0}ms: ` +
+          `${result.forecast?.prediction?.record_id ?? "projected"}`,
+        );
       }
     } catch (error) {
-      const state = await store.readState("runtime", {});
       const failedAt = now();
-      const finalState = {
-        ...state,
-        current_run_started_at: null,
-        last_run_started_at: startedAt.toISOString(),
-        last_failure_at: failedAt.toISOString(),
-        last_run_duration_ms: Math.max(0, failedAt.getTime() - startedAt.getTime()),
-        last_status: "error",
-        last_error: error.message,
-      };
-      await store.writeState("runtime", finalState);
+      const state = (await store.readState("collector-runtime", null)) ?? {};
       await notifyFinalState({
         status: "failure",
         pipeline_status: "error",
         started_at: startedAt.toISOString(),
         finished_at: failedAt.toISOString(),
-        state: finalState,
+        state,
         result: null,
         error,
       });
-      logger.error?.(`forecast pipeline failed: ${error.stack ?? error.message}`);
+      logger.error?.(`collector round failed: ${error.stack ?? error.message}`);
     } finally {
       running = false;
       schedule(preferredNextRunAt);
+      await writeHeartbeat();
     }
+  }
+
+  if (heartbeatIntervalMs > 0) {
+    heartbeatTimer = setInterval(() => {
+      void writeHeartbeat();
+    }, heartbeatIntervalMs);
+    heartbeatTimer.unref?.();
+    void writeHeartbeat();
   }
 
   if (config.runtime.run_on_start) void triggerExecute();
@@ -288,11 +217,14 @@ export function startScheduler({
     stop() {
       stopped = true;
       if (timer) clearTimeout(timer);
+      if (heartbeatTimer) clearInterval(heartbeatTimer);
       timer = null;
+      heartbeatTimer = null;
       scheduledFor = null;
     },
     async waitForIdle() {
       await currentExecution;
+      await currentHeartbeat;
     },
     get running() {
       return running;

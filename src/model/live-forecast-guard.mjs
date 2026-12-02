@@ -1,74 +1,21 @@
 import { hashLabel } from "../core/hash.mjs";
-import { predictHazard } from "./logistic-hazard.mjs";
+import {
+  DEFAULT_LIVE_FORECAST_PROMOTION_GUARD_POLICY,
+  LIVE_FORECAST_PROMOTION_GUARD_VERSION,
+  assertLiveForecastPromotionGuardPolicy,
+} from "../core/model-policies.mjs";
+import {
+  MLP_ARCHITECTURE,
+  RIDGE_ARCHITECTURE,
+  isPortableModel,
+  predictAnyModelHazard,
+} from "./portable-model.mjs";
 
-export const LIVE_FORECAST_PROMOTION_GUARD_VERSION =
-  "live-forecast-promotion-guard/2";
-
-export const DEFAULT_LIVE_FORECAST_PROMOTION_GUARD_POLICY = Object.freeze({
-  version: LIVE_FORECAST_PROMOTION_GUARD_VERSION,
-  enabled: true,
-  comparison_hours: 4,
-  probability_ratio: 10,
-  probability_ratio_denominator_floor: 1e-6,
-  minimum_candidate_probability: 0.5,
-  minimum_absolute_probability_increase: 0.25,
-  minimum_combined_positive_clip_logit_contribution: 3,
-  maximum_cumulative_probability_by_horizon: Object.freeze({
-    4: 0.8,
-    24: 0.98,
-    72: 0.995,
-  }),
-  block_on_out_of_distribution_probability_anomaly: true,
-});
-
-export function assertLiveForecastPromotionGuardPolicy(policy) {
-  const probabilities = [
-    policy?.probability_ratio_denominator_floor,
-    policy?.minimum_candidate_probability,
-    policy?.minimum_absolute_probability_increase,
-  ];
-  const horizonLimits = policy?.maximum_cumulative_probability_by_horizon;
-  const requiredHorizons = ["4", "24", "72"];
-  if (
-    policy?.version !== LIVE_FORECAST_PROMOTION_GUARD_VERSION ||
-    typeof policy.enabled !== "boolean" ||
-    !Number.isInteger(policy.comparison_hours) ||
-    policy.comparison_hours < 1 ||
-    !Number.isFinite(policy.probability_ratio) ||
-    policy.probability_ratio <= 1 ||
-    !Number.isFinite(policy.probability_ratio_denominator_floor) ||
-    policy.probability_ratio_denominator_floor <= 0 ||
-    probabilities.some((value) =>
-      !Number.isFinite(value) || value < 0 || value > 1
-    ) ||
-    !Number.isFinite(
-      policy.minimum_combined_positive_clip_logit_contribution,
-    ) ||
-    policy.minimum_combined_positive_clip_logit_contribution <= 0 ||
-    typeof policy.block_on_out_of_distribution_probability_anomaly !==
-      "boolean" ||
-    !horizonLimits ||
-    typeof horizonLimits !== "object" ||
-    Array.isArray(horizonLimits) ||
-    Object.keys(horizonLimits).length !== requiredHorizons.length ||
-    requiredHorizons.some((horizon) =>
-      !Object.hasOwn(horizonLimits, horizon) ||
-      !Number.isFinite(horizonLimits[horizon]) ||
-      horizonLimits[horizon] <= 0 ||
-      horizonLimits[horizon] >= 1
-    ) ||
-    !(
-      horizonLimits["4"] <
-      horizonLimits["24"] &&
-      horizonLimits["24"] <
-      horizonLimits["72"]
-    )
-  ) {
-    throw new TypeError(
-      "model.live_forecast_promotion_guard must use the supported versioned thresholds",
-    );
-  }
-}
+export {
+  DEFAULT_LIVE_FORECAST_PROMOTION_GUARD_POLICY,
+  LIVE_FORECAST_PROMOTION_GUARD_VERSION,
+  assertLiveForecastPromotionGuardPolicy,
+};
 
 function modelRef(model) {
   if (!model) return null;
@@ -80,16 +27,29 @@ function modelRef(model) {
   };
 }
 
-function snapshotRef(snapshot) {
+function snapshotRef(snapshot, index) {
+  if (snapshot?.record_id && Number.isInteger(snapshot?.revision)) {
+    return {
+      record_id: snapshot.record_id,
+      revision: snapshot.revision,
+    };
+  }
   return {
-    record_id: snapshot.record_id,
-    revision: snapshot.revision,
+    slot_index: snapshot?.slot_index ?? index,
+    target_start: snapshot?.data?.target?.start ?? snapshot?.target?.start ?? null,
   };
 }
 
 function featureRow(snapshot, featureNames) {
+  if (Array.isArray(snapshot?.row) && snapshot.row.length === featureNames.length) {
+    if (!snapshot.row.every(Number.isFinite)) {
+      throw new TypeError("Forecast slot row must contain finite numbers");
+    }
+    return snapshot.row;
+  }
+  const featureMap = snapshot?.data?.features ?? snapshot?.features;
   return featureNames.map((name) => {
-    const value = Number(snapshot?.data?.features?.[name] ?? 0);
+    const value = Number(featureMap?.[name] ?? 0);
     if (!Number.isFinite(value)) {
       throw new TypeError(`Forecast snapshot feature ${name} must be finite`);
     }
@@ -97,16 +57,48 @@ function featureRow(snapshot, featureNames) {
   });
 }
 
-function assertAuditableModelTransform(model, label) {
+function extractModelTransform(model, label) {
+  if (!model || !Array.isArray(model.feature_names) || model.feature_names.length === 0) {
+    throw new TypeError(`${label} model has an invalid feature transform shape`);
+  }
+  const featureCount = model.feature_names.length;
+  if (isPortableModel(model)) {
+    const ft = model.feature_transform;
+    const clip = Number(ft?.standardized_feature_clip);
+    if (
+      !Number.isFinite(clip) ||
+      clip <= 0 ||
+      !Array.isArray(ft?.mean) ||
+      !Array.isArray(ft?.scale) ||
+      ft.mean.length !== featureCount ||
+      ft.scale.length !== featureCount
+    ) {
+      throw new TypeError(`${label} portable model has an invalid feature transform`);
+    }
+    for (let i = 0; i < featureCount; i += 1) {
+      if (!Number.isFinite(ft.mean[i]) || !Number.isFinite(ft.scale[i]) || ft.scale[i] <= 0) {
+        throw new TypeError(`${label} portable model feature transform must be finite`);
+      }
+    }
+    const linearWeights = model.architecture === RIDGE_ARCHITECTURE
+      ? model.parameters.weights
+      : null;
+    return {
+      means: ft.mean,
+      scales: ft.scale,
+      clip,
+      linearWeights,
+      activeMask: ft.active_mask ?? null,
+      isMlp: model.architecture === MLP_ARCHITECTURE,
+    };
+  }
   if (
-    !model ||
-    !Array.isArray(model.feature_names) ||
     !Array.isArray(model.means) ||
     !Array.isArray(model.scales) ||
     !Array.isArray(model.weights) ||
-    model.means.length !== model.feature_names.length ||
-    model.scales.length !== model.feature_names.length ||
-    model.weights.length !== model.feature_names.length + 1
+    model.means.length !== featureCount ||
+    model.scales.length !== featureCount ||
+    model.weights.length !== featureCount + 1
   ) {
     throw new TypeError(`${label} model has an invalid feature transform shape`);
   }
@@ -114,7 +106,7 @@ function assertAuditableModelTransform(model, label) {
   if (!Number.isFinite(clip) || clip <= 0) {
     throw new TypeError(`${label} model has no finite standardized feature clip`);
   }
-  for (let index = 0; index < model.feature_names.length; index += 1) {
+  for (let index = 0; index < featureCount; index += 1) {
     if (
       !Number.isFinite(model.means[index]) ||
       !Number.isFinite(model.scales[index]) ||
@@ -124,7 +116,14 @@ function assertAuditableModelTransform(model, label) {
       throw new TypeError(`${label} model feature transform must be finite`);
     }
   }
-  return clip;
+  return {
+    means: model.means,
+    scales: model.scales,
+    clip,
+    linearWeights: model.weights.slice(1),
+    activeMask: null,
+    isMlp: false,
+  };
 }
 
 function rollingProbability(probabilities) {
@@ -154,8 +153,8 @@ function probabilityComparison(candidate, previous, thresholds) {
   };
 }
 
-function candidateClipDiagnostics(model, rows, snapshots, thresholds) {
-  const clip = model.feature_transform.standardized_feature_clip;
+function candidateClipDiagnostics(model, transform, rows, snapshots, thresholds) {
+  const { means, scales, clip, linearWeights, activeMask } = transform;
   const combinedBySnapshot = rows.map((row, rowIndex) => {
     let positiveContribution = 0;
     const featureNames = [];
@@ -164,27 +163,28 @@ function candidateClipDiagnostics(model, rows, snapshots, thresholds) {
       featureIndex < model.feature_names.length;
       featureIndex += 1
     ) {
-      const standardized =
-        (row[featureIndex] - model.means[featureIndex]) /
-        model.scales[featureIndex];
+      if (activeMask && activeMask[featureIndex] === false) continue;
+      const standardized = (row[featureIndex] - means[featureIndex]) / scales[featureIndex];
       if (Math.abs(standardized) < clip) continue;
-      const transformed = Math.max(-clip, Math.min(clip, standardized));
-      const contribution =
-        model.weights[featureIndex + 1] * transformed;
-      if (contribution <= 0) continue;
-      positiveContribution += contribution;
-      featureNames.push(model.feature_names[featureIndex]);
+      if (linearWeights) {
+        const transformed = Math.max(-clip, Math.min(clip, standardized));
+        const contribution = linearWeights[featureIndex] * transformed;
+        if (contribution <= 0) continue;
+        positiveContribution += contribution;
+        featureNames.push(model.feature_names[featureIndex]);
+      } else {
+        featureNames.push(model.feature_names[featureIndex]);
+      }
     }
     return {
-      snapshot_ref: snapshotRef(snapshots[rowIndex]),
+      snapshot_ref: snapshotRef(snapshots[rowIndex], rowIndex),
       positive_logit_contribution: positiveContribution,
       feature_names: featureNames,
     };
   });
   const peakCombined = combinedBySnapshot.reduce(
     (peak, entry) =>
-      entry.positive_logit_contribution >
-        peak.positive_logit_contribution
+      entry.positive_logit_contribution > peak.positive_logit_contribution
         ? entry
         : peak,
     {
@@ -194,33 +194,33 @@ function candidateClipDiagnostics(model, rows, snapshots, thresholds) {
     },
   );
   const diagnostics = model.feature_names.map((featureName, featureIndex) => {
+    if (activeMask && activeMask[featureIndex] === false) return null;
     let clippedSnapshotCount = 0;
     let peakPositiveContribution = 0;
     let peakAbsoluteStandardizedValue = 0;
     let firstClippedSnapshotRef = null;
     for (let index = 0; index < rows.length; index += 1) {
-      const standardized =
-        (rows[index][featureIndex] - model.means[featureIndex]) /
-        model.scales[featureIndex];
+      const standardized = (rows[index][featureIndex] - means[featureIndex]) / scales[featureIndex];
       peakAbsoluteStandardizedValue = Math.max(
         peakAbsoluteStandardizedValue,
         Math.abs(standardized),
       );
       if (Math.abs(standardized) < clip) continue;
       clippedSnapshotCount += 1;
-      firstClippedSnapshotRef ??= snapshotRef(snapshots[index]);
-      const transformed = Math.max(-clip, Math.min(clip, standardized));
-      peakPositiveContribution = Math.max(
-        peakPositiveContribution,
-        model.weights[featureIndex + 1] * transformed,
-      );
+      firstClippedSnapshotRef ??= snapshotRef(snapshots[index], index);
+      if (linearWeights) {
+        const transformed = Math.max(-clip, Math.min(clip, standardized));
+        peakPositiveContribution = Math.max(
+          peakPositiveContribution,
+          linearWeights[featureIndex] * transformed,
+        );
+      }
     }
     if (clippedSnapshotCount === 0) return null;
     return {
       feature_name: featureName,
       clipped_snapshot_count: clippedSnapshotCount,
-      peak_absolute_unclipped_standardized_value:
-        peakAbsoluteStandardizedValue,
+      peak_absolute_unclipped_standardized_value: peakAbsoluteStandardizedValue,
       peak_positive_logit_contribution: peakPositiveContribution,
       large_positive_contribution:
         peakPositiveContribution >=
@@ -283,9 +283,9 @@ export function assessLiveForecastPromotionGuard({
       "Live forecast promotion guard horizons must fit the snapshots",
     );
   }
-  assertAuditableModelTransform(candidate, "Candidate");
+  const candidateTransform = extractModelTransform(candidate, "Candidate");
   if (previous) {
-    assertAuditableModelTransform(previous, "Previous");
+    extractModelTransform(previous, "Previous");
     if (
       candidate.feature_names.length !== previous.feature_names.length ||
       candidate.feature_names.some(
@@ -307,17 +307,23 @@ export function assessLiveForecastPromotionGuard({
     featureRow(snapshot, candidate.feature_names)
   );
   const candidateHazards = candidateRows.map((row) =>
-    predictHazard(candidate, row).probability
+    predictAnyModelHazard(candidate, row).probability
+  );
+  const hasNonFiniteHazard = candidateHazards.some(
+    (h) => !Number.isFinite(h) || h < 0 || h > 1,
   );
   const clipDiagnostics = candidateClipDiagnostics(
     candidate,
+    candidateTransform,
     candidateRows,
     horizonSnapshots,
     thresholds,
   );
-  const snapshotRefs = snapshots.map(snapshotRef);
+  const snapshotRefs = snapshots.map((snap, idx) => snapshotRef(snap, idx));
   const outOfDistributionSnapshots = horizonSnapshots.filter(
-    (snapshot) => snapshot?.data?.data_quality?.out_of_distribution === true,
+    (snapshot) =>
+      (snapshot?.data?.data_quality ?? snapshot?.data_quality)
+        ?.out_of_distribution === true,
   );
   const candidateCumulativeByHorizon = Object.fromEntries(
     horizonEntries.map(([hours, maximum]) => {
@@ -341,8 +347,8 @@ export function assessLiveForecastPromotionGuard({
       : previous
         ? "enforced"
         : "bootstrap_enforced",
-    passed: true,
-    blockers: [],
+    passed: !hasNonFiniteHazard,
+    blockers: hasNonFiniteHazard ? ["non_finite_hazard_output"] : [],
     thresholds,
     candidate: modelRef(candidate),
     previous: modelRef(previous),
@@ -354,13 +360,12 @@ export function assessLiveForecastPromotionGuard({
       first_snapshot_ref: snapshotRefs[0],
       last_snapshot_ref: snapshotRefs.at(-1),
       target: {
-        start: snapshots[0]?.data?.target?.start ?? null,
-        end: snapshots.at(-1)?.data?.target?.end ?? null,
+        start: (snapshots[0]?.data?.target ?? snapshots[0]?.target)?.start ?? null,
+        end: (snapshots.at(-1)?.data?.target ?? snapshots.at(-1)?.target)?.end ?? null,
       },
     },
     data_quality_audit: {
-      out_of_distribution_snapshot_count:
-        outOfDistributionSnapshots.length,
+      out_of_distribution_snapshot_count: outOfDistributionSnapshots.length,
       blocking: false,
     },
     candidate_clip_diagnostics: clipDiagnostics,
@@ -369,7 +374,7 @@ export function assessLiveForecastPromotionGuard({
   if (!policy.enabled) return base;
   const previousHazards = previous
     ? horizonSnapshots.map((snapshot) =>
-      predictHazard(
+      predictAnyModelHazard(
         previous,
         featureRow(snapshot, previous.feature_names),
       ).probability
@@ -377,8 +382,7 @@ export function assessLiveForecastPromotionGuard({
     : null;
   const cumulativeByHorizon = Object.fromEntries(
     horizonEntries.map(([hours]) => {
-      const candidateEntry =
-        candidateCumulativeByHorizon[String(hours)];
+      const candidateEntry = candidateCumulativeByHorizon[String(hours)];
       if (!previousHazards) return [String(hours), candidateEntry];
       const comparison = probabilityComparison(
         candidateEntry.candidate,
@@ -389,8 +393,7 @@ export function assessLiveForecastPromotionGuard({
         hours,
         ...comparison,
         maximum_allowed: candidateEntry.maximum_allowed,
-        safety_limit_exceeded:
-          candidateEntry.safety_limit_exceeded,
+        safety_limit_exceeded: candidateEntry.safety_limit_exceeded,
       }];
     }),
   );
@@ -400,8 +403,8 @@ export function assessLiveForecastPromotionGuard({
   );
   const hourly = nearTermCandidateHazards.map((candidateHazard, index) => ({
     target: {
-      start: comparedSnapshots[index]?.data?.target?.start ?? null,
-      end: comparedSnapshots[index]?.data?.target?.end ?? null,
+      start: (comparedSnapshots[index]?.data?.target ?? comparedSnapshots[index]?.target)?.start ?? null,
+      end: (comparedSnapshots[index]?.data?.target ?? comparedSnapshots[index]?.target)?.end ?? null,
     },
     ...(previousHazards
       ? probabilityComparison(
@@ -431,6 +434,9 @@ export function assessLiveForecastPromotionGuard({
     outOfDistributionSnapshots.length > 0 &&
     hasProbabilitySurge;
   const blockers = [];
+  if (hasNonFiniteHazard) {
+    blockers.push("non_finite_hazard_output");
+  }
   if (horizonSafetyBreaches.length > 0) {
     blockers.push("candidate_cumulative_probability_exceeds_safety_limit");
   }

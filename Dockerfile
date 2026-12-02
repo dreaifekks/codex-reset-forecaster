@@ -15,8 +15,7 @@ COPY --chown=node:node src ./src
 
 ENV HOST=0.0.0.0 \
     PORT=8787 \
-    RESET_DATA_DIR=/data \
-    RESET_SCHEDULER_ENABLED=true
+    RESET_DATA_DIR=/data
 
 EXPOSE 8787
 
@@ -25,4 +24,4 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
 
 USER node
 
-CMD ["node", "src/server.mjs"]
+CMD ["node", "src/web-server.mjs"]

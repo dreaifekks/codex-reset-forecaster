@@ -1264,15 +1264,10 @@ function renderPublicationWarning(forecastResult, readinessResult) {
   if (provisional) {
     target.hidden = false;
     target.classList.remove("synthetic");
-    target.textContent = readiness.lite_mode
-      ? tr(
-        "试用模型：当前概率已开放试用，严格验证已暂停，尚未完成。",
-        "Trial model: probabilities are available, but strict validation is paused and has not been completed.",
-      )
-      : tr(
-        "试用模型：当前概率已开放试用，严格验证仍在积累中。",
-        "Trial model: probabilities are available while strict validation continues to accumulate.",
-      );
+    target.textContent = tr(
+      "试用模型：当前概率已开放试用，严格验证仍在积累中。",
+      "Trial model: probabilities are available while strict validation continues to accumulate.",
+    );
     return;
   }
   if (
@@ -1290,18 +1285,6 @@ function renderPublicationWarning(forecastResult, readinessResult) {
   target.textContent = syntheticDemo
     ? tr("合成数据演示，仅用于查看页面和模型流程。", "Synthetic data demo for viewing the page and model flow only.")
     : tr(`预测尚未达到发布条件：${label}。`, `The forecast has not met publication requirements: ${label}.`);
-}
-
-function renderLiteMode(health) {
-  const target = document.querySelector("#lite-mode-notice");
-  const lite = health?.lite_mode;
-  target.hidden = !lite;
-  if (!lite) return;
-  const trainedThrough = formatCompactTime(lite.model?.training_cutoff);
-  target.textContent = tr(
-    `精简模式：模型停留在 ${trainedThrough} 的训练结果，训练、评估和结算已暂停；预测仍会随核心来源的新内容刷新。`,
-    `Lite mode: the model is frozen at its training cutoff (${trainedThrough}). Training, evaluation and settlement are paused; the forecast still refreshes from new core-source posts.`,
-  );
 }
 
 function renderDataStatus(forecast, health, readiness) {
@@ -1338,7 +1321,6 @@ function renderDataStatus(forecast, health, readiness) {
 
 function renderHealth(forecastResult, healthResult, readinessResult) {
   const health = healthResult.data ?? {};
-  renderLiteMode(health);
   const readiness = readinessResult.data ?? {};
   const forecast = forecastResult.data;
   const exact = health.provider_freshness?.exact ?? readiness.provider_freshness?.groups?.exact;
@@ -1366,9 +1348,10 @@ function renderHealth(forecastResult, healthResult, readinessResult) {
   if (sourceFreshnessBlocked) {
     setStatus("error", tr("核心来源异常 · 预测已暂停", "Core source issue · Forecast paused"));
   } else if (provisional) {
-    setStatus("warning", health.lite_mode
-      ? tr("试用模型 · 严格验证已暂停", "Trial model · Strict validation paused")
-      : tr("试用模型 · 严格验证积累中", "Trial model · Strict validation accumulating"));
+    setStatus(
+      "warning",
+      tr("试用模型 · 严格验证积累中", "Trial model · Strict validation accumulating"),
+    );
   } else if (coverageWaiting || evaluationWaiting) {
     setStatus(
       "warning",

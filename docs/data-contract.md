@@ -122,54 +122,78 @@ not from the day on which the collector happened to observe it. A later completi
 statement revises or supersedes the same outcome instead of creating a second
 event.
 
-### `feature_snapshot`
+### v2 directory layout (`0.8.0`)
 
-An immutable feature vector with its forecast target, knowledge cutoff, feature
-schema version, provider coverage, and exact source record references.
-Writer `as-of-feature-builder/0.3.3` stores only the 14 active model inputs in
-`features`; quality remains in `data_quality`. The writer version is part of the
-snapshot identity so replaying an old cutoff cannot overwrite or collide with an
-older payload. Existing snapshots retain their original fields and remain
-readable. The model feature schema and numerical inputs are unchanged.
+```text
+<data_dir>/
+├── canonical/                 # Plane 2 append-only fact store (tail self-healed on open)
+│   ├── raw_observation.jsonl
+│   ├── normalized_signal.jsonl
+│   ├── event_candidate.jsonl
+│   ├── impact_episode.jsonl
+│   ├── reset_outcome.jsonl
+│   ├── audit/
+│   │   └── coverage_assertion.jsonl
+│   └── blobs/<namespace>/<sha256>.json
+├── state/                     # Plane 2 mutable cursors & collector runtime
+│   ├── collector-runtime.json
+│   ├── <provider>-provider.json
+│   ├── normalization.json
+│   ├── reset-review.json
+│   ├── publication-projection.json
+│   └── corrupt-tails/         # Backups of power-loss truncated JSONL tails
+├── models/                    # Plane 3 deployed portable models (hot-reloaded by Plane 2)
+│   ├── active-model.json
+│   └── artifacts/<sha256>.json
+├── published/                 # Plane 2/3 atomic read models consumed read-only by Plane 1
+│   ├── serving-snapshot.json
+│   ├── calibration-profiles.json
+│   ├── evaluation-summary.json
+│   ├── publication-events.jsonl
+│   ├── publication-events-meta.json
+│   ├── forecast-inputs.jsonl  # Bounded rolling stream (default 2,016 entries)
+│   └── forecast-inputs-meta.json
+└── delivery/                  # Plane 1 write-only delivery & telemetry state
+    ├── traffic-monitor.json
+    └── web-push.json
+```
 
-A lite data root (`runtime.lite_mode`) is the one exception to append-only
-retention: it keeps only the snapshots referenced by its latest prediction. It is
-a serving working set exported from a full data root, never the system of record,
-and an export carries only the latest `impact_episode` revision and the forecast
-issued by the full instance's last completed run.
+Persisted `feature_snapshot.jsonl`, sidecar indexes, unbounded `prediction.jsonl`,
+`prediction_settlement.jsonl`, and `blobs/issued-evaluation/` are removed in v2.
+The latest `prediction` record is embedded directly inside `published/serving-snapshot.json`
+with an inline `feature_summary` (`feature_vector_digest`, `slot_count`,
+`feature_count`, `config_hash`, `extractor_semantic_policy_hash`,
+`source_record_count`, `coverage_assertion_refs`).
 
 ### `prediction`
 
 A seven-day list of hourly hazard and derived probabilities, plus the no-reset
-probability, uncertainty, data quality, model version, training cutoff, calibrator,
-and feature snapshot references. `post_outcome_refractory` records the exact
-eligible confirmed outcome revision and a versioned, non-learned hourly-hazard
-multiplier that consumes the completed cycle's near-term expectation, then
-recovers monotonically to one. It is a prediction conditioner, never a negative
-training label. New predictions also record
-`authority_conditioning`: the versioned policy, exact signal revision and asserted
-range when applied, its explicitly prior-only reliability basis, the configured
-within-window mass basis and baseline power, and baseline versus conditioned
-horizon probability. Policy `/2` retains historical intraday shape through a
-tempered complete-range first-event allocation instead of interpreting a
-day-level assertion as 24 equally likely hours. `recurrence_anchor` points to the exact
-latest confirmed outcome revision used to start the current next-reset cycle.
-Refractory conditioning runs before authority timing, so a genuinely new authority
-statement after completion can raise the forecast again.
-These fields provide lineage; neither turns an announcement into a confirmed
-outcome.
+probability, uncertainty, data quality, model version/architecture/compute backend,
+training cutoff, calibrator, and compact inline `feature_summary` (rather than
+168 persisted `feature_snapshot` disk records). `post_outcome_refractory` records
+the exact eligible confirmed outcome revision and a versioned, non-learned
+hourly-hazard multiplier that consumes the completed cycle's near-term expectation,
+then recovers monotonically to one. It is a prediction conditioner, never a
+negative training label. Predictions also record `authority_conditioning`: the
+versioned policy, exact signal revision and asserted range when applied, its
+explicitly prior-only reliability basis, the configured within-window mass basis
+and baseline power, and baseline versus conditioned horizon probability.
+`recurrence_anchor` points to the exact latest confirmed outcome revision used to
+start the current next-reset cycle. Refractory conditioning runs before authority
+timing, so a genuinely new authority statement after completion can raise the
+forecast again. These fields provide lineage; neither turns an announcement into
+a confirmed outcome.
 
-### `prediction_settlement`
+### Offline batch contracts (`training-bundle/1` and `model-bundle/1`)
 
-An immutable assessment of the as-issued prediction's current four-hour window.
-It is `pending` before maturity, `positive` only when a confirmed outcome overlaps,
-`negative` only with adequate confirmation-source coverage, and `censored` when the
-window matured without adequate coverage. Every decision retains the exact
-`coverage_assertion_refs` and a hash of the complete assertion snapshot used at
-`settled_at`; a negative is valid only when those assertions jointly cover the
-whole half-open window. A later outcome, superseding/revoked coverage assertion,
-or coverage backfill creates a new revision that supersedes the exact earlier
-settlement.
+- `schemas/training-bundle.schema.json`: self-contained causal export (`manifest.json`,
+  `train_dataset.json`, `walk_forward_folds.json` with deduplicated `row_pool`,
+  pre-extracted refractory/authority conditioning parameters, and 28-horizon
+  calibration labels, plus `canonical_excerpt/`).
+- `schemas/model-bundle.schema.json`: compute-agnostic output package (`manifest.json`,
+  `model.json` as `portable-model/1`, `evaluation-summary.json` as
+  `offline-evaluation-summary/1`, and `calibration-profiles.json` as
+  `calibration-profiles/1`).
 
 ## Non-canonical publication events
 

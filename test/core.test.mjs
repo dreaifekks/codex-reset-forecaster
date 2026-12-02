@@ -110,43 +110,6 @@ function observation(text = "Example", providerItemId = "1") {
   });
 }
 
-function featureSnapshot(naturalKey, marker = "feature") {
-  return createRecord({
-    recordType: "feature_snapshot",
-    naturalKey,
-    createdAt: "2026-01-01T00:00:00Z",
-    producer: producer("feature-test", "1"),
-    data: {
-      knowledge_cutoff: "2026-01-01T00:00:00Z",
-      config_hash: `sha256:${"a".repeat(64)}`,
-      feature_schema_version: "reset-features/test",
-      taxonomy_version: "reset-taxonomy/test",
-      deduplication_version: "reset-dedup/test",
-      timezone_database_version: "tzdb/test",
-      extractor_model: "deterministic-rules",
-      extractor_model_version: "test",
-      extractor_prompt_version: "reset-extract/test",
-      extractor_semantic_policy_hash: `sha256:${"b".repeat(64)}`,
-      target: {
-        start: "2026-01-01T00:00:00Z",
-        end: "2026-01-01T01:00:00Z",
-        base_slot: "PT1H",
-        display_horizon: "PT4H",
-      },
-      features: { marker },
-      data_quality: {
-        provider_coverage: 1,
-        outcome_sample_count: 1,
-        sample_sufficiency: 0.05,
-        out_of_distribution: true,
-        max_delay_seconds: 0,
-      },
-      source_record_refs: [],
-      coverage_assertion_refs: [],
-    },
-  });
-}
-
 function trackCanonicalReadStreams(filePath) {
   const originalCreateReadStream = nodeFs.createReadStream;
   const calls = [];
@@ -388,276 +351,46 @@ test("JSONL store reuses deterministic first revisions with a bounded scan", asy
   );
 });
 
-test("JSONL store uses the feature snapshot exact index without a full scan", async (t) => {
+test("JSONL store rejects deprecated bloat record types under canonical/", async (t) => {
   const store = await temporaryStore(t);
-  const first = featureSnapshot("slot:1", "first");
-  const second = featureSnapshot("slot:2", "缓存🙂");
-  assert.deepEqual(
-    (await store.appendOrReuseMany([first, second])).map(
-      (result) => result.inserted,
-    ),
-    [true, true],
-  );
-
-  const indexPath = path.join(
-    store.indexesDir,
-    "feature_snapshot.exact.jsonl",
-  );
-  const checkpointPath = path.join(
-    store.indexesDir,
-    "feature_snapshot.exact.checkpoint.json",
-  );
-  const initialEntries = (await fs.readFile(indexPath, "utf8"))
-    .trim()
-    .split("\n")
-    .map((line) => JSON.parse(line));
-  assert.equal(
-    initialEntries[1].offset,
-    Buffer.byteLength(`${JSON.stringify(first)}\n`),
-  );
-  const canonical = await fs.readFile(store.recordPath("feature_snapshot"));
-  for (const entry of initialEntries) {
-    const serialized = canonical
-      .subarray(entry.offset, entry.offset + entry.length - 1)
-      .toString("utf8");
-    const record = JSON.parse(serialized);
-    assert.equal(record.record_id, entry.record_id);
-    assert.equal(record.revision, entry.revision);
+  for (const deprecated of ["feature_snapshot", "prediction", "prediction_settlement"]) {
+    assert.throws(
+      () => store.recordPath(deprecated),
+      /Unsupported canonical record type/,
+    );
   }
+});
 
-  const restarted = await new JsonlStore(store.root).init();
-  const tracker = trackCanonicalReadStreams(
-    restarted.recordPath("feature_snapshot"),
-  );
-  try {
-    const selected = await restarted.allByRefs("feature_snapshot", [
-      recordRef(second),
-      { record_id: "feat_missing", revision: 1 },
-      recordRef(first),
-    ]);
-    assert.deepEqual(selected, [second, first]);
+test("JSONL store heals truncated partial JSONL tails on startup and backs up corrupt bytes", async (t) => {
+  const store = await temporaryStore(t);
+  const first = observation("healthy-record", "31");
+  await store.append(first);
+  const rawPath = store.recordPath("raw_observation");
+  const partialTail = '{"record_id":"obs_truncated","revision":1,"data":{"half_written":true';
+  await fs.appendFile(rawPath, partialTail, "utf8");
 
-    const regeneratedSecond = featureSnapshot("slot:2", "regenerated");
-    const third = featureSnapshot("slot:3", "third");
-    const reused = await restarted.appendOrReuseMany([
-      regeneratedSecond,
-      third,
-    ]);
-    assert.deepEqual(reused.map((result) => result.inserted), [false, true]);
-    assert.deepEqual(reused[0].record, second);
-    assert.deepEqual(reused[1].record, third);
-  } finally {
-    tracker.restore();
-  }
-  assert.deepEqual(tracker.calls, []);
+  const warnings = [];
+  const reopened = await new JsonlStore(store.root, {
+    logger: { warn(msg) { warnings.push(msg); }, error() {}, info() {} },
+  }).init();
+  assert.equal(reopened.lastRepairs.length, 1);
+  assert.equal(reopened.lastRepairs[0].repaired, true);
+  assert.equal(warnings.length, 1);
+  assert.deepEqual(await reopened.all("raw_observation"), [first]);
 
-  const checkpoint = JSON.parse(await fs.readFile(checkpointPath, "utf8"));
+  const backups = await fs.readdir(reopened.corruptTailsDir);
+  assert.equal(backups.length, 1);
   assert.equal(
-    checkpoint.canonical_bytes,
-    (await fs.stat(store.recordPath("feature_snapshot"))).size,
-  );
-  assert.equal(checkpoint.exact_entry_count, 3);
-});
-
-test("JSONL store recovers a canonical feature tail ahead of its index", async (t) => {
-  const store = await temporaryStore(t);
-  const first = featureSnapshot("recovery:1", "first");
-  await store.appendOrReuseMany([first]);
-  const checkpointPath = path.join(
-    store.indexesDir,
-    "feature_snapshot.exact.checkpoint.json",
-  );
-  const before = JSON.parse(await fs.readFile(checkpointPath, "utf8"));
-
-  const second = featureSnapshot("recovery:2", "canonical-tail🙂");
-  const correction = createRecord({
-    recordType: "feature_snapshot",
-    naturalKey: "recovery:2",
-    createdAt: "2026-01-01T01:00:00Z",
-    revision: 2,
-    supersedes: recordRef(second),
-    producer: producer("feature-test", "1"),
-    data: {
-      ...second.data,
-      features: { marker: "corrected-canonical-tail" },
-    },
-  });
-  await fs.appendFile(
-    store.recordPath("feature_snapshot"),
-    `${JSON.stringify(second)}\n${JSON.stringify(correction)}\n`,
-    "utf8",
-  );
-  const canonicalSize = (await fs.stat(
-    store.recordPath("feature_snapshot"),
-  )).size;
-
-  const restarted = await new JsonlStore(store.root).init();
-  const tracker = trackCanonicalReadStreams(
-    restarted.recordPath("feature_snapshot"),
-  );
-  let reused;
-  try {
-    reused = await restarted.appendOrReuseMany([
-      featureSnapshot("recovery:2", "regenerated"),
-    ]);
-  } finally {
-    tracker.restore();
-  }
-  assert.equal(reused[0].inserted, false);
-  assert.deepEqual(reused[0].record, correction);
-  assert.equal(
-    (await fs.stat(store.recordPath("feature_snapshot"))).size,
-    canonicalSize,
-  );
-  assert.equal(tracker.calls.length, 1);
-  assert.equal(tracker.calls[0].start, before.canonical_bytes);
-  assert.equal(tracker.calls[0].end, canonicalSize - 1);
-
-  const after = JSON.parse(await fs.readFile(checkpointPath, "utf8"));
-  assert.equal(after.canonical_bytes, canonicalSize);
-  assert.equal(after.exact_entry_count, 3);
-  const verified = await new JsonlStore(store.root).init();
-  assert.deepEqual(
-    await verified.allByRefs("feature_snapshot", [
-      recordRef(second),
-      recordRef(correction),
-    ]),
-    [second, correction],
-  );
-});
-
-test("feature snapshot index authenticates its committed content before reuse", async (t) => {
-  const store = await temporaryStore(t);
-  const first = featureSnapshot("index-bitflip:1", "first");
-  const second = featureSnapshot("index-bitflip:2", "second");
-  await store.appendOrReuseMany([first, second]);
-
-  const canonicalPath = store.recordPath("feature_snapshot");
-  const canonicalBefore = await fs.readFile(canonicalPath, "utf8");
-  const indexPath = path.join(
-    store.indexesDir,
-    "feature_snapshot.exact.jsonl",
-  );
-  const lines = (await fs.readFile(indexPath, "utf8")).trimEnd().split("\n");
-  const corrupted = JSON.parse(lines[0]);
-  const finalCharacter = corrupted.record_id.at(-1);
-  corrupted.record_id = `${corrupted.record_id.slice(0, -1)}${
-    finalCharacter === "a" ? "b" : "a"
-  }`;
-  const corruptedLine = JSON.stringify(corrupted);
-  assert.equal(Buffer.byteLength(corruptedLine), Buffer.byteLength(lines[0]));
-  lines[0] = corruptedLine;
-  await fs.writeFile(indexPath, `${lines.join("\n")}\n`, "utf8");
-
-  const restarted = await new JsonlStore(store.root).init();
-  const reused = await restarted.appendOrReuseMany([
-    featureSnapshot("index-bitflip:1", "regenerated"),
-  ]);
-  assert.equal(reused[0].inserted, false);
-  assert.deepEqual(reused[0].record, first);
-  assert.equal(await fs.readFile(canonicalPath, "utf8"), canonicalBefore);
-
-  const rebuiltEntries = (await fs.readFile(indexPath, "utf8"))
-    .trimEnd()
-    .split("\n")
-    .map((line) => JSON.parse(line));
-  assert.deepEqual(
-    rebuiltEntries.map((entry) => entry.record_id),
-    [first.record_id, second.record_id],
-  );
-  const checkpoint = JSON.parse(await fs.readFile(
-    path.join(store.indexesDir, "feature_snapshot.exact.checkpoint.json"),
-    "utf8",
-  ));
-  assert.match(checkpoint.index_chain_sha256, /^[a-f0-9]{64}$/);
-});
-
-test("feature snapshot index collapses legacy created_at-only exact duplicates", async (t) => {
-  const store = await temporaryStore(t);
-  const firstCanonical = featureSnapshot("legacy-concurrent:1", "same");
-  const laterDuplicate = structuredClone(firstCanonical);
-  laterDuplicate.created_at = "2026-01-01T01:00:00.000Z";
-  const canonicalPath = store.recordPath("feature_snapshot");
-  const canonicalBefore = `${JSON.stringify(firstCanonical)}\n${
-    JSON.stringify(laterDuplicate)
-  }\n`;
-  await fs.writeFile(canonicalPath, canonicalBefore, "utf8");
-
-  const restarted = await new JsonlStore(store.root).init();
-  const regenerated = structuredClone(firstCanonical);
-  regenerated.created_at = "2026-01-01T02:00:00.000Z";
-  const reused = await restarted.appendOrReuseMany([regenerated]);
-  assert.equal(reused[0].inserted, false);
-  assert.deepEqual(reused[0].record, firstCanonical);
-  assert.equal(await fs.readFile(canonicalPath, "utf8"), canonicalBefore);
-  assert.deepEqual(
-    await restarted.allByRefs("feature_snapshot", [recordRef(firstCanonical)]),
-    [firstCanonical],
+    await fs.readFile(path.join(reopened.corruptTailsDir, backups[0]), "utf8"),
+    partialTail,
   );
 
-  const indexEntries = (await fs.readFile(
-    path.join(store.indexesDir, "feature_snapshot.exact.jsonl"),
-    "utf8",
-  ))
-    .trimEnd()
-    .split("\n")
-    .map((line) => JSON.parse(line));
-  assert.equal(indexEntries.length, 1);
-  assert.equal(indexEntries[0].offset, 0);
-  const checkpoint = JSON.parse(await fs.readFile(
-    path.join(store.indexesDir, "feature_snapshot.exact.checkpoint.json"),
-    "utf8",
-  ));
-  assert.equal(checkpoint.canonical_bytes, Buffer.byteLength(canonicalBefore));
-  assert.equal(checkpoint.exact_entry_count, 1);
-});
-
-test("feature snapshot index rejects material exact-ref conflicts", async (t) => {
-  const store = await temporaryStore(t);
-  const first = featureSnapshot("legacy-conflict:1", "first");
-  const conflicting = structuredClone(first);
-  conflicting.created_at = "2026-01-01T01:00:00.000Z";
-  conflicting.data.features.marker = "materially-different";
-  const canonicalPath = store.recordPath("feature_snapshot");
-  const canonicalBefore = `${JSON.stringify(first)}\n${JSON.stringify(
-    conflicting,
-  )}\n`;
-  await fs.writeFile(canonicalPath, canonicalBefore, "utf8");
-
-  const restarted = await new JsonlStore(store.root).init();
-  await assert.rejects(
-    () => restarted.allByRefs("feature_snapshot", [recordRef(first)]),
-    (error) => {
-      assert.equal(error.code, "INVALID_RECORD_INDEX");
-      assert.match(error.message, /Conflicting immutable indexed revision/);
-      return true;
-    },
-  );
-  assert.equal(await fs.readFile(canonicalPath, "utf8"), canonicalBefore);
-});
-
-test("feature snapshot index rejects new created_at-only duplicates after migration", async (t) => {
-  const store = await temporaryStore(t);
-  const first = featureSnapshot("post-index-concurrency:1", "same");
-  await store.appendOrReuseMany([first]);
-
-  const duplicate = structuredClone(first);
-  duplicate.created_at = "2026-01-01T01:00:00.000Z";
-  await fs.appendFile(
-    store.recordPath("feature_snapshot"),
-    `${JSON.stringify(duplicate)}\n`,
-    "utf8",
-  );
-
-  const restarted = await new JsonlStore(store.root).init();
-  await assert.rejects(
-    () => restarted.allByRefs("feature_snapshot", [recordRef(first)]),
-    (error) => {
-      assert.equal(error.code, "INVALID_RECORD_INDEX");
-      assert.match(error.message, /Conflicting immutable indexed revision/);
-      return true;
-    },
-  );
+  // Reopening a second time must be a clean no-op (zero infinite repair loop)
+  const reopenedAgain = await new JsonlStore(store.root, {
+    logger: { warn() { throw new Error("unexpected warning on clean reopen"); } },
+  }).init();
+  assert.equal(reopenedAgain.lastRepairs.length, 0);
+  assert.deepEqual(await reopenedAgain.all("raw_observation"), [first]);
 });
 
 test("model aliases retain an immutable artifact that historical predictions can replay", async (t) => {
@@ -774,7 +507,16 @@ test("canonical predictions bind their full horizon, feature snapshots, and trai
         sample_sufficiency: 1,
         independent_evidence_groups: 1,
       },
-      feature_snapshot_refs: [{ record_id: "feat_test", revision: 1 }],
+      feature_summary: {
+        feature_schema_version: "reset-features/0.3.1",
+        feature_vector_digest: `sha256:${"d".repeat(64)}`,
+        slot_count: 1,
+        feature_count: 14,
+        config_hash: `sha256:${"e".repeat(64)}`,
+        extractor_semantic_policy_hash: `sha256:${"f".repeat(64)}`,
+        source_record_count: 0,
+        coverage_assertion_refs: [],
+      },
       model: {
         family: "ridge_logistic_discrete_time_hazard",
         version: "reset-model/test",
@@ -855,9 +597,15 @@ test("canonical predictions bind their full horizon, feature snapshots, and trai
   assert.throws(
     () => assertCanonicalRecord({
       ...prediction,
-      data: { ...prediction.data, feature_snapshot_refs: [] },
+      data: {
+        ...prediction.data,
+        feature_summary: {
+          ...prediction.data.feature_summary,
+          slot_count: 0,
+        },
+      },
     }),
-    /one feature snapshot/,
+    /feature_summary invalid/,
   );
   assert.throws(
     () => assertCanonicalRecord({
@@ -1079,40 +827,56 @@ test("renewal-periodic baseline uses only outcomes known by the cutoff", () => {
   );
 });
 
-test("hourly scheduler records success and does not overlap manual runs", async (t) => {
+test("collector scheduler records heartbeat and runs serially without online retraining", async (t) => {
   const store = await temporaryStore(t);
   let calls = 0;
   const scheduler = startScheduler({
     store,
     config: {
-      runtime: { run_on_start: false, retrain_interval_hours: 24 },
+      runtime: { run_on_start: false, scheduler_interval_minutes: 10 },
     },
     now: () => new Date("2026-07-22T18:30:00Z"),
     logger: { info() {}, error() {} },
-    run: async (_store, _config, options) => {
+    heartbeatIntervalMs: 0,
+    run: async (targetStore, _config, options) => {
       calls += 1;
       assert.equal(options.collect, true);
-      assert.equal(options.retrain, true);
-      assert.equal(options.now, undefined);
+      assert.equal(options.process, true);
+      assert.equal(options.projectNotifications, true);
+      assert.equal("retrain" in options, false, "collector scheduler never runs online training");
       assert.equal(typeof options.clock, "function");
+      assert.equal(typeof options.modelLoader?.load, "function");
+      const runtimeState = {
+        last_status: "completed",
+        last_prediction_id: "pred_test",
+        last_error: null,
+        current_run_started_at: null,
+        last_timing: { knowledge_cutoff: "2026-07-22T18:30:00.000Z" },
+      };
+      await targetStore.writeState("collector-runtime", runtimeState);
       return {
-        training: {},
+        status: "completed",
         forecast: { prediction: { record_id: "pred_test" } },
+        runtime_state: runtimeState,
         timing: { knowledge_cutoff: "2026-07-22T18:30:00.000Z" },
       };
     },
   });
-  t.after(() => scheduler.stop());
+  t.after(async () => {
+    scheduler.stop();
+    await scheduler.waitForIdle();
+  });
   await scheduler.runNow();
   assert.equal(calls, 1);
-  const state = await store.readState("runtime");
+  const state = await store.readState("collector-runtime");
   assert.equal(state.last_prediction_id, "pred_test");
   assert.equal(state.last_error, null);
   assert.equal(state.current_run_started_at, null);
   assert.equal(state.last_timing.knowledge_cutoff, "2026-07-22T18:30:00.000Z");
+  assert.equal(state.heartbeat_at, "2026-07-22T18:30:00.000Z");
 });
 
-test("scheduler stop can wait for an in-flight pipeline to finish", async (t) => {
+test("collector scheduler stop can wait for an in-flight round to finish", async (t) => {
   const store = await temporaryStore(t);
   let markStarted;
   let releaseRun;
@@ -1125,23 +889,31 @@ test("scheduler stop can wait for an in-flight pipeline to finish", async (t) =>
   const scheduler = startScheduler({
     store,
     config: {
-      runtime: { run_on_start: true, retrain_interval_hours: 24 },
+      runtime: { run_on_start: true, scheduler_interval_minutes: 10 },
     },
     now: () => new Date("2026-07-22T18:30:00Z"),
     logger: { info() {}, error() {} },
-    run: async () => {
+    heartbeatIntervalMs: 0,
+    run: async (targetStore) => {
       markStarted();
       await gate;
+      const runtimeState = {
+        last_status: "completed",
+        last_prediction_id: "pred_shutdown",
+      };
+      await targetStore.writeState("collector-runtime", runtimeState);
       return {
         status: "completed",
-        training: {},
         forecast: { prediction: { record_id: "pred_shutdown" } },
+        runtime_state: runtimeState,
         collection: {},
-        timing: { knowledge_cutoff: "2026-07-22T18:30:00.000Z" },
       };
     },
   });
-  t.after(() => scheduler.stop());
+  t.after(async () => {
+    scheduler.stop();
+    await scheduler.waitForIdle();
+  });
   await started;
   scheduler.stop();
   let idle = false;
@@ -1154,46 +926,58 @@ test("scheduler stop can wait for an in-flight pipeline to finish", async (t) =>
   await waiting;
   assert.equal(idle, true);
   assert.equal(
-    (await store.readState("runtime", {})).last_prediction_id,
+    (await store.readState("collector-runtime", {})).last_prediction_id,
     "pred_shutdown",
   );
 });
 
-test("scheduler final-state hooks run after success without becoming pipeline failures", async (t) => {
+test("collector scheduler final-state hooks run after success without becoming round failures", async (t) => {
   const store = await temporaryStore(t);
   const callbacks = [];
   const errors = [];
   const scheduler = startScheduler({
     store,
     config: {
-      runtime: { run_on_start: false, retrain_interval_hours: 24 },
+      runtime: { run_on_start: false, scheduler_interval_minutes: 10 },
     },
     now: () => new Date("2026-07-22T18:30:00.000Z"),
     logger: { info() {}, error(message) { errors.push(message); } },
-    run: async () => ({
-      status: "completed",
-      training: {},
-      forecast: { prediction: { record_id: "pred_hook" } },
-      collection: {},
-      timing: { knowledge_cutoff: "2026-07-22T18:30:00.000Z" },
-    }),
+    heartbeatIntervalMs: 0,
+    run: async (targetStore) => {
+      const runtimeState = {
+        current_run_started_at: null,
+        last_status: "completed",
+        last_prediction_id: "pred_hook",
+        last_error: null,
+      };
+      await targetStore.writeState("collector-runtime", runtimeState);
+      return {
+        status: "completed",
+        forecast: { prediction: { record_id: "pred_hook" } },
+        runtime_state: runtimeState,
+        collection: {},
+      };
+    },
     afterState: async (context) => {
       callbacks.push({ name: "afterState", context });
-      const persisted = await store.readState("runtime");
+      const persisted = await store.readState("collector-runtime");
       assert.equal(persisted.current_run_started_at, null);
       assert.equal(persisted.last_prediction_id, "pred_hook");
       throw new Error("snapshot warmup failed");
     },
     afterRun: async (context) => {
       callbacks.push({ name: "afterRun", context });
-      const persisted = await store.readState("runtime");
+      const persisted = await store.readState("collector-runtime");
       assert.equal(persisted.last_status, "completed");
     },
   });
-  t.after(() => scheduler.stop());
+  t.after(async () => {
+    scheduler.stop();
+    await scheduler.waitForIdle();
+  });
 
   await scheduler.runNow();
-  const state = await store.readState("runtime");
+  const state = await store.readState("collector-runtime");
   assert.equal(state.last_status, "completed");
   assert.equal(state.last_error, null);
   assert.deepEqual(callbacks.map((entry) => entry.name), [
@@ -1205,125 +989,63 @@ test("scheduler final-state hooks run after success without becoming pipeline fa
     message.includes("afterState callback failed: Error: snapshot warmup failed")
   ));
   assert.ok(!errors.some((message) =>
-    message.includes("forecast pipeline failed")
+    message.includes("collector round failed")
   ));
 });
 
-test("scheduler final-state hooks observe persisted pipeline failures", async (t) => {
+test("collector scheduler final-state hooks observe round exceptions", async (t) => {
   const store = await temporaryStore(t);
   const callbacks = [];
   const scheduler = startScheduler({
     store,
     config: {
-      runtime: { run_on_start: false, retrain_interval_hours: 24 },
+      runtime: { run_on_start: false, scheduler_interval_minutes: 10 },
     },
     now: () => new Date("2026-07-22T18:30:00.000Z"),
     logger: { info() {}, error() {} },
-    run: async () => {
-      throw new Error("pipeline test failure");
+    heartbeatIntervalMs: 0,
+    run: async (targetStore) => {
+      await targetStore.writeState("collector-runtime", {
+        current_run_started_at: null,
+        last_status: "error",
+        last_error: "collector test failure",
+      });
+      throw new Error("collector test failure");
     },
     afterState: async (context) => {
       callbacks.push(context);
-      const persisted = await store.readState("runtime");
+      const persisted = await store.readState("collector-runtime");
       assert.equal(persisted.current_run_started_at, null);
       assert.equal(persisted.last_status, "error");
-      assert.equal(persisted.last_error, "pipeline test failure");
+      assert.equal(persisted.last_error, "collector test failure");
     },
   });
-  t.after(() => scheduler.stop());
+  t.after(async () => {
+    scheduler.stop();
+    await scheduler.waitForIdle();
+  });
 
   await scheduler.runNow();
   assert.equal(callbacks.length, 1);
   assert.equal(callbacks[0].status, "failure");
   assert.equal(callbacks[0].pipeline_status, "error");
-  assert.equal(callbacks[0].error.message, "pipeline test failure");
+  assert.equal(callbacks[0].error.message, "collector test failure");
 });
 
-test("scheduler can refresh collection and forecasts on ten-minute boundaries", async (t) => {
+test("collector scheduler schedules on ten-minute boundaries and wakes early for coverage stability", async (t) => {
   const store = await temporaryStore(t);
   const scheduler = startScheduler({
     store,
     config: {
       runtime: {
         run_on_start: false,
-        retrain_interval_hours: 24,
         scheduler_delay_seconds: 5,
         scheduler_interval_minutes: 10,
       },
     },
     now: () => new Date("2026-07-22T18:31:00.000Z"),
     logger: { info() {}, error() {} },
-    run: async () => ({
-      status: "completed",
-      training: {},
-      forecast: { prediction: { record_id: "pred_ten_minute" } },
-      collection: {},
-      timing: { knowledge_cutoff: "2026-07-22T18:31:00.000Z" },
-    }),
-  });
-  t.after(() => scheduler.stop());
-  assert.equal(scheduler.nextRunAt, "2026-07-22T18:40:05.000Z");
-});
-
-test("hourly scheduler records coverage observation as waiting, not failure", async (t) => {
-  const store = await temporaryStore(t);
-  const coverageWaiting = {
-    schema_version: "coverage-waiting/1",
-    status: "waiting_for_coverage",
-    reason_code: "coverage_stability_observation_pending",
-    providers: ["authority_ledger"],
-    candidate_count: 12,
-    earliest_first_observed_at: "2026-07-22T12:00:00.000Z",
-    earliest_recheck_at: "2026-07-22T18:00:00.000Z",
-    recheck_due: true,
-    observed_at: "2026-07-22T18:30:00.000Z",
-  };
-  const scheduler = startScheduler({
-    store,
-    config: {
-      runtime: { run_on_start: false, retrain_interval_hours: 24 },
-    },
-    now: () => new Date("2026-07-22T18:30:00Z"),
-    logger: { info() {}, error() {} },
-    run: async () => ({
-      status: "waiting_for_coverage",
-      coverage_waiting: coverageWaiting,
-      training: {
-        succeeded: false,
-        skipped: true,
-        reason_code: coverageWaiting.reason_code,
-      },
-      forecast: null,
-      collection: {},
-      timing: { knowledge_cutoff: "2026-07-22T18:30:00.000Z" },
-    }),
-  });
-  t.after(() => scheduler.stop());
-
-  await scheduler.runNow();
-  const state = await store.readState("runtime");
-  assert.equal(state.last_status, "waiting_for_coverage");
-  assert.deepEqual(state.last_waiting, coverageWaiting);
-  assert.equal(state.last_error, null);
-  assert.equal(state.last_failure_at, undefined);
-  assert.equal(state.last_prediction_id, null);
-  assert.equal(state.last_success_at, "2026-07-22T18:30:00.000Z");
-});
-
-test("coverage stability recheck wakes at its deadline before the next hour", async (t) => {
-  const store = await temporaryStore(t);
-  const current = new Date("2026-07-26T03:00:05.000Z");
-  const scheduler = startScheduler({
-    store,
-    config: {
-      runtime: {
-        run_on_start: false,
-        retrain_interval_hours: 24,
-        scheduler_delay_seconds: 5,
-      },
-    },
-    now: () => new Date(current),
-    logger: { info() {}, error() {} },
+    heartbeatIntervalMs: 0,
     run: async () => ({
       status: "waiting_for_coverage",
       coverage_waiting: {
@@ -1332,296 +1054,23 @@ test("coverage stability recheck wakes at its deadline before the next hour", as
         reason_code: "coverage_stability_observation_pending",
         providers: ["historical_monitor"],
         candidate_count: 180,
-        earliest_first_observed_at: "2026-07-25T21:07:11.000Z",
-        earliest_recheck_at: "2026-07-26T03:07:11.000Z",
+        earliest_first_observed_at: "2026-07-22T12:35:00.000Z",
+        earliest_recheck_at: "2026-07-22T18:35:00.000Z",
         recheck_due: false,
-        observed_at: "2026-07-26T03:00:05.000Z",
-      },
-      training: { succeeded: false, skipped: true },
-      forecast: null,
-      collection: {},
-      timing: { knowledge_cutoff: "2026-07-26T03:00:05.000Z" },
-    }),
-  });
-  t.after(() => scheduler.stop());
-
-  await scheduler.runNow();
-  assert.equal(scheduler.nextRunAt, "2026-07-26T03:07:16.000Z");
-});
-
-test("evaluation waiting still wakes a new coverage candidate at its exact deadline", async (t) => {
-  const store = await temporaryStore(t);
-  const current = new Date("2026-07-26T12:00:05.000Z");
-  const evaluationWaiting = {
-    schema_version: "evaluation-waiting/1",
-    status: "waiting_for_evaluation",
-    reason_code: "walk_forward_fold_pending",
-    evaluation_cutoff: "2026-07-26T12:00:00.000Z",
-    accepted_fold_count: 0,
-    rejected_fold_count: 0,
-    evaluated_windows: 0,
-    evaluated_events: 0,
-    minimum_evaluation_windows: 1008,
-    minimum_evaluation_events: 20,
-  };
-  const scheduler = startScheduler({
-    store,
-    config: {
-      runtime: {
-        run_on_start: false,
-        retrain_interval_hours: 24,
-        scheduler_delay_seconds: 5,
-      },
-    },
-    now: () => new Date(current),
-    logger: { info() {}, error() {} },
-    run: async () => ({
-      status: "waiting_for_evaluation",
-      evaluation_waiting: evaluationWaiting,
-      training: { succeeded: false, skipped: true, evaluation: null },
-      forecast: null,
-      collection: {
-        historical_monitor: {
-          ok: true,
-          required: true,
-          coverage_waiting: {
-            schema_version: "coverage-waiting/1",
-            status: "observing",
-            reason_code: "coverage_stability_observation_pending",
-            provider_id: "historical_monitor",
-            candidate_count: 1,
-            earliest_first_observed_at: "2026-07-26T06:00:08.014Z",
-            earliest_recheck_at: "2026-07-26T12:00:08.014Z",
-            observed_at: "2026-07-26T12:00:05.000Z",
-          },
-        },
-      },
-      timing: { knowledge_cutoff: "2026-07-26T12:00:05.000Z" },
-    }),
-  });
-  t.after(() => scheduler.stop());
-
-  await scheduler.runNow();
-  assert.equal(scheduler.nextRunAt, "2026-07-26T12:00:13.014Z");
-});
-
-test("hourly scheduler records evaluation waiting and does not refit every hour", async (t) => {
-  const store = await temporaryStore(t);
-  const evaluationWaiting = {
-    schema_version: "evaluation-waiting/1",
-    status: "waiting_for_evaluation",
-    reason_code: "walk_forward_fold_pending",
-    evaluation_cutoff: "2026-07-25T20:00:00.000Z",
-    accepted_fold_count: 0,
-    rejected_fold_count: 0,
-    evaluated_windows: 0,
-    evaluated_events: 0,
-    minimum_evaluation_windows: 1008,
-    minimum_evaluation_events: 20,
-  };
-  const promotionGuard = {
-    schema_version: "live-forecast-promotion-guard/1",
-    mode: "bootstrap_enforced",
-    passed: true,
-    blockers: [],
-  };
-  const retrainValues = [];
-  const scheduler = startScheduler({
-    store,
-    config: {
-      runtime: { run_on_start: false, retrain_interval_hours: 24 },
-    },
-    now: () => new Date("2026-07-25T20:30:00.000Z"),
-    logger: { info() {}, error() {} },
-    run: async (_store, _config, options) => {
-      retrainValues.push(options.retrain);
-      return {
-        status: "waiting_for_evaluation",
-        evaluation_waiting: evaluationWaiting,
-        training: {
-          succeeded: options.retrain,
-          skipped: !options.retrain,
-          evaluation: null,
-          promotion_guard: options.retrain ? promotionGuard : null,
-        },
-        forecast: null,
-        collection: {},
-        timing: { knowledge_cutoff: "2026-07-25T20:30:00.000Z" },
-      };
-    },
-  });
-  t.after(() => scheduler.stop());
-
-  await scheduler.runNow();
-  await scheduler.runNow();
-
-  assert.deepEqual(retrainValues, [true, false]);
-  const state = await store.readState("runtime");
-  assert.equal(state.last_status, "waiting_for_evaluation");
-  assert.deepEqual(state.last_evaluation_waiting, evaluationWaiting);
-  assert.deepEqual(state.last_promotion_guard, promotionGuard);
-  assert.equal(state.last_training_at, "2026-07-25T20:30:00.000Z");
-  assert.equal(
-    state.last_retrain_requested_at,
-    "2026-07-25T20:30:00.000Z",
-  );
-  assert.equal(state.last_prediction_id, null);
-  assert.equal(state.last_error, null);
-  assert.equal(state.last_failure_at, undefined);
-});
-
-test("scheduler preserves a reused-challenger guard rejection as a structured terminal state", async (t) => {
-  const store = await temporaryStore(t);
-  const promotionGuard = {
-    schema_version: "live-forecast-promotion-guard/1",
-    mode: "bootstrap_enforced",
-    passed: false,
-    blockers: [
-      "bootstrap_probability_saturation_with_positive_clip_bound_contribution",
-    ],
-  };
-  const scheduler = startScheduler({
-    store,
-    config: {
-      runtime: { run_on_start: false, retrain_interval_hours: 24 },
-    },
-    now: () => new Date("2026-07-25T20:30:00.000Z"),
-    logger: { info() {}, error() {} },
-    run: async () => ({
-      status: "promotion_blocked",
-      promotion_guard: promotionGuard,
-      training: {
-        succeeded: false,
-        skipped: true,
-        reused_challenger: true,
-        promotion_guard: promotionGuard,
-        promotion: {
-          promoted: false,
-          reason: "live_forecast_promotion_guard_rejected",
-        },
+        observed_at: "2026-07-22T18:31:00.000Z",
       },
       forecast: null,
       collection: {},
-      timing: { knowledge_cutoff: "2026-07-25T20:30:00.000Z" },
     }),
   });
-  t.after(() => scheduler.stop());
-
-  await scheduler.runNow();
-  const state = await store.readState("runtime");
-  assert.equal(state.last_status, "promotion_blocked");
-  assert.deepEqual(state.last_promotion_guard, promotionGuard);
-  assert.equal(
-    state.last_promotion_status,
-    "live_forecast_promotion_guard_rejected",
-  );
-  assert.equal(state.last_prediction_id, null);
-  assert.equal(state.last_error, null);
-  assert.equal(state.last_failure_at, undefined);
-});
-
-test("evaluation waiting can keep a compatible champion forecast in service", async (t) => {
-  const store = await temporaryStore(t);
-  const scheduler = startScheduler({
-    store,
-    config: {
-      runtime: { run_on_start: false, retrain_interval_hours: 24 },
-    },
-    now: () => new Date("2026-07-25T20:30:00.000Z"),
-    logger: { info() {}, error() {} },
-    run: async () => ({
-      status: "waiting_for_evaluation",
-      evaluation_waiting: {
-        schema_version: "evaluation-waiting/1",
-        status: "waiting_for_evaluation",
-        reason_code: "evaluation_sample_threshold_not_met",
-        evaluation_cutoff: "2026-07-25T20:00:00.000Z",
-        accepted_fold_count: 1,
-        rejected_fold_count: 0,
-        evaluated_windows: 165,
-        evaluated_events: 2,
-        minimum_evaluation_windows: 1008,
-        minimum_evaluation_events: 20,
-      },
-      training: { succeeded: true },
-      forecast: { prediction: { record_id: "pred_champion" } },
-      collection: {},
-      timing: { knowledge_cutoff: "2026-07-25T20:30:00.000Z" },
-    }),
+  t.after(async () => {
+    scheduler.stop();
+    await scheduler.waitForIdle();
   });
-  t.after(() => scheduler.stop());
+  assert.equal(scheduler.nextRunAt, "2026-07-22T18:40:05.000Z");
 
   await scheduler.runNow();
-  const state = await store.readState("runtime");
-  assert.equal(state.last_status, "waiting_for_evaluation");
-  assert.equal(state.last_prediction_id, "pred_champion");
-  assert.equal(state.last_error, null);
-});
-
-test("stable champion fallback keeps serving but exposes the training failure", async (t) => {
-  const store = await temporaryStore(t);
-  const retrainValues = [];
-  const scheduler = startScheduler({
-    store,
-    config: {
-      runtime: { run_on_start: false, retrain_interval_hours: 24 },
-    },
-    now: () => new Date("2026-07-25T20:30:00.000Z"),
-    logger: { info() {}, error() {} },
-    run: async (_store, _config, options) => {
-      retrainValues.push(options.retrain);
-      return {
-        status: "completed_with_training_error",
-        training: {
-          status: "failed",
-          succeeded: false,
-          error: "model artifact write failed",
-        },
-        forecast: { prediction: { record_id: "pred_stable_champion" } },
-        collection: {},
-        timing: { knowledge_cutoff: "2026-07-25T20:30:00.000Z" },
-      };
-    },
-  });
-  t.after(() => scheduler.stop());
-
-  await scheduler.runNow();
-  await scheduler.runNow();
-  assert.deepEqual(retrainValues, [true, false]);
-  const state = await store.readState("runtime");
-  assert.equal(state.last_status, "degraded");
-  assert.equal(state.last_prediction_id, "pred_stable_champion");
-  assert.equal(state.last_error, "model artifact write failed");
-  assert.equal(state.last_success_at, "2026-07-25T20:30:00.000Z");
-  assert.equal(state.last_failure_at, "2026-07-25T20:30:00.000Z");
-  assert.equal(state.last_training_at, null);
-  assert.equal(
-    state.last_retrain_requested_at,
-    "2026-07-25T20:30:00.000Z",
-  );
-});
-
-test("hourly scheduler still records genuine pipeline exceptions as failures", async (t) => {
-  const store = await temporaryStore(t);
-  const scheduler = startScheduler({
-    store,
-    config: {
-      runtime: { run_on_start: false, retrain_interval_hours: 24 },
-    },
-    now: () => new Date("2026-07-25T20:30:00.000Z"),
-    logger: { info() {}, error() {} },
-    run: async () => {
-      throw new Error("model artifact write failed");
-    },
-  });
-  t.after(() => scheduler.stop());
-
-  await scheduler.runNow();
-  const state = await store.readState("runtime");
-  assert.equal(state.last_status, "error");
-  assert.equal(state.last_error, "model artifact write failed");
-  assert.equal(state.last_failure_at, "2026-07-25T20:30:00.000Z");
-  assert.equal(state.last_success_at, undefined);
+  assert.equal(scheduler.nextRunAt, "2026-07-22T18:35:05.000Z");
 });
 
 test("as-of selection cannot leak a later correction into an old cutoff", () => {

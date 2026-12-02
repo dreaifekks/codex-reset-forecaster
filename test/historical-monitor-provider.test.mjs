@@ -8,7 +8,8 @@ import {
   historicalDailyLedgerAttestationReasons,
   historicalDailyLedgerContractHash,
 } from "../src/core/coverage-contract.mjs";
-import { processRecords, runPipeline } from "../src/pipeline/run.mjs";
+import { processRecords } from "../src/pipeline/run.mjs";
+import { collectAndProject } from "../src/pipeline/collect-and-project.mjs";
 import {
   HistoricalMonitorProvider,
   parseHistoricalMonitorHtml,
@@ -527,20 +528,14 @@ test("authoritative daily coverage requires two stable snapshots and uses the se
   }]);
 });
 
-test("pipeline waits without training or publishing while coverage stabilizes", async (t) => {
+test("collector waits without publishing a forecast while coverage stabilizes and no active model exists", async (t) => {
   const { clock, config, provider, store } = await authoritativeHarness(t);
-  const result = await runPipeline(store, config, {
+  const result = await collectAndProject(store, config, {
     now: clock.now,
     providerInstances: { historical_monitor: provider },
   });
 
   assert.equal(result.status, "waiting_for_coverage");
-  assert.equal(result.training.succeeded, false);
-  assert.equal(result.training.skipped, true);
-  assert.equal(
-    result.training.reason_code,
-    "coverage_stability_observation_pending",
-  );
   assert.equal(result.forecast, null);
   assert.deepEqual(result.coverage_waiting, {
     schema_version: "coverage-waiting/1",
@@ -561,7 +556,9 @@ test("pipeline waits without training or publishing while coverage stabilizes", 
     ),
     [],
   );
-  assert.deepEqual(await store.all("prediction"), []);
+  const snapshot = await store.readPublishedJson("serving-snapshot", null);
+  assert.equal(snapshot.prediction, null);
+  assert.equal(snapshot.readiness.pipeline_status, "waiting_for_coverage");
 });
 
 test("a hot-switched authority contract forces a fresh stability observation", async (t) => {
@@ -773,7 +770,7 @@ test("tampered authoritative archive semantics fail closed on evidence re-verifi
     .slice("blob://".length)
     .split("/");
   await fs.writeFile(
-    path.join(store.root, "blobs", namespace, fileName),
+    path.join(store.blobsDir, namespace, fileName),
     `${JSON.stringify(snapshot)}\n`,
     "utf8",
   );

@@ -272,7 +272,6 @@
   },
   "runtime": {
     "required_source_providers": null,
-    "lite_mode": false,
     "data_dir": "data",
     "host": "127.0.0.1",
     "port": 8787,
@@ -292,6 +291,7 @@
       "enabled": false,
       "policy_version": "publication-policy/2",
       "bootstrap_mode": "baseline_only",
+      "forecast_input_retention": 2016,
       "outcome_max_delivery_delay_hours": 24,
       "authority_max_delivery_delay_hours": 48,
       "probability_alert": {

@@ -1,33 +1,14 @@
-export const FEATURE_SUPPORT_POLICY_VERSION = "feature-support-gate/1";
+import {
+  DEFAULT_FEATURE_SUPPORT_POLICY,
+  FEATURE_SUPPORT_POLICY_VERSION,
+  assertFeatureSupportPolicy,
+} from "../core/model-policies.mjs";
 
-export const DEFAULT_FEATURE_SUPPORT_POLICY = Object.freeze({
-  version: FEATURE_SUPPORT_POLICY_VERSION,
-  enabled: false,
-  minimum_nonzero_positive_events: 3,
-  minimum_nonzero_negative_hours: 24,
-  maximum_absolute_pairwise_correlation: 0.995,
-  nonzero_epsilon: 1e-12,
-});
-
-export function assertFeatureSupportPolicy(policy) {
-  if (
-    policy?.version !== FEATURE_SUPPORT_POLICY_VERSION ||
-    typeof policy.enabled !== "boolean" ||
-    !Number.isInteger(policy.minimum_nonzero_positive_events) ||
-    policy.minimum_nonzero_positive_events < 1 ||
-    !Number.isInteger(policy.minimum_nonzero_negative_hours) ||
-    policy.minimum_nonzero_negative_hours < 1 ||
-    !Number.isFinite(policy.maximum_absolute_pairwise_correlation) ||
-    policy.maximum_absolute_pairwise_correlation <= 0 ||
-    policy.maximum_absolute_pairwise_correlation > 1 ||
-    !Number.isFinite(policy.nonzero_epsilon) ||
-    policy.nonzero_epsilon <= 0
-  ) {
-    throw new TypeError(
-      "model.feature_support must use the supported versioned support thresholds",
-    );
-  }
-}
+export {
+  DEFAULT_FEATURE_SUPPORT_POLICY,
+  FEATURE_SUPPORT_POLICY_VERSION,
+  assertFeatureSupportPolicy,
+};
 
 function exposedRows(example) {
   if (example.type === "negative") {

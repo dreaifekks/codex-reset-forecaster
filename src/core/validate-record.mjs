@@ -12,9 +12,7 @@ const RECORD_TYPES = new Set([
   "event_candidate",
   "impact_episode",
   "reset_outcome",
-  "feature_snapshot",
   "prediction",
-  "prediction_settlement",
 ]);
 
 function invariant(condition, message) {
@@ -652,17 +650,49 @@ function validatePrediction(record) {
     data.data_quality?.sample_sufficiency,
     "prediction sample sufficiency",
   );
-  invariant(Array.isArray(data.feature_snapshot_refs), "prediction feature refs missing");
+  const featureSummary = data.feature_summary;
+  const hasFeatureSummary = featureSummary && typeof featureSummary === "object" && !Array.isArray(featureSummary);
   invariant(
-    data.feature_snapshot_refs.length === data.slots.length,
-    "prediction must bind one feature snapshot per slot",
+    hasFeatureSummary,
+    "prediction feature_summary missing",
   );
-  data.feature_snapshot_refs.forEach((ref, index) => recordReference(ref, `prediction feature ref ${index}`));
   invariant(
-    new Set(data.feature_snapshot_refs.map((ref) => `${ref.record_id}@${ref.revision}`)).size ===
-      data.feature_snapshot_refs.length,
-    "prediction feature refs must be unique",
+    typeof featureSummary.feature_schema_version === "string" &&
+    featureSummary.feature_schema_version.length > 0 &&
+    /^sha256:[a-f0-9]{64}$/.test(featureSummary.feature_vector_digest ?? "") &&
+    Number.isInteger(featureSummary.slot_count) &&
+    featureSummary.slot_count === data.slots.length &&
+    Number.isInteger(featureSummary.feature_count) &&
+    featureSummary.feature_count >= 1 &&
+    /^sha256:[a-f0-9]{64}$/.test(featureSummary.config_hash ?? "") &&
+    /^sha256:[a-f0-9]{64}$/.test(featureSummary.extractor_semantic_policy_hash ?? "") &&
+    Number.isInteger(featureSummary.source_record_count) &&
+    featureSummary.source_record_count >= 0 &&
+    Array.isArray(featureSummary.coverage_assertion_refs),
+    "prediction feature_summary invalid",
   );
+  featureSummary.coverage_assertion_refs.forEach((ref, index) =>
+    coverageAssertionReference(ref, `prediction feature_summary coverage ref ${index}`)
+  );
+  invariant(
+    new Set(featureSummary.coverage_assertion_refs.map((ref) =>
+      `${ref.assertion_id}@${ref.revision}`
+    )).size === featureSummary.coverage_assertion_refs.length,
+    "prediction feature_summary coverage refs must be unique",
+  );
+  if (data.feature_snapshot_refs !== undefined) {
+    invariant(Array.isArray(data.feature_snapshot_refs), "prediction feature refs must be an array");
+    invariant(
+      data.feature_snapshot_refs.length === data.slots.length,
+      "prediction feature_snapshot_refs length must match slots",
+    );
+    data.feature_snapshot_refs.forEach((ref, index) => recordReference(ref, `prediction feature ref ${index}`));
+    invariant(
+      new Set(data.feature_snapshot_refs.map((ref) => `${ref.record_id}@${ref.revision}`)).size ===
+        data.feature_snapshot_refs.length,
+      "prediction feature refs must be unique",
+    );
+  }
   invariant(
     data.model?.family &&
     data.model?.version &&
@@ -672,6 +702,12 @@ function validatePrediction(record) {
     isUtc(data.model?.training_cutoff),
     "prediction model metadata incomplete",
   );
+  if (data.model.architecture !== undefined) {
+    invariant(
+      ["ridge_logistic_hazard/1", "mlp_tabular_hazard/1"].includes(data.model.architecture),
+      "prediction model architecture unsupported",
+    );
+  }
   invariant(
     Date.parse(data.model.training_cutoff) <= Date.parse(data.knowledge_cutoff),
     "prediction model cannot be trained after its knowledge cutoff",
@@ -891,75 +927,8 @@ export function assertCanonicalRecord(record) {
         "confirmed outcome contract incomplete",
       );
     }
-  } else if (record.record_type === "feature_snapshot") {
-    invariant(isUtc(data.knowledge_cutoff), "feature cutoff invalid");
-    invariant(
-      /^sha256:[a-f0-9]{64}$/.test(data.config_hash ?? "") &&
-      data.feature_schema_version &&
-      data.taxonomy_version &&
-      data.deduplication_version &&
-      data.timezone_database_version &&
-      data.extractor_model &&
-      data.extractor_model_version &&
-      data.extractor_prompt_version &&
-      /^sha256:[a-f0-9]{64}$/.test(data.extractor_semantic_policy_hash ?? ""),
-      "feature provenance versions incomplete",
-    );
-    invariant(isUtc(data.target?.start) && isUtc(data.target?.end), "feature target invalid");
-    invariant(data.target.base_slot === "PT1H" && data.target.display_horizon === "PT4H", "feature resolution mismatch");
-    probability(data.data_quality?.provider_coverage, "feature provider coverage");
-    invariant(
-      Number.isInteger(data.data_quality?.outcome_sample_count) &&
-        data.data_quality.outcome_sample_count >= 0,
-      "feature outcome sample count invalid",
-    );
-    probability(
-      data.data_quality?.sample_sufficiency,
-      "feature sample sufficiency",
-    );
-    invariant(Array.isArray(data.source_record_refs), "feature source refs missing");
-    data.source_record_refs.forEach((ref, index) =>
-      recordReference(ref, `feature source ref ${index}`)
-    );
-    invariant(Array.isArray(data.coverage_assertion_refs), "feature coverage refs missing");
-    data.coverage_assertion_refs.forEach((ref, index) =>
-      coverageAssertionReference(ref, `feature coverage ref ${index}`)
-    );
-    invariant(
-      new Set(data.coverage_assertion_refs.map((ref) =>
-        `${ref.assertion_id}@${ref.revision}`
-      )).size === data.coverage_assertion_refs.length,
-      "feature coverage refs must be unique",
-    );
   } else if (record.record_type === "prediction") {
     validatePrediction(record);
-  } else if (record.record_type === "prediction_settlement") {
-    recordReference(data.prediction_ref, "settlement prediction ref");
-    invariant(Number.isInteger(data.slot_index) && data.slot_index >= 0 && data.slot_index <= 167, "settlement slot index invalid");
-    range(data.window, "settlement window");
-    invariant(data.display_horizon === "PT4H", "settlement display horizon mismatch");
-    invariant(["positive", "negative", "pending", "censored"].includes(data.status), "settlement status invalid");
-    invariant(isUtc(data.settled_at), "settlement time invalid");
-    invariant(data.outcome_as_of_mode === "live", "settlement outcome as-of mode invalid");
-    invariant(data.coverage_as_of_mode === "live", "settlement coverage as-of mode invalid");
-    invariant(Array.isArray(data.outcome_refs), "settlement outcome refs missing");
-    data.outcome_refs.forEach((ref, index) => recordReference(ref, `settlement outcome ref ${index}`));
-    invariant(Array.isArray(data.coverage_assertion_refs), "settlement coverage refs missing");
-    data.coverage_assertion_refs.forEach((ref, index) =>
-      coverageAssertionReference(ref, `settlement coverage ref ${index}`)
-    );
-    invariant(
-      new Set(data.coverage_assertion_refs.map((ref) =>
-        `${ref.assertion_id}@${ref.revision}`
-      )).size === data.coverage_assertion_refs.length,
-      "settlement coverage refs must be unique",
-    );
-    invariant(
-      /^sha256:[a-f0-9]{64}$/.test(data.coverage_assertion_snapshot_hash ?? ""),
-      "settlement coverage snapshot hash invalid",
-    );
-    invariant(typeof data.coverage?.complete === "boolean" && Array.isArray(data.coverage?.providers), "settlement coverage invalid");
-    invariant(typeof data.reason === "string" && data.reason.length > 0, "settlement reason missing");
   }
   return record;
 }

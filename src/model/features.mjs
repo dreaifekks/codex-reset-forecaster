@@ -1,4 +1,5 @@
-import { createRecord, producer, recordRef } from "../core/records.mjs";
+import { hashLabel } from "../core/hash.mjs";
+import { recordRef } from "../core/records.mjs";
 import {
   extractorContract,
   matchesExtractorContract,
@@ -204,9 +205,8 @@ function signalEventTime(signal, observationsByExactRef, observationsById) {
   return asserted ? rangeMidpoint(asserted) : null;
 }
 
-export function featureVectorAt({
+export function prepareAsOfFeatureContext({
   config = null,
-  targetTime,
   knowledgeCutoff,
   signals,
   outcomes,
@@ -224,8 +224,6 @@ export function featureVectorAt({
   asOfMode = AS_OF_MODE.LIVE,
   coverageAsOfMode = COVERAGE_AS_OF_MODE.LIVE,
 }) {
-  const target = new Date(targetTime);
-  const targetEnd = addHours(target, 1);
   const cutoff = toUtcIso(knowledgeCutoff);
   const cutoffMs = Date.parse(cutoff);
   const visibleCoverageIntervals = coverageAssertionRecords === null
@@ -275,39 +273,6 @@ export function featureVectorAt({
       }),
     )
     .sort((a, b) => a.data.occurred_time_range.start.localeCompare(b.data.occurred_time_range.start));
-  const activeResetTimingSignals = new Set(
-    knownSignals.filter((signal) =>
-      matchesTargetScope(signal, targetScope) &&
-      isResetTimingSignalActiveAt(signal, {
-        outcomes: knownOutcomes,
-        targetTime: target,
-      })
-    ),
-  );
-  const latestOutcome = knownOutcomes
-    .filter((outcome) => rangeMidpoint(outcome.data.occurred_time_range) < target)
-    .at(-1);
-  const position = hourOfWeek(target);
-  const angle = (2 * Math.PI * position) / 168;
-  const dailyAngle = (2 * Math.PI * target.getUTCHours()) / 24;
-  const resetKernel = historicalResetKernel(target, knownOutcomes);
-  const recent = knownSignals.flatMap((signal) => {
-    const eventTime = signalEventTime(signal, observationsByExactRef, observationsById);
-    if (!eventTime) return [];
-    const age = differenceInHours(target, eventTime);
-    return age >= 0 && age <= 24 * 14
-      ? [{
-          signal,
-          age,
-          weight: postOutcomeEvidenceWeight({
-            signal,
-            eventTime,
-            latestOutcome,
-            policy: evidenceCarryoverPolicy,
-          }),
-        }]
-      : [];
-  });
   const sourceRecords = observationRecords.filter((observation) =>
     !excludedSourceRecordIds.has(observation.record_id),
   );
@@ -333,7 +298,94 @@ export function featureVectorAt({
       : Math.max(0, (cutoffMs - latestCoverageEnd) / (60 * 60 * 1000));
   const coverage = delayHours <= 2 ? 1 : delayHours <= 6 ? 0.8 : delayHours <= 24 ? 0.4 : 0.1;
   const health = providerHealth(latestHealthRecord, coverage);
+  const signalMeta = knownSignals.map((signal) => ({
+    signal,
+    eventTime: signalEventTime(signal, observationsByExactRef, observationsById),
+    usesAuthorityTiming: usesExactAuthorityTimingPath(
+      signal,
+      observationsByExactRef,
+      confirmationIdentityIds,
+      targetScope,
+      authorityTimingPolicy,
+    ),
+    matchesTarget: matchesTargetScope(signal, targetScope),
+    isTimingSignal: isResetTimingSignal(signal),
+  }));
+  const visibilityKey = hashLabel({
+    signals: knownSignals.map(exactRefKey).sort(),
+    outcomes: knownOutcomes.map(exactRefKey).sort(),
+  });
+  return {
+    cutoff,
+    cutoffMs,
+    knownSignals,
+    signalMeta,
+    knownOutcomes,
+    observationsByExactRef,
+    observationsById,
+    confirmationIdentityIds,
+    targetScope,
+    authorityTimingPolicy,
+    evidenceCarryoverPolicy,
+    latestHealthRecord,
+    visibilityKey,
+    dataQuality: {
+      provider_coverage: coverage,
+      max_delay_seconds: Math.round(Math.min(delayHours, 168) * 3600),
+      outcome_sample_count: knownOutcomes.length,
+      sample_sufficiency: Math.min(1, knownOutcomes.length / 20),
+      out_of_distribution:
+        knownOutcomes.length < 20 || delayHours > 6 || health < 0.5,
+    },
+  };
+}
 
+export function featureVectorForPreparedTarget(context, targetTime) {
+  const target = new Date(targetTime);
+  const targetEnd = addHours(target, 1);
+  const {
+    knownSignals,
+    signalMeta,
+    knownOutcomes,
+    confirmationIdentityIds,
+    evidenceCarryoverPolicy,
+    latestHealthRecord,
+    dataQuality,
+  } = context;
+  const activeResetTimingSignals = new Set(
+    signalMeta
+      .filter((entry) =>
+        entry.matchesTarget &&
+        isResetTimingSignalActiveAt(entry.signal, {
+          outcomes: knownOutcomes,
+          targetTime: target,
+        })
+      )
+      .map((entry) => entry.signal),
+  );
+  const latestOutcome = knownOutcomes
+    .filter((outcome) => rangeMidpoint(outcome.data.occurred_time_range) < target)
+    .at(-1);
+  const position = hourOfWeek(target);
+  const angle = (2 * Math.PI * position) / 168;
+  const dailyAngle = (2 * Math.PI * target.getUTCHours()) / 24;
+  const resetKernel = historicalResetKernel(target, knownOutcomes);
+  const recent = signalMeta.flatMap(({ signal, eventTime }) => {
+    if (!eventTime) return [];
+    const age = differenceInHours(target, eventTime);
+    return age >= 0 && age <= 24 * 14
+      ? [{
+          signal,
+          age,
+          weight: postOutcomeEvidenceWeight({
+            signal,
+            eventTime,
+            latestOutcome,
+            policy: evidenceCarryoverPolicy,
+          }),
+        }]
+      : [];
+  });
   const supports = recent.filter(({ signal }) => signal.data.claim.stance === "supports");
   const features = {
     weekly_sin_1: Math.sin(angle),
@@ -354,22 +406,12 @@ export function featureVectorAt({
         ["incident", "capacity_restore"].includes(signal.data.claim.event_type)
         ? weight * exponentialDecay(age, 24)
         : 0), 0),
-    asserted_time_overlap: knownSignals.reduce((sum, signal) => {
+    asserted_time_overlap: signalMeta.reduce((sum, entry) => {
+      const { signal, eventTime, usesAuthorityTiming, matchesTarget, isTimingSignal } = entry;
       if (signal.data.claim.stance !== "supports") return sum;
-      if (!matchesTargetScope(signal, targetScope)) return sum;
-      if (
-        usesExactAuthorityTimingPath(
-          signal,
-          observationsByExactRef,
-          confirmationIdentityIds,
-          targetScope,
-          authorityTimingPolicy,
-        )
-      ) return sum;
-      if (
-        isResetTimingSignal(signal) &&
-        !activeResetTimingSignals.has(signal)
-      ) return sum;
+      if (!matchesTarget) return sum;
+      if (usesAuthorityTiming) return sum;
+      if (isTimingSignal && !activeResetTimingSignals.has(signal)) return sum;
       const range = signal.data.claim.asserted_time_range;
       if (!range || Date.parse(range.start) >= targetEnd.getTime() || Date.parse(range.end) <= target.getTime()) {
         return sum;
@@ -377,11 +419,6 @@ export function featureVectorAt({
       const authority = ["official", "product_lead", "product_team_member"].includes(
         signal.data.provenance.source_role,
       ) && isPrimaryStatement(signal) ? 1 : 0.35;
-      const eventTime = signalEventTime(
-        signal,
-        observationsByExactRef,
-        observationsById,
-      );
       const weight = eventTime
         ? postOutcomeEvidenceWeight({
             signal,
@@ -407,14 +444,7 @@ export function featureVectorAt({
 
   return {
     features,
-    dataQuality: {
-      provider_coverage: coverage,
-      max_delay_seconds: Math.round(Math.min(delayHours, 168) * 3600),
-      outcome_sample_count: knownOutcomes.length,
-      sample_sufficiency: Math.min(1, knownOutcomes.length / 20),
-      out_of_distribution:
-        knownOutcomes.length < 20 || delayHours > 6 || health < 0.5,
-    },
+    dataQuality: { ...dataQuality },
     sourceRecords: [...new Map([
       ...recent.map(({ signal }) => signal),
       ...knownOutcomes,
@@ -423,15 +453,27 @@ export function featureVectorAt({
   };
 }
 
+export function featureVectorAt(options) {
+  const context = prepareAsOfFeatureContext(options);
+  return featureVectorForPreparedTarget(context, options.targetTime);
+}
+
 export function featuresToArray(features) {
   return FEATURE_NAMES.map((name) => Number(features[name] ?? 0));
 }
 
-export async function buildForecastFeatureSnapshots(store, config, {
+/**
+ * Pure in-memory 168-slot feature computation for online inference.
+ * Never persists feature_snapshot records to disk.
+ */
+export async function buildInMemoryForecastFeatures(store, config, {
   knowledgeCutoff = new Date(),
   horizonStart = null,
   horizonHours = 168,
-  createdAt = new Date(),
+  signals: preloadedSignals = null,
+  outcomes: preloadedOutcomes = null,
+  observations: preloadedObservations = null,
+  coverageAssertionRecords: preloadedCoverage = null,
 } = {}) {
   const extractor = extractorContract(config);
   const [
@@ -439,12 +481,11 @@ export async function buildForecastFeatureSnapshots(store, config, {
     outcomes,
     observations,
     coverageAssertionRecords,
-  ] =
-    await Promise.all([
-    store.all("normalized_signal", { latestOnly: false }),
-    store.all("reset_outcome", { latestOnly: false }),
-    store.all("raw_observation", { latestOnly: false }),
-    coverageAssertionRevisions(
+  ] = await Promise.all([
+    preloadedSignals ?? store.all("normalized_signal", { latestOnly: false }),
+    preloadedOutcomes ?? store.all("reset_outcome", { latestOnly: false }),
+    preloadedObservations ?? store.all("raw_observation", { latestOnly: false }),
+    preloadedCoverage ?? coverageAssertionRevisions(
       store,
       config.model.outcome_coverage_providers,
       { config },
@@ -464,53 +505,51 @@ export async function buildForecastFeatureSnapshots(store, config, {
     config.model.outcome_coverage_providers,
   );
   const coverageIntervals = normalizeCoverageIntervals(selectedCoverageAssertions);
-  const candidates = [];
+  const context = prepareAsOfFeatureContext({
+    config,
+    knowledgeCutoff: cutoff,
+    signals,
+    outcomes,
+    observations,
+    coverageIntervals,
+    coverageAssertionRecords,
+    confirmationIdentityIds: confirmationIds,
+    expectedExtractor: extractor,
+    targetScope: config.target,
+    authorityTimingPolicy: config.model.authority_timing,
+    evidenceCarryoverPolicy: config.model.evidence_carryover,
+    outcomeCoverageProviders: new Set(config.model.outcome_coverage_providers),
+  });
+  const coverageAssertionRefs = selectedCoverageAssertions.map((assertion) => ({
+    assertion_id: assertion.assertion_id,
+    revision: assertion.revision,
+  }));
+  const slots = [];
+  const allSourceRecordRefs = new Map();
   for (let index = 0; index < horizonHours; index += 1) {
     const targetStart = addHours(firstTarget, index);
     const targetEnd = addHours(targetStart, 1);
-    const vector = featureVectorAt({
-      config,
-      targetTime: targetStart,
-      knowledgeCutoff: cutoff,
-      signals,
-      outcomes,
-      observations,
-      coverageIntervals,
-      coverageAssertionRecords,
-      confirmationIdentityIds: confirmationIds,
-      expectedExtractor: extractor,
-      targetScope: config.target,
-      authorityTimingPolicy: config.model.authority_timing,
-      evidenceCarryoverPolicy: config.model.evidence_carryover,
-      outcomeCoverageProviders: new Set(config.model.outcome_coverage_providers),
-    });
-    const candidate = createRecord({
-      recordType: "feature_snapshot",
-      // A writer revision changes the stored payload, not the model input contract.
-      naturalKey: `${config.config_hash}:${config.feature_schema_version}:${toUtcIso(cutoff)}:${toUtcIso(targetStart)}:${FEATURE_SNAPSHOT_PRODUCER_VERSION}`,
-      createdAt,
-      producer: producer("as-of-feature-builder", FEATURE_SNAPSHOT_PRODUCER_VERSION, {
-        config_hash: config.config_hash,
-        feature_schema_version: config.feature_schema_version,
-        taxonomy_version: config.taxonomy_version,
-        deduplication_version: config.deduplication_version,
-        timezone_database_version: config.timezone_database_version,
-        extractor_model: extractor.model,
-        extractor_model_version: extractor.model_version,
-        extractor_prompt_version: extractor.prompt_version,
-        extractor_semantic_policy_hash: extractor.semantic_policy_hash,
-      }),
+    const vector = featureVectorForPreparedTarget(context, targetStart);
+    const row = featuresToArray(vector.features);
+    const sourceRefs = vector.sourceRecords.map(recordRef);
+    for (const ref of sourceRefs) {
+      allSourceRecordRefs.set(exactRefKey(ref), ref);
+    }
+    slots.push({
+      slot_index: index,
+      target: {
+        start: toUtcIso(targetStart),
+        end: toUtcIso(targetEnd),
+        base_slot: "PT1H",
+        display_horizon: "PT4H",
+      },
+      features: vector.features,
+      row,
+      data_quality: vector.dataQuality,
+      source_record_refs: sourceRefs,
+      // Compatibility shape for live-forecast-guard
       data: {
         knowledge_cutoff: toUtcIso(cutoff),
-        config_hash: config.config_hash,
-        feature_schema_version: config.feature_schema_version,
-        taxonomy_version: config.taxonomy_version,
-        deduplication_version: config.deduplication_version,
-        timezone_database_version: config.timezone_database_version,
-        extractor_model: extractor.model,
-        extractor_model_version: extractor.model_version,
-        extractor_prompt_version: extractor.prompt_version,
-        extractor_semantic_policy_hash: extractor.semantic_policy_hash,
         target: {
           start: toUtcIso(targetStart),
           end: toUtcIso(targetEnd),
@@ -519,24 +558,42 @@ export async function buildForecastFeatureSnapshots(store, config, {
         },
         features: vector.features,
         data_quality: vector.dataQuality,
-        source_record_refs: vector.sourceRecords.map(recordRef),
-        coverage_assertion_refs: selectedCoverageAssertions.map((assertion) => ({
-          assertion_id: assertion.assertion_id,
-          revision: assertion.revision,
-        })),
       },
     });
-    candidates.push(candidate);
   }
-  const results = await store.appendOrReuseMany(candidates);
+  const featureVectorDigest = hashLabel({
+    knowledge_cutoff: toUtcIso(cutoff),
+    feature_schema_version: config.feature_schema_version,
+    config_hash: config.config_hash,
+    extractor_semantic_policy_hash: extractor.semantic_policy_hash,
+    slots: slots.map((slot) => ({
+      start: slot.target.start,
+      end: slot.target.end,
+      row: slot.row,
+    })),
+  });
+  const featureSummary = {
+    feature_schema_version: config.feature_schema_version,
+    feature_vector_digest: featureVectorDigest,
+    slot_count: slots.length,
+    feature_count: FEATURE_NAMES.length,
+    config_hash: config.config_hash,
+    extractor_semantic_policy_hash: extractor.semantic_policy_hash,
+    source_record_count: allSourceRecordRefs.size,
+    coverage_assertion_refs: coverageAssertionRefs,
+  };
   return {
-    snapshots: results.map((result) => result.record),
-    inserted: results.filter((result) => result.inserted).length,
+    slots,
+    featureSummary,
+    sourceRecordRefs: [...allSourceRecordRefs.values()],
+    signals,
+    outcomes,
+    observations,
   };
 }
 
 export function dataQualityScore(snapshot) {
-  const quality = snapshot.data.data_quality;
+  const quality = snapshot?.data?.data_quality ?? snapshot?.data_quality;
   return clamp(
     quality.provider_coverage * quality.sample_sufficiency,
     0,

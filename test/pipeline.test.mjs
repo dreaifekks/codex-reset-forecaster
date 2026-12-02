@@ -5,31 +5,25 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { loadConfig } from "../src/core/config.mjs";
-import { addHours, floorHour } from "../src/core/time.mjs";
+import { addHours } from "../src/core/time.mjs";
 import { generateDemoHistory } from "../src/demo/history.mjs";
-import { issueForecast } from "../src/model/forecast.mjs";
+import { exportTrainingBundle } from "../src/model/dataset-export.mjs";
+import { trainModelBundleFromDataset } from "../src/model/batch-train.mjs";
+import { publishModelBundle } from "../src/model/batch-publish.mjs";
 import { FixtureProvider } from "../src/providers/fixture-provider.mjs";
+import { processRecords } from "../src/pipeline/run.mjs";
 import {
-  processRecords,
-  runPipeline,
-  trainEvaluatePromote,
-} from "../src/pipeline/run.mjs";
+  collectAndProject,
+  evidenceTierForSignal,
+} from "../src/pipeline/collect-and-project.mjs";
 import { JsonlStore } from "../src/store/jsonl-store.mjs";
-import { createRequestHandler, evidenceTierForSignal } from "../src/web/app.mjs";
+import { createPublishedReader } from "../src/store/published-reader.mjs";
 import {
-  addCoverageInterval,
-  verifiedCoverageAssertionRevisions,
-} from "../src/pipeline/coverage.mjs";
-import {
-  evaluateIssuedForecasts,
-  verifyIssuedEvaluationArtifact,
-} from "../src/model/issued-evaluation.mjs";
-import { settleIssuedPredictions } from "../src/model/settlement.mjs";
-import {
-  assessEvaluationCompatibility,
-  getReadiness,
-} from "../src/runtime/readiness.mjs";
-import { hashLabel } from "../src/core/hash.mjs";
+  createRequestHandler,
+  SERVING_SNAPSHOT_SCHEMA_VERSION,
+  servingSnapshotConfig,
+} from "../src/web/app.mjs";
+import { getReadiness } from "../src/runtime/readiness.mjs";
 
 test("repository license metadata and bundled GitHub mark stay attributable", async () => {
   const [licenseText, packageText, lockText, notices, githubMark] = await Promise.all([
@@ -150,35 +144,42 @@ test("evidence view keeps only Tibo and authoritative Codex or ChatGPT product e
   );
 });
 
-test("confirmed history stays available when evaluation storage is unavailable", async (t) => {
+test("confirmed history stays available when evaluation summary is absent", async (t) => {
   const config = await loadConfig();
-  let evaluationReads = 0;
-  let recordReads = 0;
-  const store = {
-    async all(recordType) {
-      recordReads += 1;
-      assert.ok([
-        "reset_outcome",
-        "normalized_signal",
-      ].includes(recordType));
-      return [];
-    },
-    async allByRefs(recordType, refs) {
-      recordReads += 1;
-      assert.equal(recordType, "raw_observation");
-      assert.deepEqual(refs, []);
-      return [];
-    },
-    async readState() {
-      evaluationReads += 1;
-      throw new Error("evaluation storage must not be read");
-    },
-    async readModel() {
-      evaluationReads += 1;
-      throw new Error("model storage must not be read");
+  const snapConfig = servingSnapshotConfig(config);
+  let snapshotReads = 0;
+  const servingSnapshotProvider = {
+    async get() {
+      snapshotReads += 1;
+      return {
+        schema_version: SERVING_SNAPSHOT_SCHEMA_VERSION,
+        config_hash: snapConfig.config_hash,
+        serving_config_hash: snapConfig.serving_config_hash,
+        materialized_at: new Date().toISOString(),
+        prediction_ref: null,
+        prediction: null,
+        prediction_hash: null,
+        readiness: {
+          serving_ready: false,
+          serving_stage: "blocked",
+          publication_ready: false,
+          synthetic_only: false,
+          serving_blockers: ["model_missing"],
+          publication_blockers: ["model_missing"],
+        },
+        history_results: [],
+        evidence_projection: { items: [], core: [], experience: [], competition: [], other_context: [], timeline: [] },
+        evaluation_result: { evaluation: null, compatibility: null, invalidated: [] },
+        evaluation_event_views: { all_history: [], reporting: [] },
+        provider_states: {},
+        collector_runtime: {},
+      };
     },
   };
-  const server = http.createServer(createRequestHandler({ store, config }));
+  const server = http.createServer(createRequestHandler({
+    servingSnapshotProvider,
+    config,
+  }));
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() => new Promise((resolve) => server.close(resolve)));
   const address = server.address();
@@ -192,8 +193,7 @@ test("confirmed history stays available when evaluation storage is unavailable",
   );
   assert.equal(repeated.status, 200);
   assert.deepEqual(await repeated.json(), { results: [] });
-  assert.equal(evaluationReads, 0);
-  assert.equal(recordReads, 3, "the derived history view should be cached");
+  assert.equal(snapshotReads, 2);
 });
 
 test("covered end-to-end pipeline passes the meaningful 80% gate and serves the website", async (t) => {
@@ -234,150 +234,43 @@ test("covered end-to-end pipeline passes the meaningful 80% gate and serves the 
     assert.ok(!outcomeObservationIds.has(signal.data.observation_refs[0].record_id), "scheduled post leaked into labels");
   }
 
-  let fittedBeforeEvaluation = null;
-  const trained = await trainEvaluatePromote(store, config, {
+  // Plane 3: offline dataset export -> compute-agnostic training -> atomic publish
+  const datasetDir = path.join(directory, "tmp-dataset");
+  const bundleDir = path.join(directory, "tmp-bundle");
+  await exportTrainingBundle(store, config, { outputDir: datasetDir, now });
+  const trained = await trainModelBundleFromDataset({
+    datasetDir,
+    outputDir: bundleDir,
     now,
-    onTrained: async (training) => {
-      fittedBeforeEvaluation = training.model.artifact_hash;
-      assert.equal(await store.readState("walk-forward-summary", null), null);
-    },
   });
-  assert.equal(fittedBeforeEvaluation, trained.training.model.artifact_hash);
   assert.equal(
-    trained.evaluation.gate.passed,
+    trained.evaluation_summary.gate.passed,
     true,
-    `synthetic evaluation gate failed: ${JSON.stringify(trained.evaluation.metrics)}`,
+    `synthetic evaluation gate failed: ${JSON.stringify(trained.evaluation_summary.metrics)}`,
   );
-  assert.equal(trained.evaluation.evidence_mode, "synthetic_replay");
-  assert.ok(trained.evaluation.metrics.event_window_recall >= 0.8);
-  assert.ok(trained.evaluation.metrics.brier_skill > 0);
-  assert.ok(trained.evaluation.metrics.expected_calibration_error <= 0.1);
-  assert.ok(trained.evaluation.metrics.average_precision > 0);
-  assert.ok(Number.isFinite(trained.evaluation.metrics.calibration_intercept));
-  assert.ok(Number.isFinite(trained.evaluation.metrics.calibration_slope));
-  assert.ok(Array.isArray(trained.evaluation.metrics.false_high_probability_alerts_by_month));
+  assert.equal(trained.evaluation_summary.evidence_mode, "synthetic_replay");
+  assert.ok(trained.evaluation_summary.metrics.event_window_recall >= 0.8);
+  assert.ok(trained.evaluation_summary.metrics.brier_skill > 0);
+  assert.ok(trained.evaluation_summary.metrics.expected_calibration_error <= 0.1);
+  assert.ok(trained.evaluation_summary.metrics.average_precision > 0);
+  assert.ok(Number.isFinite(trained.evaluation_summary.metrics.calibration_intercept));
+  assert.ok(Number.isFinite(trained.evaluation_summary.metrics.calibration_slope));
+  assert.ok(Array.isArray(trained.evaluation_summary.metrics.false_high_probability_alerts_by_month));
   assert.ok(
     Number.isFinite(
-      trained.evaluation.metrics.median_policy_peak_absolute_error_hours,
+      trained.evaluation_summary.metrics.median_policy_peak_absolute_error_hours,
     ),
   );
-  assert.ok(trained.evaluation.events.every((event) =>
+  assert.ok(trained.evaluation_summary.events.every((event) =>
     event.forecast_issued_at && event.ranked_window && event.model_version && event.settlement,
   ));
-  assert.equal(trained.promotion.promoted, true);
 
-  const forecast = await issueForecast(store, config, {
-    knowledgeCutoff: floorHour(now),
-    clock: () => now,
+  const published = await publishModelBundle(store, config, {
+    bundleDir,
+    now,
   });
-  assert.equal(forecast.prediction.data.slots.length, 168);
-  assert.equal(forecast.prediction.data.data_quality.provider_coverage, 1);
-  assert.equal(forecast.prediction.data.model.validation_status, "validated");
-  assert.equal((await issueForecast(store, config, {
-    knowledgeCutoff: floorHour(now),
-    clock: () => now,
-  })).inserted, false, "same model/cutoff publication must be idempotent");
-  const pendingSettlement = await settleIssuedPredictions(store, config, {
-    settlementCutoff: now,
-  });
-  assert.equal(pendingSettlement.records[0].data.status, "pending");
-
-  await addCoverageInterval(store, "demo", now, addHours(now, 8));
-  const futureCompletionAt = addHours(now, 2.1);
-  await new FixtureProvider({
-    name: "demo",
-    now: () => addHours(now, 3),
-    items: [{
-      provider_item_id: "issued-evaluation-completion",
-      canonical_url: "https://example.invalid/demo/issued-evaluation-completion",
-      published_at: futureCompletionAt.toISOString(),
-      first_seen_at: futureCompletionAt.toISOString(),
-      fetched_at: addHours(now, 3).toISOString(),
-      author: {
-        provider_author_id: "thsottiaux",
-        identity_id: "person_tibo_sottiaux",
-        display_handle: "@thsottiaux",
-      },
-      native_relations: [],
-      content: {
-        media_type: "text/plain",
-        text: "We have now fully reset Codex usage limits across all paid plans. Enjoy!",
-        language: "en",
-      },
-    }],
-  }).collect(store);
-  await processRecords(store, config, { now: addHours(now, 3) });
-  const positiveSettlement = await settleIssuedPredictions(store, config, {
-    settlementCutoff: addHours(now, 5),
-  });
-  assert.equal(positiveSettlement.records[0].data.status, "positive");
-  assert.equal(positiveSettlement.records[0].revision, 2);
-  const issuedEvaluation = await evaluateIssuedForecasts(store, config, {
-    evaluationCutoff: addHours(now, 5),
-  });
-  assert.equal(issuedEvaluation.mode, "as_issued");
-  assert.equal(issuedEvaluation.metrics.evaluated_windows, 1);
-  assert.equal(issuedEvaluation.metrics.evaluated_events, 1);
-
-  const laterCutoff = addHours(now, 8);
-  const laterForecast = await issueForecast(store, config, {
-    knowledgeCutoff: laterCutoff,
-    clock: () => laterCutoff,
-  });
-  assert.equal(laterForecast.inserted, true);
-  const censoredSettlement = await settleIssuedPredictions(store, config, {
-    settlementCutoff: addHours(now, 13),
-  });
-  assert.equal(censoredSettlement.records.length, 1);
-  assert.equal(censoredSettlement.records[0].data.prediction_ref.record_id, laterForecast.prediction.record_id);
-  assert.equal(censoredSettlement.records[0].data.status, "censored");
-  assert.equal(censoredSettlement.records[0].data.coverage.complete, false);
-
-  const completenessManifest = {
-    method: "synthetic_fixture_exhaustion",
-    exhausted_at: addHours(now, 13).toISOString(),
-    interval: {
-      start: laterCutoff.toISOString(),
-      end: addHours(now, 13).toISOString(),
-    },
-  };
-  const completenessHash = hashLabel(completenessManifest);
-  const completenessRef = await store.writeBlob(
-    "pipeline-test-coverage",
-    completenessHash,
-    completenessManifest,
-  );
-  await addCoverageInterval(store, "demo", laterCutoff, addHours(now, 13), {
-    adequacy: "negative_label_eligible",
-    asserted_at: addHours(now, 13),
-    evidence_refs: [{
-      kind: "complete_poll",
-      ref: completenessRef,
-      sha256: completenessHash,
-      method: completenessManifest.method,
-      exhausted_at: completenessManifest.exhausted_at,
-    }],
-  });
-  const negativeSettlement = await settleIssuedPredictions(store, config, {
-    settlementCutoff: addHours(now, 13),
-  });
-  assert.equal(negativeSettlement.records.length, 1);
-  assert.equal(negativeSettlement.records[0].data.status, "negative");
-  assert.equal(negativeSettlement.records[0].revision, 2);
-  assert.equal(negativeSettlement.records[0].supersedes.revision, 1);
-  const twoWindowEvaluation = await evaluateIssuedForecasts(store, config, {
-    evaluationCutoff: addHours(now, 13),
-  });
-  assert.equal(twoWindowEvaluation.metrics.evaluated_windows, 2);
-  assert.equal(twoWindowEvaluation.metrics.evaluated_events, 1);
-  const readiness = await getReadiness(store, config);
-  assert.equal(readiness.synthetic_only, true);
-  assert.equal(readiness.model.challenger.available, true);
-  assert.equal(readiness.model.challenger.ready, true);
-  assert.equal(readiness.model.challenger.converged, true);
-  assert.ok(readiness.model.challenger.example_count > 0);
-  assert.ok(readiness.model.challenger.event_count > 0);
-  assert.equal(readiness.model.real_walk_forward_acceptance_proven, false);
+  assert.equal(published.published, true);
+  assert.equal(published.model.validation_status, "validated");
 
   await store.writeState("x-search-gateway-provider", {
     upstream_provider: "hermes",
@@ -385,10 +278,28 @@ test("covered end-to-end pipeline passes the meaningful 80% gate and serves the 
     last_error: null,
   });
 
+  // Plane 2: online collector projects serving-snapshot.json in memory (zero bloat)
+  const collected = await collectAndProject(store, config, {
+    now,
+    collect: false,
+    process: false,
+  });
+  assert.equal(collected.status, "completed");
+  assert.equal(collected.forecast.prediction.data.slots.length, 168);
+  assert.equal(collected.forecast.prediction.data.data_quality.provider_coverage, 1);
+  assert.equal(collected.forecast.prediction.data.model.validation_status, "validated");
+  const readiness = await getReadiness(store, config, { now });
+  assert.equal(readiness.synthetic_only, true);
+  assert.equal(readiness.model.active_available, true);
+  assert.equal(readiness.model.champion_available, true);
+  assert.equal(readiness.model.real_walk_forward_acceptance_proven, false);
+
+  // Plane 1: isolated read-only forecaster-web serves everything from published/
+  const publishedReader = createPublishedReader(directory);
   const server = http.createServer(createRequestHandler({
-    store,
+    publishedReader,
     config,
-    now: () => laterCutoff,
+    now: () => now,
   }));
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() => new Promise((resolve) => server.close(resolve)));
@@ -488,12 +399,11 @@ test("covered end-to-end pipeline passes the meaningful 80% gate and serves the 
   );
   const evidence = await evidenceResponse.json();
   assert.ok(evidence.core.length > 0);
-  assert.ok(evidence.community.length > 0);
+  assert.equal("community" in evidence, false, "deprecated community field is removed in v0.8.0");
   assert.ok(Array.isArray(evidence.experience));
   assert.ok(Array.isArray(evidence.competition));
   assert.ok(Array.isArray(evidence.other_context));
   assert.ok(evidence.core.every((item) => item.source_identity_id === "person_tibo_sottiaux"));
-  assert.ok(evidence.community.every((item) => item.source_identity_id !== "person_tibo_sottiaux"));
   assert.ok(evidence.items.every((item) => item.scope && "derivation" in item && "published_at" in item.source));
   const page = await pageResponse.text();
   const appScript = await appScriptResponse.text();
@@ -698,7 +608,9 @@ test("covered end-to-end pipeline passes the meaningful 80% gate and serves the 
   assert.match(appScript, /实时来源正常/);
   assert.match(appScript, /负标签按审计延迟成熟/);
   assert.doesNotMatch(appScript, /data_quality\?\.score/);
-  assert.match(page, /app\.js\?v=reset-review-1/);
+  assert.match(page, /app\.js\?v=v08-1/);
+  assert.doesNotMatch(page, /lite-mode-notice/);
+  assert.doesNotMatch(appScript, /lite_mode/);
   assert.match(page, /styles\.css\?v=seo-i18n-1/);
   assert.match(
     page,
@@ -822,105 +734,6 @@ test("covered end-to-end pipeline passes the meaningful 80% gate and serves the 
   );
   assert.match(contentSecurityPolicy, /connect-src[^;]*'self'/);
 
-  const issuedArtifact = await store.readBlob(
-    twoWindowEvaluation.provenance.row_sample_ref,
-  );
-  const settlementCoverageKeys = new Set(
-    issuedArtifact.rows.flatMap((row) =>
-      row.settlement_coverage_assertion_refs ?? []
-    ).map((ref) => `${ref.assertion_id}@${ref.revision}`),
-  );
-  const baselineOnlyRef = issuedArtifact.rows.flatMap((row) =>
-    row.baseline_coverage_assertion_refs ?? []
-  ).find((ref) =>
-    !settlementCoverageKeys.has(`${ref.assertion_id}@${ref.revision}`)
-  );
-  assert.ok(baselineOnlyRef, "fixture needs baseline-only coverage provenance");
-  const assertionsBeforeCorrection = await verifiedCoverageAssertionRevisions(
-    store,
-    config.model.outcome_coverage_providers,
-    { config },
-  );
-  const baselineAssertion = assertionsBeforeCorrection.find((assertion) =>
-    assertion.assertion_id === baselineOnlyRef.assertion_id &&
-    assertion.revision === baselineOnlyRef.revision
-  );
-  assert.ok(baselineAssertion);
-  await addCoverageInterval(
-    store,
-    baselineAssertion.provider,
-    baselineAssertion.start,
-    baselineAssertion.end,
-    {
-      assertion_id: baselineAssertion.assertion_id,
-      asserted_at: addHours(now, 14),
-      mode: baselineAssertion.mode,
-      adequacy: "outcome_only",
-      rationale: "test correction after the as-issued baseline cutoff",
-    },
-  );
-  const correctedAssertions = await verifiedCoverageAssertionRevisions(
-    store,
-    config.model.outcome_coverage_providers,
-    { config },
-  );
-  const verification = await verifyIssuedEvaluationArtifact(
-    store,
-    twoWindowEvaluation,
-  );
-  const compatibilityOptions = {
-    champion: await store.readModel("champion"),
-    outcomeRevisions: await store.all("reset_outcome", { latestOnly: false }),
-    predictionRevisions: await store.all("prediction", { latestOnly: false }),
-    settlementRevisions: await store.all("prediction_settlement", { latestOnly: false }),
-    evaluationArtifactVerification: verification,
-  };
-  const strictCompatibility = assessEvaluationCompatibility(
-    twoWindowEvaluation,
-    config,
-    correctedAssertions,
-    compatibilityOptions,
-  );
-  assert.ok(
-    strictCompatibility.reasons.includes("coverage_assertion_revision_superseded"),
-  );
-  const displayCompatibility = assessEvaluationCompatibility(
-    twoWindowEvaluation,
-    config,
-    correctedAssertions,
-    {
-      ...compatibilityOptions,
-      allowAsIssuedBaselineSuperseded: true,
-    },
-  );
-  assert.equal(displayCompatibility.compatible, true);
-  assert.ok(
-    displayCompatibility.warnings.includes(
-      "baseline_coverage_assertion_revision_superseded",
-    ),
-  );
-
-  await store.writeState("champion-evaluation", null);
-  await store.writeState("walk-forward-summary", null);
-  await store.writeState("evaluation-summary", null);
-  const preliminaryResponse = await fetch(`${base}/api/evaluation/summary`);
-  const preliminary = await preliminaryResponse.json();
-  assert.equal(preliminaryResponse.status, 200, JSON.stringify(preliminary));
-  assert.equal(preliminary.reporting_status, "preliminary");
-  assert.equal(preliminary.sample_gate.sample_threshold_passed, false);
-  assert.equal(preliminary.metric_availability.brier_skill, false);
-  assert.equal(preliminary.reporting_view.status, "available");
-  assert.equal(preliminary.reporting_view.scope, "current_model_release");
-  assert.equal(
-    preliminary.reporting_view.source_evaluation_artifact_hash,
-    preliminary.evaluation_artifact_hash,
-  );
-  assert.equal(preliminary.reporting_view.metrics.evaluated_windows, 2);
-  assert.equal(preliminary.reporting_view.metrics.evaluated_events, 1);
-  assert.equal(
-    preliminary.reporting_view.sample_gate.sample_threshold_passed,
-    false,
-  );
   const [allEventsResponse, reportingEventsResponse] = await Promise.all([
     fetch(`${base}/api/evaluation/events`),
     fetch(`${base}/api/evaluation/events?scope=reporting`),
@@ -929,20 +742,19 @@ test("covered end-to-end pipeline passes the meaningful 80% gate and serves the 
   const reportingEvents = await reportingEventsResponse.json();
   assert.equal(allEvents.scope, "all_history");
   assert.equal(reportingEvents.scope, "reporting");
-  assert.equal(
-    reportingEvents.events.length,
-    preliminary.reporting_view.events.length,
-  );
   assert.ok(allEvents.events.length >= reportingEvents.events.length);
-  assert.equal((await getReadiness(store, config)).publication_ready, false);
-  await store.writeState("issued-evaluation-summary", null);
-  const historyWithoutEvaluationResponse = await fetch(`${base}/api/history/results`);
-  const historyWithoutEvaluation = await historyWithoutEvaluationResponse.json();
-  assert.equal(historyWithoutEvaluationResponse.status, 200);
-  assert.deepEqual(historyWithoutEvaluation, history);
+  assert.equal((await getReadiness(store, config, { now })).publication_ready, false);
+
+  const calibrationResponse = await fetch(
+    `${base}/api/notification-preferences/calibration?horizon_hours=4&view=compact`,
+  );
+  assert.equal(calibrationResponse.status, 200);
+  const calibration = await calibrationResponse.json();
+  assert.equal(calibration.horizon_hours, 4);
+  assert.ok(Array.isArray(calibration.points));
 });
 
-test("live coverage can fit a challenger while causal walk-forward remains pending", async (t) => {
+test("provisional offline bundles gate bootstrap and required source freshness gates serving", async (t) => {
   const directory = await fs.mkdtemp(path.join(
     os.tmpdir(),
     "reset-forecaster-evaluation-wait-",
@@ -977,119 +789,92 @@ test("live coverage can fit a challenger while causal walk-forward remains pendi
     name: "x",
     now: () => now,
   }).collect(store);
+  await processRecords(store, config, { now });
 
-  const result = await runPipeline(store, config, {
+  const datasetDir = path.join(directory, "tmp-dataset");
+  const bundleDir = path.join(directory, "tmp-bundle");
+  await exportTrainingBundle(store, config, { outputDir: datasetDir, now });
+  const trained = await trainModelBundleFromDataset({
+    datasetDir,
+    outputDir: bundleDir,
     now,
-    collect: false,
-    retrain: true,
   });
+  assert.equal(trained.model.validation_status, "provisional");
 
-  assert.equal(result.status, "waiting_for_evaluation");
-  assert.equal(result.training.succeeded, true);
-  assert.equal(result.training.status, "waiting_for_evaluation");
+  const rejectedPublish = await publishModelBundle(store, config, {
+    bundleDir,
+    now,
+  });
+  assert.equal(rejectedPublish.published, false);
   assert.equal(
-    result.evaluation_waiting.reason_code,
-    "walk_forward_coverage_cutoff_pending",
+    rejectedPublish.reason,
+    "provisional_model_requires_force_provisional_or_bootstrap",
   );
-  assert.equal(
-    result.evaluation_waiting.evaluation_cutoff,
-    "2026-07-25T20:00:00.000Z",
-  );
-  assert.equal(result.evaluation_waiting.evaluated_windows, 0);
-  assert.equal(result.evaluation_waiting.minimum_evaluation_windows, 1008);
-  assert.equal(result.evaluation_waiting.minimum_evaluation_events, 20);
-  assert.equal(result.forecast, null);
-  assert.ok(await store.readModel("challenger"));
-  assert.equal(
-    (await store.readModel("challenger")).training_cutoff,
-    result.timing.knowledge_cutoff,
-  );
-  assert.equal(
-    await store.readModel("champion", { invalidAsNull: true }),
-    null,
-  );
-  assert.deepEqual(await store.all("prediction"), []);
+  assert.equal(await store.readActiveModel({ invalidAsNull: true }), null);
 
-  const firstChallenger = await store.readModel("challenger");
-  assert.ok(firstChallenger.event_count >= 3);
   config.runtime.provisional_bootstrap.enabled = true;
-  const earlyProvisional = await runPipeline(store, config, {
-    now: addHours(now, 1),
-    collect: false,
-    retrain: true,
+  const acceptedPublish = await publishModelBundle(store, config, {
+    bundleDir,
+    now,
   });
-  const refreshedChallenger = await store.readModel("challenger");
-  assert.equal(earlyProvisional.status, "waiting_for_evaluation");
-  assert.equal(earlyProvisional.training.succeeded, true);
-  assert.ok(earlyProvisional.forecast?.prediction);
-  assert.equal(
-    earlyProvisional.forecast.prediction.data.model.validation_status,
-    "provisional",
-  );
-  assert.equal(
-    earlyProvisional.forecast.prediction.data.model.artifact_hash,
-    refreshedChallenger.artifact_hash,
-  );
-
-  const repeated = await runPipeline(store, config, {
-    now: addHours(now, 2),
-    collect: false,
-    retrain: false,
-  });
-  const reusedChallenger = await store.readModel("challenger");
-  assert.equal(repeated.status, "waiting_for_evaluation");
-  assert.equal(repeated.training.succeeded, false);
-  assert.equal(repeated.training.skipped, true);
-  assert.equal(repeated.training.reused_challenger, true);
-  assert.equal(
-    repeated.evaluation_waiting.reason_code,
-    "walk_forward_fold_pending",
-  );
-  assert.equal(
-    repeated.evaluation_waiting.evaluation_cutoff,
-    "2026-07-25T22:00:00.000Z",
-  );
-  assert.equal(
-    reusedChallenger.artifact_hash,
-    refreshedChallenger.artifact_hash,
-  );
-  assert.equal(reusedChallenger.trained_at, refreshedChallenger.trained_at);
-  assert.ok(repeated.forecast?.prediction);
-  assert.equal(
-    repeated.forecast.prediction.data.model.validation_status,
-    "provisional",
-  );
-  assert.equal(
-    repeated.forecast.prediction.data.model.artifact_hash,
-    refreshedChallenger.artifact_hash,
-  );
-  assert.equal(
-    await store.readModel("champion", { invalidAsNull: true }),
-    null,
-  );
-  assert.equal((await store.all("prediction")).length, 2);
+  assert.equal(acceptedPublish.published, true);
+  assert.equal(acceptedPublish.model.validation_status, "provisional");
 
   const servingNow = addHours(now, 2);
-  await store.writeState("rsshub-x-timeline-provider", { last_success_at: servingNow.toISOString() });
-  await store.writeState("historical-monitor-provider", {
-    last_failure_at: servingNow.toISOString(), last_error: "archive markup changed",
+  await store.writeState("rsshub-x-timeline-provider", {
+    last_success_at: servingNow.toISOString(),
   });
+  await store.writeState("historical-monitor-provider", {
+    last_failure_at: servingNow.toISOString(),
+    last_error: "archive markup changed",
+  });
+  const projected = await collectAndProject(store, config, {
+    now: servingNow,
+    collect: false,
+    process: false,
+  });
+  assert.equal(projected.status, "completed");
+  assert.equal(
+    projected.forecast.prediction.data.model.validation_status,
+    "provisional",
+  );
   const readiness = await getReadiness(store, config, { now: servingNow });
   assert.equal(readiness.serving_ready, true);
   assert.deepEqual(readiness.serving_blockers, []);
-  const server = http.createServer(createRequestHandler({ store, config, now: () => servingNow }));
+
+  const publishedReader = createPublishedReader(directory);
+  const server = http.createServer(createRequestHandler({
+    publishedReader,
+    config,
+    now: () => servingNow,
+  }));
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() => new Promise((resolve) => server.close(resolve)));
   const base = `http://127.0.0.1:${server.address().port}`;
   assert.equal((await fetch(`${base}/api/health`)).status, 200);
   assert.equal((await fetch(`${base}/api/forecast/current`)).status, 200);
+
   await store.writeState("rsshub-x-timeline-provider", {
-    last_failure_at: servingNow.toISOString(), last_error: "primary feed failed",
+    last_failure_at: servingNow.toISOString(),
+    last_error: "primary feed failed",
+  });
+  await collectAndProject(store, config, {
+    now: servingNow,
+    collect: false,
+    process: false,
   });
   const blocked = await fetch(`${base}/api/health`);
   assert.equal(blocked.status, 503);
   assert.deepEqual((await blocked.json()).serving_blockers, ["required_source_not_fresh"]);
   assert.equal((await fetch(`${base}/api/forecast/current`)).status, 503);
-  await store.writeState("rsshub-x-timeline-provider", { last_success_at: servingNow.toISOString() });
+
+  await store.writeState("rsshub-x-timeline-provider", {
+    last_success_at: servingNow.toISOString(),
+  });
+  await collectAndProject(store, config, {
+    now: servingNow,
+    collect: false,
+    process: false,
+  });
   assert.equal((await fetch(`${base}/api/forecast/current`)).status, 200);
 });

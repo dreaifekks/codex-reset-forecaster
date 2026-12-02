@@ -23,15 +23,21 @@ import {
   isAuthorityTimingSupportSignal,
 } from "./authority-timing-eligibility.mjs";
 
-const EPSILON = 1e-12;
+import {
+  AUTHORITY_TIMING_POLICY_VERSION,
+  AUTHORITY_TIMING_RELIABILITY_BASIS,
+  AUTHORITY_TIMING_WITHIN_WINDOW_MASS_BASIS,
+  DEFAULT_AUTHORITY_TIMING_WITHIN_WINDOW_BASELINE_POWER,
+} from "../core/model-policies.mjs";
 
-export const AUTHORITY_TIMING_POLICY_VERSION =
-  "authority-timing-first-event-mixture/2";
-export const AUTHORITY_TIMING_RELIABILITY_BASIS =
-  "versioned_prior_non_exhaustive_statement_history";
-export const AUTHORITY_TIMING_WITHIN_WINDOW_MASS_BASIS =
-  "tempered_baseline_first_event_mass";
-export const DEFAULT_AUTHORITY_TIMING_WITHIN_WINDOW_BASELINE_POWER = 0.5;
+export {
+  AUTHORITY_TIMING_POLICY_VERSION,
+  AUTHORITY_TIMING_RELIABILITY_BASIS,
+  AUTHORITY_TIMING_WITHIN_WINDOW_MASS_BASIS,
+  DEFAULT_AUTHORITY_TIMING_WITHIN_WINDOW_BASELINE_POWER,
+};
+
+const EPSILON = 1e-12;
 
 function withinWindowBaselinePower(config) {
   return config.model?.authority_timing?.within_window_baseline_power ??
@@ -431,45 +437,29 @@ function authorityMass(
   };
 }
 
-export function conditionAuthorityTimingHazards({
+export function applyAuthorityTimingMixture({
   hazardEntries,
   allocationHazardEntries = hazardEntries,
-  signals = [],
-  observations = [],
-  outcomes = [],
-  config,
-  knowledgeCutoff,
-  asOfMode = AS_OF_MODE.LIVE,
-  excludedSourceRecordIds = new Set(),
-  excludedIndependenceGroupIds = new Set(),
+  assertedTimeRange,
+  phase = null,
+  priorReliability,
+  baselinePower = DEFAULT_AUTHORITY_TIMING_WITHIN_WINDOW_BASELINE_POWER,
+  signalRef = null,
 }) {
   if (!Array.isArray(hazardEntries) || hazardEntries.length === 0) {
     throw new TypeError("Authority timing conditioning requires hazard entries");
   }
   const base = firstEventMass(hazardEntries);
   const baseResetProbability = 1 - base.noReset;
-  const selected = selectAuthorityTimingSignalAsOf({
-    signals,
-    observations,
-    outcomes,
-    config,
-    knowledgeCutoff,
-    horizonStart: hazardEntries[0].start,
-    asOfMode,
-    excludedSourceRecordIds,
-    excludedIndependenceGroupIds,
-  });
-  if (!selected) {
+  if (!assertedTimeRange || !Number.isFinite(priorReliability)) {
     return {
       hazardEntries,
       metadata: {
         policy_version: AUTHORITY_TIMING_POLICY_VERSION,
         applied: false,
         reliability_basis: AUTHORITY_TIMING_RELIABILITY_BASIS,
-        within_window_mass_basis:
-          AUTHORITY_TIMING_WITHIN_WINDOW_MASS_BASIS,
-        within_window_baseline_power:
-          withinWindowBaselinePower(config),
+        within_window_mass_basis: AUTHORITY_TIMING_WITHIN_WINDOW_MASS_BASIS,
+        within_window_baseline_power: baselinePower,
         phase: null,
         prior_reliability: null,
         signal_ref: null,
@@ -479,22 +469,18 @@ export function conditionAuthorityTimingHazards({
       },
     };
   }
-
   const authority = authorityMass(
     hazardEntries,
     allocationHazardEntries,
-    selected.data.claim.asserted_time_range,
-    withinWindowBaselinePower(config),
+    assertedTimeRange,
+    baselinePower,
   );
-  const reliability = config.model.authority_timing.phase_reliability[
-    selected.data.claim.phase
-  ];
   const mixedMass = base.mass.map((value, index) =>
-    (1 - reliability) * value + reliability * authority.mass[index]
+    (1 - priorReliability) * value + priorReliability * authority.mass[index]
   );
   const mixedNoReset =
-    (1 - reliability) * base.noReset +
-    reliability * authority.noReset;
+    (1 - priorReliability) * base.noReset +
+    priorReliability * authority.noReset;
   const conditioned = hazardsFromFirstEventMass(
     hazardEntries,
     mixedMass,
@@ -512,16 +498,63 @@ export function conditionAuthorityTimingHazards({
       policy_version: AUTHORITY_TIMING_POLICY_VERSION,
       applied: true,
       reliability_basis: AUTHORITY_TIMING_RELIABILITY_BASIS,
-      within_window_mass_basis:
-        AUTHORITY_TIMING_WITHIN_WINDOW_MASS_BASIS,
-      within_window_baseline_power:
-        withinWindowBaselinePower(config),
-      phase: selected.data.claim.phase,
-      prior_reliability: reliability,
-      signal_ref: recordRef(selected),
-      asserted_time_range: selected.data.claim.asserted_time_range,
+      within_window_mass_basis: AUTHORITY_TIMING_WITHIN_WINDOW_MASS_BASIS,
+      within_window_baseline_power: baselinePower,
+      phase,
+      prior_reliability: priorReliability,
+      signal_ref: signalRef,
+      asserted_time_range: assertedTimeRange,
       base_horizon_probability: baseResetProbability,
       conditioned_horizon_probability: 1 - mixedNoReset,
     },
   };
+}
+
+export function conditionAuthorityTimingHazards({
+  hazardEntries,
+  allocationHazardEntries = hazardEntries,
+  signals = [],
+  observations = [],
+  outcomes = [],
+  config,
+  knowledgeCutoff,
+  asOfMode = AS_OF_MODE.LIVE,
+  excludedSourceRecordIds = new Set(),
+  excludedIndependenceGroupIds = new Set(),
+}) {
+  if (!Array.isArray(hazardEntries) || hazardEntries.length === 0) {
+    throw new TypeError("Authority timing conditioning requires hazard entries");
+  }
+  const baselinePower = withinWindowBaselinePower(config);
+  const selected = selectAuthorityTimingSignalAsOf({
+    signals,
+    observations,
+    outcomes,
+    config,
+    knowledgeCutoff,
+    horizonStart: hazardEntries[0].start,
+    asOfMode,
+    excludedSourceRecordIds,
+    excludedIndependenceGroupIds,
+  });
+  if (!selected) {
+    return applyAuthorityTimingMixture({
+      hazardEntries,
+      allocationHazardEntries,
+      assertedTimeRange: null,
+      priorReliability: null,
+      baselinePower,
+    });
+  }
+  return applyAuthorityTimingMixture({
+    hazardEntries,
+    allocationHazardEntries,
+    assertedTimeRange: selected.data.claim.asserted_time_range,
+    phase: selected.data.claim.phase,
+    priorReliability: config.model.authority_timing.phase_reliability[
+      selected.data.claim.phase
+    ],
+    baselinePower,
+    signalRef: recordRef(selected),
+  });
 }

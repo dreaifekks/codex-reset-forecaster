@@ -492,37 +492,57 @@ stores their cursor in its own delivery volume. The application measures request
 that actually reach Node; Cloudflare cache hits, WAF/challenge actions, and edge
 errors require a separate edge data source and are not inferred from origin data.
 
-## Runtime cadence
+## Runtime cadence and three-plane separation (v0.8.0)
 
-- Bootstrap: when no compatible usable model exists, batch-fit immediately from
-  historical labels that are mature and available at the frozen training cutoff.
-  Do not wait for future wall-clock data solely to start the fit.
-- Every 10 minutes: collect, normalize, extract, link, freeze hourly-slot
-  features, and issue a new seven-day forecast. New provider signals can therefore
-  change probabilities without a parameter refit.
-- After a forecast slot matures: settle it as positive, negative, pending, or
-  censored using outcome coverage.
-- At most every 24 hours: batch-fit a challenger from labels mature by that run's
-  cutoff, run the compatible walk-forward evaluation attempt, and consider
-  promotion. This is one daily batch train/evaluate attempt, not a separate weekly
-  evaluator. A pending stored challenger may be re-evaluated between fits as causal
-  fold coverage matures; that does not change its parameters or retrain it.
-- During a fit: keep its cutoff and inputs frozen. Data arriving after the cutoff is
-  queued naturally for the next batch and does not restart the running fit.
-- In the background: accumulate causal walk-forward and immutable as-issued
-  evidence until the original validated gate is met.
-- Continuously: retain the last stable champion as the rollback target.
+Version `0.8.0` splits the former coupled single-process server into three
+physically decoupled planes sharing one compact v2 data root:
 
-A lite instance (`runtime.lite_mode`) keeps only the 10-minute collection of the
-required sources, normalization, outcome adjudication, and forecast issuance from
-an exported model. Reference sources, fitting, evaluation, promotion, and
-settlement stay with the full instance, and health plus the page report the frozen
-model's training cutoff. See `docs/operations.md`.
+1. **Plane 1 — `forecaster-web` (`src/web-server.mjs` + `src/web/app.mjs`)**
+   - Strictly read-only HTTP server (< 80 MB target RSS, `mem_limit: 256m`).
+   - Zero transitive imports of `JsonlStore`, `src/providers/*`, `src/pipeline/*`,
+     `src/model/training.mjs`, `src/model/evaluation.mjs`, or `node:worker_threads`.
+   - Reads only pre-materialized files under `<data_dir>/published/` via `fs.stat`
+     caching (`serving-snapshot.json`, `calibration-profiles.json`,
+     `evaluation-summary.json`, `publication-events.jsonl`, bounded
+     `forecast-inputs.jsonl`). Dynamic `age_hours` and freshness status are computed
+     in memory against the request clock.
+   - Writes only delivery-layer state under `<data_dir>/delivery/`
+     (`traffic-monitor.json`, optional `web-push.json`). Never writes to
+     `canonical/` or `published/`.
+2. **Plane 2 — `forecaster-collector` (`src/collector.mjs` + `src/pipeline/collect-and-project.mjs`)**
+   - Single online canonical writer (~100–150 MB target RSS, `mem_limit: 512m`).
+   - Runs every 10 minutes (`scheduler_interval_minutes`) and on startup
+     (`run_on_start`): collects online providers, extracts/reviews/links/adjudicates
+     canonical records, hot-reloads `<data_dir>/models/active-model.json` without
+     restart, computes 168-slot features in memory, runs portable inference plus
+     post-outcome refractory and authority-timing conditioning, atomically writes
+     `<data_dir>/published/serving-snapshot.json`, appends to
+     `published/publication-events.jsonl` and bounded `published/forecast-inputs.jsonl`
+     (default 2,016 entries ≈ 14 days), and maintains `<data_dir>/state/collector-runtime.json`
+     for container health checks (`src/collector-healthcheck.mjs`).
+   - Startup JSONL tail self-healing (`src/store/jsonl-repair.mjs`): detects
+     power-loss partial trailing JSONL lines, backs them up under
+     `<data_dir>/state/corrupt-tails/`, truncates cleanly to the last newline, and
+     `fsync`s so recovery never loops.
+   - Never persists `feature_snapshot.jsonl`, unbounded `prediction.jsonl`,
+     `prediction_settlement.jsonl`, or `blobs/issued-evaluation/`, and never runs
+     online training or walk-forward evaluation.
+3. **Plane 3 — Compute-agnostic offline `batch` (`training-bundle/1` ↔ `model-bundle/1`)**
+   - `batch export-dataset` exports a self-contained `training-bundle/1` directory
+     from `<data_dir>/canonical/` (read-only).
+   - Any compute backend (Node CPU `batch train`, local GPU, or Colab GPU/TPU via
+     `scripts/train_external.py`) consumes only `training-bundle/1` and emits a
+     hash-verified `model-bundle/1` containing `model.json` (`portable-model/1`:
+     `ridge_logistic_hazard/1` or `mlp_tabular_hazard/1`), `evaluation-summary.json`,
+     and precomputed 28-horizon `calibration-profiles.json`.
+   - `batch publish-model` validates contract hashes, schemas, numerical safety, and
+     promotion gates, then atomically swaps `models/active-model.json`,
+     `published/calibration-profiles.json`, and `published/evaluation-summary.json`.
 
-The hourly slots are the forecast target resolution, not the serving-cache
+The hourly slots remain the forecast target resolution, not the serving-cache
 lifetime. Two successful 10-minute runs can use the same fitted model while
 producing different immutable predictions because their knowledge cutoffs differ.
-Serving clients therefore identify a forecast by its exact
-`record_id@revision`, never by model version alone. The snapshot keeps canonical
-RFC 3339 UTC slot boundaries; browser time-zone formatting is a presentation-only
-projection and does not create another forecast variant.
+Serving clients identify a forecast by its exact `record_id@revision`, never by
+model version alone. Deprecated `lite_mode`, `recent_evidence.community`, and
+background worker threads (`pipeline-worker`, `probability-profile-worker`) are
+removed in `0.8.0`.

@@ -497,3 +497,42 @@ challenger or the current runtime.
 
 Plain accuracy is not reported as the headline measure because the target is rare
 and a constant no-reset predictor would dominate it without being useful.
+
+## Compute-agnostic portable model contract (`portable-model/1`)
+
+Starting in version `0.8.0`, domain feature/label construction is physically
+separated from numerical model optimization via two versioned bundle schemas:
+
+- **`training-bundle/1`** (`schemas/training-bundle.schema.json`): exported
+  read-only from `<data_dir>/canonical/` by `batch export-dataset`. Contains the
+  ordered 14-feature `train_dataset.json` (exposure-weighted interval-censored
+  event intervals + covered negative hours), `walk_forward_folds.json` (with
+  deduplicated `row_pool`, pre-extracted post-outcome refractory multipliers,
+  exact authority-timing mixture parameters, and 28-horizon calibration labels),
+  priors, feature-support policy, and lineage hashes.
+- **`model-bundle/1`** (`schemas/model-bundle.schema.json`): produced by any
+  offline trainer (built-in Node CPU BFGS `batch train` or external Python
+  `scripts/train_external.py` auto-detecting PyTorch CUDA/MPS, JAX TPU/GPU,
+  NumPy, or Python stdlib). Contains:
+  - `model.json` (`portable-model/1`) supporting two zero-dependency pure-JS
+    inference architectures in `src/model/portable-model.mjs`:
+    - `ridge_logistic_hazard/1`: standardized intercept, weights, and optional
+      inverse observed Hessian covariance matrix for 80% epistemic intervals;
+    - `mlp_tabular_hazard/1`: arbitrary dense layers with `relu`, `gelu`,
+      `tanh`, `silu`, or `linear` activations plus optional deep ensemble
+      (`ensemble[]`) for logit-spread 80% epistemic intervals.
+  - `evaluation-summary.json` (`offline-evaluation-summary/1`): walk-forward
+    Brier score, Brier skill, log loss, ECE, fixed-budget event recall, lead
+    time, fold dispositions, and validation gate (`validated` vs `provisional`).
+  - `calibration-profiles.json` (`calibration-profiles/1`): precomputed
+    28-horizon notification threshold distributions (Welford mean/SD, 4-SD
+    display range, 2-SD suggested threshold, boundary-reflected KDE, and
+    non-overlapping Wilson 95% intervals).
+
+`batch publish-model` verifies schema compliance, feature order,
+`model_contract_hash`, ECMAScript-canonical SHA-256 `artifact_hash`, finite
+numerical smoke inference, and optional live forecast guard checks before
+atomically deploying `models/active-model.json`,
+`published/calibration-profiles.json`, and `published/evaluation-summary.json`.
+`forecaster-collector` hot-reloads `models/active-model.json` on its next cycle
+and runs all 168-slot inference in memory without persisting `feature_snapshot.jsonl`.

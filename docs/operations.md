@@ -1188,266 +1188,154 @@ curl -fsS http://127.0.0.1:8799/api/live
 # {"status":"ok"}
 ```
 
-## Lite serving mode
+## Offline batch training (CPU / GPU / Colab GPU·TPU)
 
-`RESET_LITE_MODE=true` (`runtime.lite_mode`) runs a serve-only instance from an
-exported data pack. It exists for periods when the full instance is offline and a
-small host should keep the website, the primary-source collection, and inference
-from the already fitted model running. It is a runtime switch: it is excluded from
-`config_hash` and changes no extractor, feature, label, or model contract.
+Training is completely decoupled from online serving and collection through the
+self-contained `training-bundle/1` ↔ `model-bundle/1` protocol. Any machine or
+notebook (local CPU, local NVIDIA/Apple GPU, or Google Colab GPU/TPU) only needs
+the exported dataset directory — no production volume mount, no network access,
+and no API keys.
 
-A lite run does:
-
-- collect only the providers named in `runtime.required_source_providers` (the
-  live profile names `rsshub_x_timeline`); the mode requires that list;
-- normalize, review reset claims, fold impact episodes, link candidates, and
-  adjudicate outcomes exactly as the full pipeline does, so a qualifying
-  completion statement still becomes a `reset_outcome`, re-anchors the forecast,
-  and reaches the publication ledger;
-- serve the one model the pack names: the model, and the `validated` or
-  `provisional` status, of the forecast the full instance issued in its last
-  completed run. A provisional model still has to pass the live promotion guard
-  on each run's snapshots;
-- issue the 168-slot forecast, materialize the serving snapshot, and project
-  publication events and forecast inputs.
-
-A lite run does not collect reference or context providers (historical monitor,
-X Search Gateway, direct X), fit or evaluate a model, promote, settle issued
-forecasts, run the as-issued evaluation, or rebuild the notification probability
-profiles. It never writes `prediction_settlement`, evaluation state, or
-evaluation blobs. The calibration endpoint keeps serving the exported last-good
-profiles; a horizon missing from that export returns
-`notification_calibration_unavailable`.
-
-A lite instance never chooses a model. Whether a model may issue forecasts is the
-full pipeline's decision, taken with evaluation evidence a pack does not carry, so
-the export records that decision and lite mode only follows it. The model is
-checked before collection: if the exported model does not match the current model
-contract, the run fails with `Lite mode cannot serve the exported …` and touches
-no record, because normalizing under a different extractor contract would replay
-every observation. The website keeps serving the last good read model while that
-error is visible in health.
-
-When the live promotion guard rejects a provisional run, that run issues nothing,
-drops only its own rejected snapshots, and keeps the snapshots of the forecast
-that is still on display. Readiness then reports `provisional_guard_rejected`,
-exactly as the full instance does.
-
-`feature_snapshot` is a bounded working set in lite mode: after each forecast
-only the 168 snapshots behind that prediction remain, and the sidecar index is
-rebuilt from them. A lite data root is therefore not a system of record. Its
-predictions stay immutable, but an older lite prediction can no longer be
-re-verified against its snapshots. Because that retention rewrites
-`feature_snapshot.jsonl`, a lite run refuses any data root without the
-`state/lite-pack.json` manifest that `export-lite` writes. Setting
-`RESET_LITE_MODE=true` on a full data root fails before anything is collected or
-removed.
-
-A lite process checks the persisted serving snapshot before it listens: the
-forecast that snapshot displays must be a prediction this data root holds,
-issued from the model the pack names. That is true of the exported snapshot and
-of every snapshot a lite run writes afterwards. A data root without the
-manifest, or with a snapshot from another round or model, does not start.
-
-`/api/health` and `/api/readiness` add a `lite_mode` object (absent in full
-mode) with the collected providers, the paused stages, the pack export time, and
-the serving model's version, validation status, and `training_cutoff`. The
-forecast page shows the same training cutoff in a persistent notice, so a frozen
-model is never presented as continuously retrained. Reference providers keep
-reporting the last state carried in the pack; they are not required for serving.
-
-### Exporting the data pack
+### 1. Export a self-contained training bundle (read-only on canonical/)
 
 ```bash
-node src/cli.mjs export-lite --output /absolute/path/to/empty-directory \
-  [--wait-seconds 900]
+node src/cli.mjs batch export-dataset --output /tmp/training-bundle
 ```
 
-Run it with the full instance's configuration and environment. It only reads the
-configured data root and refuses a non-empty output directory. The writer does
-not have to stop: the command waits, up to `--wait-seconds` (default 900), for a
-moment between two pipeline runs. From the Compose deployment:
+This writes `manifest.json`, `train_dataset.json`, `walk_forward_folds.json`
+(with deduplicated feature `row_pool`, pre-extracted refractory and authority
+timing conditioning metadata, and 28-horizon calibration labels), and
+`canonical_excerpt/`.
+
+### 2. Train on any compute backend
+
+- **Local Node CPU (built-in BFGS ridge reference trainer):**
 
 ```bash
-mkdir lite-pack
-docker compose -f compose.yaml -f compose.cloudflare.yaml \
-  run --rm --no-deps -v "$PWD/lite-pack:/export" reset-forecaster \
-  node src/cli.mjs export-lite --output /export
+node src/cli.mjs batch train \
+  --dataset /tmp/training-bundle \
+  --output /tmp/model-bundle-node
 ```
 
-The pack contains:
-
-- every revision of `raw_observation`, `normalized_signal`, `event_candidate`,
-  and `reset_outcome`;
-- the latest revision of each `impact_episode`;
-- the forecast issued by the last completed pipeline run and its 168 feature
-  snapshots;
-- the one model that forecast was issued from, written as `champion` or
-  `challenger` from its immutable artifact;
-- the coverage and publication audit logs, and every coverage evidence blob the
-  assertions reference;
-- provider cursors, normalization and reset-review state, the publication and
-  forecast-input projections with their cursors, the last-good serving snapshot
-  and probability profiles, and `runtime`;
-- `state/lite-pack.json`, a manifest with the export time, source `config_hash`,
-  model contract hash, time-zone database version, the served forecast and
-  model identity, and the capture attempts and wait.
-
-It omits other predictions and feature snapshots, settlements, every evaluation
-summary and blob, the other model pointer, raw payload and archive blobs that no
-coverage assertion references, and traffic telemetry. The pack is a starting
-point for a lite instance, not a backup of the full data root.
-
-A pack is the data root as it stood at one instant between two pipeline runs,
-after the last completed run was fully projected. Everything in it belongs to
-that one round: the append-only logs, the scheduler's `runtime` state, the
-serving snapshot, the publication projection, the served forecast, and its
-model. The export establishes that instant itself:
-
-- it reads all mutable state into memory between two identical `stat` passes
-  over every state file and log, so a write to any of them during the read is
-  seen and the capture is repeated;
-- the instant only counts when no pipeline run is in flight, the serving
-  snapshot carries the watermark and forecast of the last completed run, and
-  the publication projection has processed that run;
-- the logs are then copied up to the sizes observed at that instant, trimmed to
-  whole lines. Appends that land afterwards are outside the pack;
-- the served forecast is the one `runtime` attributes to that run, and the
-  model pointer is written from the immutable artifact that forecast names, so
-  a promotion or refit during the export cannot separate pointer and artifact.
-
-Before the manifest is written the export checks its own output: every exact
-record reference in the pack must resolve inside the pack, and the publication
-projection, run against the pack with the exported snapshot, must have nothing
-to emit. That projection always runs; there is no state in which it is skipped.
-
-While the data root is not settled on one round, the export empties its output,
-polls every second, and tries again: during a run, between a run's success
-record and its serving snapshot or publication projection, or while a change is
-still unpublished. When the wait limit passes it exits non-zero and names what
-it was waiting for. The manifest records how many captures were attempted and
-how long the export waited. It is written last, and lite mode refuses a data
-root without it, so an interrupted export cannot be started either.
-
-When pipeline runs nearly fill the scheduler cadence, the settled instant between
-two runs lasts only seconds, so an export started mid-run waits for most of that
-run. A writer that was killed mid-run leaves `current_run_started_at` set
-forever; start the full instance and let one run complete before exporting.
-
-The export refuses, with the reason, when:
-
-- the last completed pipeline run issued no forecast: it failed (for example
-  `No model passed the promotion gate` after a challenger failed its evaluation
-  gate), waited for coverage, or was blocked by the promotion guard. The full
-  instance is not serving a model in that state, and a lite instance must not
-  serve one either. A data root that never ran under the scheduler has no such
-  record and cannot be exported;
-- the wait limit passed before the data root settled on one completed round,
-  for example because it still held a change its own publication projection had
-  not emitted. A pack never publishes on the full instance's behalf.
-
-### Running the lite instance
+- **Local GPU / Colab GPU or TPU / Python NumPy (linear or MLP ensemble):**
 
 ```bash
-docker volume create codex-reset-forecaster-lite-data-v1
-docker run --rm \
-  -v "$PWD/lite-pack:/seed:ro" \
-  -v codex-reset-forecaster-lite-data-v1:/data \
-  alpine:3.20 \
-  sh -ceu 'test -z "$(ls -A /data)"; cp -a /seed/. /data/; chown -R 1000:1000 /data'
-docker compose -f compose.yaml -f compose.lite.yaml up --build -d reset-forecaster
-curl http://127.0.0.1:8799/api/health
+# Auto-detects PyTorch (CUDA/MPS) -> JAX (TPU/GPU) -> NumPy -> Python stdlib
+python3 scripts/train_external.py \
+  --dataset /tmp/training-bundle \
+  --output /tmp/model-bundle-mlp \
+  --arch mlp \
+  --hidden-dims 32,16 \
+  --activation gelu \
+  --ensemble 3 \
+  --epochs 250
 ```
 
-`compose.lite.yaml` only adds `RESET_LITE_MODE=true`, a memory limit, and an
-optional base-image pin. Copy the full instance's `.env` and change only
-host-specific values:
+Use `--arch linear` to fit a ridge logistic hazard model (`ridge_logistic_hazard/1`),
+or `--arch mlp` to fit a tabular neural hazard ensemble (`mlp_tabular_hazard/1`).
+Both emit a complete `model-bundle/1` directory (`manifest.json`, `model.json`,
+`evaluation-summary.json`, and 28-horizon `calibration-profiles.json`) with exact
+Node-compatible SHA-256 `artifact_hash`.
 
-- `RESET_DATA_VOLUME` names the lite volume;
-- every `*_TOKEN_FILE_HOST` whose file does not exist on the lite host goes back
-  to `/dev/null` (Docker would otherwise create a directory at that path);
-- keep `RESET_CONFIG`, `RESET_SEMANTIC_ASSISTANCE_ENABLED`,
-  `RESET_SEMANTIC_ASSISTANCE_MODEL`, and the provider enable flags as they are.
-  The first three are part of the extractor and model contract; the flags are
-  part of `config_hash`, which lets the exported serving snapshot seed the page
-  immediately. Lite mode does not collect an enabled reference provider;
-- `RESET_NODE_IMAGE` may pin the exact Node image of the full instance, for
-  example `node:22.23.1-alpine`. The Node build supplies the time-zone database
-  version, which is part of the model contract; `state/lite-pack.json` records
-  the exported value.
+### 3. Validate and atomically hot-deploy
 
-With semantic assistance enabled but no token mounted, reset review fails closed:
-an unrecognized completion statement stays `pending` and is retried every six
-hours. Mount the token file to keep that review working.
+```bash
+# Strict validated models only:
+node src/cli.mjs batch publish-model --bundle /tmp/model-bundle-mlp
 
-The primary source must be reachable from the lite host. One data root still has
-exactly one writer: stop the full instance before the lite instance takes over
-public traffic, and never point two instances at the same Telegram bot volume.
-Attach `compose.cloudflare.yaml` only on the host that should receive tunnel
-traffic.
+# Provisional models before strict sample gate (1,008 windows / 20 events) passes:
+node src/cli.mjs batch publish-model --bundle /tmp/model-bundle-mlp --force-provisional
+```
 
-Measured on 2026-10-12 with a pack exported from the live Tibo-authority volume
-(x86-64, Node 22.23.1): the pack is 128 MB in 927 files and exports from the
-50 GB data root in about two seconds. One run takes about 45 seconds, nearly all
-of it building the 168 feature snapshots. The process settles at roughly
-270–320 MB resident between runs and peaks near 490 MB during a run. A 512 MB
-limit completed runs without reaching the limit; the default 768 MB leaves room
-for the in-memory prediction history, which grows by about 10 MB per day, as does
-the data root. Lite forecasts matched the full instance's hourly hazards for the
-same horizon.
+`publish-model` validates the bundle schema, feature order, `model_contract_hash`,
+SHA-256 payload integrity, finite numerical smoke inference, and optional
+`live_forecast_promotion_guard`. On success it atomically writes
+`models/active-model.json`, `published/calibration-profiles.json`, and
+`published/evaluation-summary.json`. `forecaster-collector` hot-reloads the new
+model on its next 10-minute tick and `forecaster-web` hot-reloads the new
+calibration profiles automatically without restarting either container.
 
-The pack is not merged back automatically. The existing rule still applies:
-never copy a snapshot into a non-empty data root. Restarting the full instance
-resumes from its own state, and its first collection reads whatever the primary
-feed still exposes.
+### Single-command local CPU convenience
+
+```bash
+node src/cli.mjs batch optimize --publish --force-provisional
+```
+
+### Offline canonical reprocessing
+
+```bash
+# Read-only shadow dry-run (default): reports how many revisions would change
+node src/cli.mjs batch reprocess
+
+# Append new canonical revisions where extractor/adjudicator rules changed
+node src/cli.mjs batch reprocess --apply
+```
+
+## Migrating a v1 data volume to v2 (lossless, zero duplicate alerts)
+
+`migrate-v1` is strictly read-only on the source v1 directory. It skips the
+unbounded v1 bloat (`feature_snapshot.jsonl`, `indexes/`, `blobs/issued-evaluation/`,
+`prediction.jsonl`, `prediction_settlement.jsonl`) while copying all canonical
+facts, referenced evidence/coverage blobs, provider cursors, active model
+(converted to `portable-model/1`), calibration profiles, traffic monitor state,
+and exact notification cursors (`publication-events.jsonl`,
+`publication-projection.json`, `forecast-inputs.jsonl` + `next_sequence` /
+`outcome_revision_gate`), then runs an offline projection so `forecaster-web`
+starts immediately at HTTP `200`.
+
+```bash
+# 1. Stop the old v1 stack cleanly so source files are quiescent
+# 2. Create the new v2 Docker volume
+docker volume create codex-reset-forecaster-data-v2
+
+# 3. Run the lossless migration (source mounted read-only!)
+docker compose run --rm --no-deps \
+  -v codex-reset-forecaster-data-v1:/v1:ro \
+  -v codex-reset-forecaster-data-v2:/v2 \
+  forecaster-web \
+  node src/cli.mjs migrate-v1 --source /v1 --target /v2
+
+# 4. Update .env RESET_DATA_VOLUME=codex-reset-forecaster-data-v2 and start v2
+docker compose -f compose.yaml -f compose.cloudflare.yaml up --build -d
+```
+
+Because `publication-events.jsonl`, `state/publication-projection.json`, and
+`forecast-inputs-meta.json` (`next_sequence` and `outcome_revision_gate`) retain
+their exact v1 cursors, existing Chinese/English Telegram bots and Web Push
+subscribers continue seamlessly without replaying old notifications.
 
 ## Docker
 
 ```bash
 cp .env.example .env
-docker volume create codex-reset-forecaster-data-v1
-docker run --rm \
-  -v "$PWD/data/refresh-20260725:/seed:ro" \
-  -v codex-reset-forecaster-data-v1:/data \
-  alpine:3.20 \
-  sh -ceu 'test -z "$(ls -A /data)"; cp -a /seed/. /data/'
+docker volume create codex-reset-forecaster-data-v2
 docker compose -f compose.yaml -f compose.cloudflare.yaml up --build -d
 curl http://127.0.0.1:8799/api/health
 curl http://127.0.0.1:8799/api/readiness
 ```
 
-The local production container binds only to loopback on host port `8799`; the
-Cloudflare Tunnel reaches it over the configured external Docker network using the alias
-`codex-reset-forecaster`. It persists `/data` in the explicitly created
-`codex-reset-forecaster-data-v1` volume and enables the 10-minute scheduler.
+`compose.yaml` runs two core containers plus optional Telegram bot profiles:
 
-The volume must be seeded only while it is new and empty. Preserve the complete
-data root together: canonical records, blobs, provider state, coverage,
-evaluations, and champion/challenger models. Never merge a snapshot into a
-non-empty running volume.
+- **`forecaster-web`** (`mem_limit: 256m`): read-only HTTP server listening on
+  loopback port `8799` (Docker aliases `forecaster-web` and `reset-forecaster`;
+  Cloudflare Tunnel alias `codex-reset-forecaster`). Healthcheck polls `/api/live`.
+- **`forecaster-collector`** (`mem_limit: 512m`): 10-minute background collection,
+  normalization, in-memory portable inference, and atomic projection to `/data/published/`.
+  Healthcheck runs `node src/collector-healthcheck.mjs` against `/data/state/collector-runtime.json`.
+- **`reset-forecaster-bot` / `reset-forecaster-bot-en`**: connect over internal
+  Docker DNS to `http://forecaster-web:8787` once `forecaster-web` is healthy.
 
-The X Search Gateway bearer stays in the existing mode-600 host token file and is
-mounted read-only at `/run/secrets/x-search-gateway-token`. Direct X collection
-remains disabled unless `X_BEARER_TOKEN` or `X_BEARER_TOKEN_FILE` is deliberately
-supplied; Compose mounts the latter read-only at `/run/secrets/x-bearer-token`.
-Disabled token mounts default to `/dev/null`, so a fresh deployment does not
-require placeholder secret files. When enabling either provider, set its
-`*_TOKEN_FILE_HOST` to the real mode-400/600 host file.
+Secrets stay in mode-400/600 host files mounted read-only under `/run/secrets/`.
+`forecaster-web` receives only Web Push and operations-token secrets;
+`forecaster-collector` receives only provider and semantic-assistance secrets.
 
-An HTTP `503` with `status: waiting` is expected while coverage candidates are
-completing their stability observation and no saved prediction exists. If an old
-prediction exists, the top-level status can instead be `stale`; use
-`pipeline_status` and `coverage_waiting` for the current pipeline state.
-`status: not_ready` applies when no expected wait or saved prediction is known.
-The container health check accepts these application states but still fails on
-transport or unexpected server errors.
-Production deployment verification must additionally require:
+Production deployment verification requires:
 
-- `/api/readiness` reports `publication_ready: true` and `synthetic_only: false`.
+- `/api/readiness` reports `serving_ready: true` and `synthetic_only: false`.
 - `/api/forecast/current` returns 168 hourly slots.
 - `/api/health` points at the same exact prediction reference, and its immutable
   snapshot URL returns that canonical record with a strong ETag.
-- At least one configured outcome provider has current
-  `negative_label_eligible` assertions with completeness evidence.
+- `forecaster-collector` healthcheck passes and `state/collector-runtime.json`
+  heartbeat advances continuously.
 - The Tunnel route maps the chosen public hostname to
   `http://codex-reset-forecaster:8787`.

@@ -5,10 +5,8 @@ import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 import { extractorContract } from "../src/core/extractor-contract.mjs";
-import { FEATURE_NAMES, FEATURE_SNAPSHOT_PRODUCER_VERSION } from "../src/model/features.mjs";
-import {
-  MODEL_VERSION_PREFIX,
-} from "../src/model/model-version.mjs";
+import { FEATURE_NAMES } from "../src/model/features.mjs";
+import { MODEL_VERSION_PREFIX } from "../src/model/model-version.mjs";
 import {
   FORECAST_PRODUCER_NAME,
   FORECAST_PRODUCER_VERSION,
@@ -23,6 +21,16 @@ const publicationSchemaPath = path.join(
   root,
   "schemas",
   "publication-event.schema.json",
+);
+const trainingBundleSchemaPath = path.join(
+  root,
+  "schemas",
+  "training-bundle.schema.json",
+);
+const modelBundleSchemaPath = path.join(
+  root,
+  "schemas",
+  "model-bundle.schema.json",
 );
 const publicationExamplePath = path.join(
   root,
@@ -179,12 +187,35 @@ if (
   !schema.$defs?.envelope ||
   !schema.$defs?.prediction ||
   !schema.$defs?.impactEpisode ||
-  !schema.$defs?.impactClassification
+  !schema.$defs?.impactClassification ||
+  !schema.$defs?.prediction?.properties?.feature_summary
 ) {
   fail("schemas/reset-intel.schema.json is missing core definitions");
 }
 const providerSchema = readJson(providerSchemaPath);
 const publicationSchema = readJson(publicationSchemaPath);
+const trainingBundleSchema = readJson(trainingBundleSchemaPath);
+const modelBundleSchema = readJson(modelBundleSchemaPath);
+
+if (
+  trainingBundleSchema.$schema !== "https://json-schema.org/draft/2020-12/schema" ||
+  trainingBundleSchema.$id !== "training-bundle.schema.json" ||
+  trainingBundleSchema.properties?.schema_version?.const !== "training-bundle/1" ||
+  !trainingBundleSchema.$defs?.trainDataset ||
+  !trainingBundleSchema.$defs?.walkForwardFolds
+) {
+  fail("schemas/training-bundle.schema.json is missing the training-bundle/1 contract");
+}
+if (
+  modelBundleSchema.$schema !== "https://json-schema.org/draft/2020-12/schema" ||
+  modelBundleSchema.$id !== "model-bundle.schema.json" ||
+  modelBundleSchema.properties?.schema_version?.const !== "model-bundle/1" ||
+  !modelBundleSchema.$defs?.portableModel ||
+  !modelBundleSchema.$defs?.evaluationSummary ||
+  !modelBundleSchema.$defs?.calibrationProfiles
+) {
+  fail("schemas/model-bundle.schema.json is missing the model-bundle/1 contract");
+}
 if (
   publicationSchema.$schema !==
     "https://json-schema.org/draft/2020-12/schema" ||
@@ -257,6 +288,7 @@ if (
 ) {
   fail("schemas are missing the RSSHub or experience/competition contracts");
 }
+
 const defaultConfig = readJson(path.join(root, "config", "default.json"));
 const defaultExtractor = extractorContract(defaultConfig);
 if (
@@ -287,57 +319,14 @@ if (
 ) {
   fail("config/default.json version contracts are stale");
 }
-if (
-  defaultConfig.impact_tracking?.version !==
-    "impact-episode-policy/1" ||
-  defaultConfig.impact_tracking?.enabled !== true ||
-  typeof defaultConfig.impact_tracking?.cluster_gap_hours !== "number" ||
-  defaultConfig.impact_tracking.cluster_gap_hours <= 0 ||
-  typeof defaultConfig.impact_tracking?.active_evidence_ttl_hours !==
-    "number" ||
-  defaultConfig.impact_tracking.active_evidence_ttl_hours <= 0 ||
-  typeof defaultConfig.impact_tracking?.freshness_half_life_hours !==
-    "number" ||
-  defaultConfig.impact_tracking.freshness_half_life_hours <= 0
-) {
-  fail("config/default.json impact tracking contract is stale");
-}
-if (!Object.hasOwn(defaultConfig.providers?.x ?? {}, "outcome_exhaustiveness_contract")) {
-  fail("config/default.json must fail closed with an explicit X exhaustiveness contract field");
-}
-if (
-  !defaultConfig.outcome_definition?.version ||
-  !Object.hasOwn(
-    defaultConfig.providers?.historical_monitor ?? {},
-    "coverage_completeness_attestation",
-  )
-) {
-  fail("config/default.json must declare its outcome definition and historical coverage policy");
-}
-if (
-  defaultConfig.model?.calibrator?.version !==
-    "identity-hourly-hazard/1" ||
-  defaultConfig.model?.calibrator?.method !== "identity" ||
-  defaultConfig.model?.calibrator?.fit_source !== "none"
-) {
-  fail("config/default.json must declare the supported versioned identity calibrator");
-}
-if (
-  defaultConfig.providers?.rsshub_x_timeline?.provider_name !==
-    "rsshub_x_timeline" ||
-  defaultConfig.providers.rsshub_x_timeline.include_replies !== true ||
-  !defaultConfig.providers.rsshub_x_timeline.capabilities
-    ?.includes("exact_evidence") ||
-  defaultConfig.model?.outcome_coverage_providers
-    ?.includes("rsshub_x_timeline")
-) {
-  fail("RSSHub must be configured as exact evidence without outcome coverage");
+if (Object.hasOwn(defaultConfig.runtime ?? {}, "lite_mode")) {
+  fail("config/default.json must not retain removed lite_mode setting");
 }
 if (
   defaultConfig.runtime?.scheduler_interval_minutes !== 10 ||
-  defaultConfig.runtime?.retrain_interval_hours !== 24
+  defaultConfig.runtime?.publication?.forecast_input_retention !== 2016
 ) {
-  fail("runtime must retain the 10-minute refresh and daily retraining contract");
+  fail("config/default.json runtime cadence or forecast_input_retention is stale");
 }
 if (
   FEATURE_NAMES.length !== 14 ||
@@ -364,8 +353,6 @@ for (const fileName of exampleFiles) {
   } catch (error) {
     fail(`${fileName}: ${error.message}`);
   }
-  // Runtime validation owns record invariants; examples also bind the current
-  // producer/configuration and demonstrate the fields required by the contract.
   if (record.record_type === "normalized_signal") {
     if (
       record.producer.name !== "rule-claim-extractor" ||
@@ -391,39 +378,21 @@ for (const fileName of exampleFiles) {
       assertProbability(evidence.link_confidence, `${fileName}: evidence ${index} link confidence`);
     }
   }
-  if (record.record_type === "feature_snapshot") {
-    if (
-      record.producer.name !== "as-of-feature-builder" ||
-      record.producer.version !== FEATURE_SNAPSHOT_PRODUCER_VERSION ||
-      record.data.feature_schema_version !== defaultConfig.feature_schema_version ||
-      record.data.taxonomy_version !== defaultConfig.taxonomy_version ||
-      record.data.deduplication_version !== defaultConfig.deduplication_version ||
-      record.data.extractor_model !== defaultExtractor.model ||
-      record.data.extractor_model_version !== defaultExtractor.model_version ||
-      record.data.extractor_prompt_version !== defaultExtractor.prompt_version ||
-      record.data.extractor_semantic_policy_hash !== defaultExtractor.semantic_policy_hash
-    ) {
-      fail(`${fileName}: feature snapshot provenance contract is stale`);
-    }
-    const names = Object.keys(record.data.features ?? {});
-    if (names.length !== FEATURE_NAMES.length || FEATURE_NAMES.some((name) => !names.includes(name))) {
-      fail(`${fileName}: feature vector must contain exactly the model inputs`);
-    }
-  }
   if (record.record_type === "prediction") {
     if (
       record.producer.name !== FORECAST_PRODUCER_NAME ||
       record.producer.version !== FORECAST_PRODUCER_VERSION ||
       record.data.model.family !== "ridge_logistic_discrete_time_hazard" ||
       !record.data.model.version.startsWith(`${MODEL_VERSION_PREFIX}-`) ||
-      !/^sha256:[a-f0-9]{64}$/.test(record.data.model.model_contract_hash)
+      !/^sha256:[a-f0-9]{64}$/.test(record.data.model.model_contract_hash) ||
+      !record.data.feature_summary?.feature_vector_digest
     ) {
-      fail(`${fileName}: prediction model or producer version is stale`);
+      fail(`${fileName}: prediction model, producer version, or inline feature_summary is stale`);
     }
   }
 }
 
 console.log(
-  `Validated schemas, ${exampleFiles.length} canonical example records, and ` +
+  `Validated 5 JSON schemas, ${exampleFiles.length} canonical example records, and ` +
   "1 non-canonical publication event.",
 );

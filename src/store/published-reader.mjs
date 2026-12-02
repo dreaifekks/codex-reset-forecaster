@@ -1,0 +1,331 @@
+import fs from "node:fs/promises";
+import path from "node:path";
+import {
+  CALIBRATION_PROFILES_SCHEMA_VERSION,
+  parseProbabilityProfileHorizon,
+} from "../core/calibration-contract.mjs";
+import { normalizeNotificationOutcomeRevisionGate } from "../notifications/subscription-policy.mjs";
+
+const PUBLICATION_TOPICS = new Set([
+  "authority",
+  "outcome",
+  "experimental_probability",
+]);
+
+function fileStamp(stats) {
+  return `${stats.ino}:${stats.size}:${stats.mtimeMs}`;
+}
+
+async function statOrNull(filePath) {
+  try {
+    return await fs.stat(filePath);
+  } catch (error) {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  }
+}
+
+function createStatCachedFile(filePath, parser, { keepLastGood = true } = {}) {
+  let lastStamp = null;
+  let cached = null;
+  let hasCached = false;
+
+  async function read() {
+    const stats = await statOrNull(filePath);
+    if (!stats) {
+      if (!keepLastGood || !hasCached) {
+        lastStamp = null;
+        cached = null;
+        hasCached = false;
+      }
+      return cached;
+    }
+    const stamp = fileStamp(stats);
+    if (hasCached && stamp === lastStamp) {
+      return cached;
+    }
+    try {
+      const raw = await fs.readFile(filePath, "utf8");
+      const parsed = parser(raw);
+      lastStamp = stamp;
+      cached = parsed;
+      hasCached = true;
+      return cached;
+    } catch (error) {
+      if (keepLastGood && hasCached) return cached;
+      if (error.code === "ENOENT") return null;
+      throw error;
+    }
+  }
+
+  return { read, filePath };
+}
+
+function parseJsonlSafe(raw) {
+  const records = [];
+  for (const line of raw.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    records.push(JSON.parse(trimmed));
+  }
+  return records;
+}
+
+function emptyOutcomeGate() {
+  return {
+    revision_token: null,
+    latest_known_at: null,
+    closes_episode: false,
+    current_outcomes: [],
+  };
+}
+
+function forecastInputResetError(reason, cursor) {
+  const error = new RangeError("Notification forecast input cursor reset required");
+  error.code = "forecast_input_cursor_reset_required";
+  error.reason = reason;
+  error.cursor = cursor;
+  return error;
+}
+
+/**
+ * Strictly read-only, fs.stat-cached reader over <data_dir>/published/
+ * for forecaster-web. Zero JsonlStore, zero writes, zero canonical scans.
+ */
+export function createPublishedReader(dataDir) {
+  const publishedDir = path.join(path.resolve(dataDir), "published");
+
+  const servingSnapshotCache = createStatCachedFile(
+    path.join(publishedDir, "serving-snapshot.json"),
+    (raw) => JSON.parse(raw),
+    { keepLastGood: true },
+  );
+
+  const calibrationProfilesCache = createStatCachedFile(
+    path.join(publishedDir, "calibration-profiles.json"),
+    (raw) => {
+      const parsed = JSON.parse(raw);
+      if (parsed?.schema_version !== CALIBRATION_PROFILES_SCHEMA_VERSION) {
+        throw new TypeError("Unsupported calibration-profiles schema version");
+      }
+      const byHorizon = new Map();
+      if (Array.isArray(parsed.profiles)) {
+        for (const entry of parsed.profiles) {
+          const horizon = Number(entry?.horizon_hours ?? entry?.profile?.horizon_hours);
+          if (Number.isInteger(horizon) && entry?.profile) {
+            byHorizon.set(horizon, entry.profile);
+          }
+        }
+      } else if (parsed.horizons && typeof parsed.horizons === "object") {
+        for (const [key, profile] of Object.entries(parsed.horizons)) {
+          const horizon = Number(key);
+          if (Number.isInteger(horizon) && profile && typeof profile === "object") {
+            byHorizon.set(horizon, profile);
+          }
+        }
+      }
+      return { raw: parsed, byHorizon };
+    },
+    { keepLastGood: true },
+  );
+
+  const evaluationSummaryCache = createStatCachedFile(
+    path.join(publishedDir, "evaluation-summary.json"),
+    (raw) => JSON.parse(raw),
+    { keepLastGood: true },
+  );
+
+  const publicationEventsCache = createStatCachedFile(
+    path.join(publishedDir, "publication-events.jsonl"),
+    (raw) => parseJsonlSafe(raw).sort((left, right) =>
+      left.sequence - right.sequence ||
+      String(left.event_id).localeCompare(String(right.event_id))
+    ),
+    { keepLastGood: true },
+  );
+
+  const publicationMetaCache = createStatCachedFile(
+    path.join(publishedDir, "publication-events-meta.json"),
+    (raw) => JSON.parse(raw),
+    { keepLastGood: true },
+  );
+
+  const forecastInputsJsonlCache = createStatCachedFile(
+    path.join(publishedDir, "forecast-inputs.jsonl"),
+    (raw) => parseJsonlSafe(raw).sort((left, right) => left.sequence - right.sequence),
+    { keepLastGood: true },
+  );
+
+  const forecastInputsMetaCache = createStatCachedFile(
+    path.join(publishedDir, "forecast-inputs-meta.json"),
+    (raw) => JSON.parse(raw),
+    { keepLastGood: true },
+  );
+
+  async function readServingSnapshot() {
+    return servingSnapshotCache.read();
+  }
+
+  async function readEvaluationSummary() {
+    return evaluationSummaryCache.read();
+  }
+
+  const calibrationProvider = {
+    async get(horizonValue) {
+      const horizonHours = parseProbabilityProfileHorizon(horizonValue);
+      const data = await calibrationProfilesCache.read();
+      const profile = data?.byHorizon?.get(horizonHours) ?? null;
+      if (!profile) {
+        const error = new Error(
+          `Calibration profile for horizon ${horizonHours}h is not published yet`,
+        );
+        error.code = "probability_profile_unavailable";
+        throw error;
+      }
+      return profile;
+    },
+    async readAll() {
+      return calibrationProfilesCache.read();
+    },
+  };
+
+  const publicationLedger = {
+    async all() {
+      const events = (await publicationEventsCache.read()) ?? [];
+      return structuredClone(events);
+    },
+    async getCursor() {
+      const meta = await publicationMetaCache.read();
+      if (Number.isSafeInteger(meta?.cursor) && meta.cursor >= 0) {
+        const events = await publicationEventsCache.read();
+        const eventCursor = events?.at(-1)?.sequence ?? 0;
+        return Math.max(meta.cursor, eventCursor);
+      }
+      const events = (await publicationEventsCache.read()) ?? [];
+      return events.at(-1)?.sequence ?? 0;
+    },
+    async listAfter(cursor = 0, { limit = 100, topics = null } = {}) {
+      const numericCursor = Number(cursor);
+      if (!Number.isSafeInteger(numericCursor) || numericCursor < 0) {
+        throw new TypeError("Publication cursor must be a non-negative integer");
+      }
+      if (!Number.isSafeInteger(limit) || limit < 1 || limit > 500) {
+        throw new TypeError("Publication page limit must be from 1 through 500");
+      }
+      const selectedTopics = topics === null ? null : new Set(topics);
+      if (selectedTopics && [...selectedTopics].some((topic) => !PUBLICATION_TOPICS.has(topic))) {
+        throw new TypeError("Publication page requested an unsupported topic");
+      }
+      const events = (await publicationEventsCache.read()) ?? [];
+      const meta = await publicationMetaCache.read();
+      const latestCursor = Math.max(
+        events.at(-1)?.sequence ?? 0,
+        Number.isSafeInteger(meta?.cursor) ? meta.cursor : 0,
+      );
+      if (numericCursor > latestCursor) {
+        throw new RangeError("Publication cursor is ahead of the ledger");
+      }
+      const remaining = events.filter((event) => event.sequence > numericCursor);
+      const scanned = remaining.slice(0, limit);
+      const nextCursor = scanned.at(-1)?.sequence ?? numericCursor;
+      return {
+        events: structuredClone(
+          selectedTopics
+            ? scanned.filter((event) => selectedTopics.has(event.topic))
+            : scanned,
+        ),
+        cursor: nextCursor,
+        next_cursor: String(nextCursor),
+        has_more: remaining.length > scanned.length,
+      };
+    },
+  };
+
+  async function readForecastInputState() {
+    const [inputsRaw, meta] = await Promise.all([
+      forecastInputsJsonlCache.read(),
+      forecastInputsMetaCache.read(),
+    ]);
+    const inputs = inputsRaw ?? [];
+    const lastSequence = inputs.at(-1)?.sequence ?? 0;
+    const nextSequence = Number.isSafeInteger(meta?.next_sequence) && meta.next_sequence >= 1
+      ? Math.max(meta.next_sequence, lastSequence + 1)
+      : lastSequence + 1;
+    const tail = nextSequence - 1;
+    const floor = inputs[0]?.sequence ?? nextSequence;
+    const outcomeRevisionGate = meta?.outcome_revision_gate
+      ? normalizeNotificationOutcomeRevisionGate(meta.outcome_revision_gate)
+      : inputs.at(-1)?.outcome_revision_gate
+        ? normalizeNotificationOutcomeRevisionGate(inputs.at(-1).outcome_revision_gate)
+        : emptyOutcomeGate();
+    return {
+      inputs,
+      nextSequence,
+      tail,
+      floor,
+      outcomeRevisionGate,
+    };
+  }
+
+  const forecastInputStream = {
+    async all() {
+      const { inputs } = await readForecastInputState();
+      return structuredClone(inputs);
+    },
+    async getCursor() {
+      const { tail } = await readForecastInputState();
+      return tail;
+    },
+    async latest() {
+      const { inputs } = await readForecastInputState();
+      return structuredClone(inputs.at(-1) ?? null);
+    },
+    async currentOutcomeRevisionGate() {
+      const { outcomeRevisionGate } = await readForecastInputState();
+      return structuredClone(outcomeRevisionGate);
+    },
+    async tail() {
+      const { inputs, tail, outcomeRevisionGate } = await readForecastInputState();
+      return {
+        cursor: tail,
+        input: structuredClone(inputs.at(-1) ?? null),
+        outcome_revision_gate: structuredClone(outcomeRevisionGate),
+      };
+    },
+    async listAfter(cursor = 0, { limit = 100 } = {}) {
+      const numericCursor = Number(cursor);
+      if (!Number.isSafeInteger(numericCursor) || numericCursor < 0) {
+        throw new TypeError("Forecast input cursor must be a non-negative integer");
+      }
+      if (!Number.isSafeInteger(limit) || limit < 1 || limit > 500) {
+        throw new TypeError("Forecast input page limit must be from 1 through 500");
+      }
+      const { inputs, tail, floor, outcomeRevisionGate } = await readForecastInputState();
+      if (numericCursor > tail) {
+        throw forecastInputResetError("ahead_of_tail", tail);
+      }
+      if (numericCursor < floor - 1) {
+        throw forecastInputResetError("retention_gap", floor - 1);
+      }
+      const remaining = inputs.filter((input) => input.sequence > numericCursor);
+      const pageInputs = remaining.slice(0, limit);
+      const nextCursor = pageInputs.at(-1)?.sequence ?? numericCursor;
+      return {
+        inputs: structuredClone(pageInputs),
+        cursor: nextCursor,
+        next_cursor: String(nextCursor),
+        has_more: remaining.length > pageInputs.length,
+        outcome_revision_gate: structuredClone(outcomeRevisionGate),
+      };
+    },
+  };
+
+  return {
+    publishedDir,
+    readServingSnapshot,
+    readEvaluationSummary,
+    calibrationProvider,
+    publicationLedger,
+    forecastInputStream,
+  };
+}

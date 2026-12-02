@@ -16,13 +16,6 @@ import {
 } from "../src/model/features.mjs";
 import { deriveProbabilitySlots, issueForecast } from "../src/model/forecast.mjs";
 import {
-  baselineOutcomesAt,
-  buildIssuedEvaluationReportingView,
-  evaluateIssuedForecasts,
-  selectLatestPredictionPerWindow,
-  verifyIssuedEvaluationArtifact,
-} from "../src/model/issued-evaluation.mjs";
-import {
   COEFFICIENT_PRIOR_POLICY_VERSION,
   FEATURE_TRANSFORM_VERSION,
   assertModelCompatibility,
@@ -53,7 +46,6 @@ import {
   modelContractHash,
   modelVersionFor,
 } from "../src/model/contract.mjs";
-import { settleIssuedPredictions } from "../src/model/settlement.mjs";
 import { assessPredictionIntegrity } from "../src/model/prediction-integrity.mjs";
 import { AS_OF_MODE } from "../src/model/as-of.mjs";
 import { COVERAGE_AS_OF_MODE } from "../src/model/coverage-as-of.mjs";
@@ -805,351 +797,6 @@ test("walk-forward exclusions release a fold outcome after its as-of availabilit
   assert.equal(afterArchiveReplay.recordIds.size, 0);
 });
 
-test("as-issued metrics deduplicate a window to its latest pre-start issuance and bind exact rows", async () => {
-  const windowStart = "2026-07-25T12:00:00.000Z";
-  const makePrediction = (id, issuedAt, probability) => createRecord({
-    recordType: "prediction",
-    naturalKey: id,
-    createdAt: issuedAt,
-    producer: producer("test", "1"),
-    data: {
-      issued_at: issuedAt,
-      knowledge_cutoff: issuedAt,
-      slots: Array.from({ length: 4 }, (_, index) => ({
-        start: new Date(Date.parse(windowStart) + index * 3_600_000).toISOString(),
-        end: new Date(Date.parse(windowStart) + (index + 1) * 3_600_000).toISOString(),
-        rolling_4h_probability: index === 0 ? probability : null,
-      })),
-      model: { version: `model-${id}` },
-    },
-  });
-  const early = makePrediction("early", "2026-07-25T10:00:00.000Z", 0.1);
-  const late = makePrediction("late", "2026-07-25T11:00:00.000Z", 0.8);
-  assert.deepEqual(
-    selectLatestPredictionPerWindow([late, early]).selected.map((item) => item.record_id),
-    [late.record_id],
-  );
-  const makeSettlement = (prediction) => createRecord({
-    recordType: "prediction_settlement",
-    naturalKey: `settlement-${prediction.record_id}`,
-    createdAt: "2026-07-25T17:00:00.000Z",
-    producer: producer("test", "1"),
-    data: {
-      prediction_ref: {
-        record_id: prediction.record_id,
-        revision: prediction.revision,
-      },
-      status: "negative",
-      settled_at: "2026-07-25T17:00:00.000Z",
-    },
-  });
-  const earlySettlement = makeSettlement(early);
-  const lateSettlement = makeSettlement(late);
-  const assertion = {
-    assertion_id: "issued-coverage",
-    revision: 1,
-    provider: "fixture",
-    start: "2026-07-01T00:00:00.000Z",
-    end: "2026-07-25T16:00:00.000Z",
-    adequacy: "negative_label_eligible",
-    revoked: false,
-    asserted_at: "2026-07-25T16:00:00.000Z",
-    evidence_refs: testCompletenessEvidence(
-      "2026-07-25T16:00:00.000Z",
-    ),
-  };
-  const laterCoverage = {
-    ...assertion,
-    assertion_id: "issued-coverage-added-later",
-    asserted_at: "2026-07-26T00:00:00.000Z",
-  };
-  const baselineCoverage = {
-    assertion_id: "issued-baseline-coverage",
-    revision: 1,
-    provider: "fixture",
-    start: "2026-07-01T00:00:00.000Z",
-    end: "2026-07-25T11:00:00.000Z",
-    adequacy: "negative_label_eligible",
-    revoked: false,
-    asserted_at: "2026-07-25T11:00:00.000Z",
-    evidence_refs: testCompletenessEvidence(
-      "2026-07-25T11:00:00.000Z",
-    ),
-  };
-  const priorSource = observation("issued-prior-outcome", {
-    publishedAt: "2026-07-20T10:00:00.000Z",
-    firstSeenAt: "2026-07-20T10:00:00.000Z",
-  });
-  const priorSignal = signal("issued-prior-outcome", priorSource, {
-    availableAt: "2026-07-20T10:00:00.000Z",
-    assertedRange: {
-      start: "2026-07-20T10:00:00.000Z",
-      end: "2026-07-20T11:00:00.000Z",
-    },
-  });
-  const priorOutcome = outcome("issued-prior-outcome", priorSource, {
-    start: "2026-07-20T10:00:00.000Z",
-    end: "2026-07-20T11:00:00.000Z",
-  }, "2026-07-20T11:00:00.000Z");
-  const lateCorrection = structuredClone(priorOutcome);
-  lateCorrection.revision = 2;
-  lateCorrection.supersedes = {
-    record_id: priorOutcome.record_id,
-    revision: priorOutcome.revision,
-  };
-  lateCorrection.created_at = "2026-07-25T18:00:00.000Z";
-  lateCorrection.data.status = "rejected";
-  for (const settlement of [earlySettlement, lateSettlement]) {
-    settlement.data.outcome_as_of_mode = AS_OF_MODE.LIVE;
-    settlement.data.coverage_as_of_mode = COVERAGE_AS_OF_MODE.LIVE;
-    settlement.data.coverage_assertion_refs = [{
-      assertion_id: assertion.assertion_id,
-      revision: assertion.revision,
-    }];
-    settlement.data.coverage_assertion_snapshot_hash = hashLabel([assertion]);
-    settlement.data.coverage = {
-      complete: true,
-      providers: ["fixture"],
-    };
-  }
-  let written = null;
-  const issuedBlobs = new Map();
-  const summary = await evaluateIssuedForecasts({
-    async all(type) {
-      if (type === "prediction") return [early, late];
-      if (type === "prediction_settlement") return [earlySettlement, lateSettlement];
-      if (type === "raw_observation") return [priorSource];
-      if (type === "normalized_signal") return [priorSignal];
-      if (type === "reset_outcome") return [priorOutcome, lateCorrection];
-      return [];
-    },
-    async allAudit() {
-      return [assertion, baselineCoverage, laterCoverage];
-    },
-    async writeBlob(_namespace, id, payload) {
-      const ref = `blob://issued-test/${id}.json`;
-      issuedBlobs.set(ref, structuredClone(payload));
-      return ref;
-    },
-    async readBlob(ref) {
-      return ref === testCoverageEvidenceRef
-        ? testCoverageEvidence
-        : structuredClone(issuedBlobs.get(ref));
-    },
-    async readState(_name, fallback) {
-      return fallback;
-    },
-    async writeState(_name, value) {
-      written = value;
-    },
-  }, modelConfig(), {
-    evaluationCutoff: "2026-07-26T00:00:00.000Z",
-  });
-  assert.equal(summary, written);
-  assert.equal(summary.metrics.evaluated_windows, 1);
-  assert.equal(summary.metrics.duplicate_issued_predictions_excluded, 1);
-  assert.deepEqual(summary.provenance.prediction_snapshot_refs, [{
-    record_id: late.record_id,
-    revision: late.revision,
-    data_hash: hashLabel(late.data),
-  }]);
-  assert.deepEqual(summary.provenance.settlement_snapshot_refs, [{
-    record_id: lateSettlement.record_id,
-    revision: lateSettlement.revision,
-    data_hash: hashLabel(lateSettlement.data),
-  }]);
-  assert.equal(
-    summary.provenance.prediction_snapshot_hash,
-    hashLabel(summary.provenance.prediction_snapshot_refs),
-  );
-  assert.equal(
-    summary.provenance.settlement_snapshot_hash,
-    hashLabel(summary.provenance.settlement_snapshot_refs),
-  );
-  assert.match(summary.provenance.row_sample_hash, /^sha256:/);
-  assert.equal(
-    summary.evaluation_artifact_hash,
-    evaluationArtifactHash(summary),
-  );
-  assert.equal((await verifyIssuedEvaluationArtifact({
-    async readBlob(ref) {
-      return structuredClone(issuedBlobs.get(ref));
-    },
-  }, summary)).valid, true);
-  const tamperedIssued = structuredClone(summary);
-  tamperedIssued.metrics.brier_score = 0.99;
-  tamperedIssued.evaluation_artifact_hash =
-    evaluationArtifactHash(tamperedIssued);
-  assert.equal((await verifyIssuedEvaluationArtifact({
-    async readBlob(ref) {
-      return structuredClone(issuedBlobs.get(ref));
-    },
-  }, tamperedIssued)).reason, "evaluation_recomputed_summary_mismatch");
-  const withoutAdditionalFutureCoverage = await evaluateIssuedForecasts({
-    async all(type) {
-      if (type === "prediction") return [early, late];
-      if (type === "prediction_settlement") return [earlySettlement, lateSettlement];
-      if (type === "raw_observation") return [priorSource];
-      if (type === "normalized_signal") return [priorSignal];
-      if (type === "reset_outcome") return [priorOutcome];
-      return [];
-    },
-    async allAudit() {
-      return [assertion, baselineCoverage];
-    },
-    async writeBlob(_namespace, id, payload) {
-      const ref = `blob://issued-test/${id}.json`;
-      issuedBlobs.set(ref, structuredClone(payload));
-      return ref;
-    },
-    async readBlob(ref) {
-      return ref === testCoverageEvidenceRef
-        ? testCoverageEvidence
-        : structuredClone(issuedBlobs.get(ref));
-    },
-    async readState(_name, fallback) {
-      return fallback;
-    },
-    async writeState() {},
-  }, modelConfig(), {
-    evaluationCutoff: "2026-07-26T00:00:00.000Z",
-  });
-  assert.equal(
-    summary.metrics.baseline_brier_score,
-    withoutAdditionalFutureCoverage.metrics.baseline_brier_score,
-  );
-  assert.equal(
-    summary.provenance.row_sample_hash,
-    withoutAdditionalFutureCoverage.provenance.row_sample_hash,
-  );
-});
-
-test("issued reporting view excludes earlier model releases and reranks the fixed policy", () => {
-  const row = ({ id, start, probability, label, modelVersion }) => ({
-    prediction_ref: { record_id: id, revision: 1 },
-    settlement_ref: { record_id: `settlement-${id}`, revision: 1 },
-    issued_at: start,
-    knowledge_cutoff: start,
-    window_start: start,
-    window_end: addHours(new Date(start), 4).toISOString(),
-    probability,
-    baseline_probability: 0.02,
-    label,
-    model_version: modelVersion,
-  });
-  const artifact = {
-    artifact_version: "reset-issued-evaluation-rows/0.1.0",
-    alert_policy: {
-      type: "fixed_top_n_per_calendar_week",
-      budget: 2,
-      tie_breaker: "probability_desc_then_window_start",
-    },
-    thresholds: {
-      minimum_event_window_recall: 0.8,
-      require_brier_skill_above: 0,
-      maximum_expected_calibration_error: 0.1,
-    },
-    duplicate_predictions_excluded_count: 0,
-    rows: [
-      row({
-        id: "old-release",
-        start: "2026-07-27T05:00:00.000Z",
-        probability: 0.99,
-        label: 0,
-        modelVersion: "reset-model/0.3.1-oldhash",
-      }),
-      row({
-        id: "current-negative",
-        start: "2026-07-27T00:00:00.000Z",
-        probability: 0.49,
-        label: 0,
-        modelVersion: "reset-model/0.3.2-fit-a",
-      }),
-      row({
-        id: "current-positive",
-        start: "2026-07-27T10:00:00.000Z",
-        probability: 0.4,
-        label: 1,
-        modelVersion: "reset-model/0.3.2-fit-b",
-      }),
-    ],
-    alerts: [],
-    events: [{
-      outcome_ref: { record_id: "outcome-current", revision: 1 },
-      occurred_time_range: {
-        start: "2026-07-27T12:00:00.000Z",
-        end: "2026-07-27T13:00:00.000Z",
-        precision: "hour",
-      },
-    }],
-  };
-
-  const view = buildIssuedEvaluationReportingView(artifact, {
-    sourceEvaluationArtifactHash: "sha256:source",
-  });
-  assert.equal(view.status, "available");
-  assert.equal(view.model_release, "reset-model/0.3.2");
-  assert.deepEqual(view.model_versions, [
-    "reset-model/0.3.2-fit-a",
-    "reset-model/0.3.2-fit-b",
-  ]);
-  assert.equal(view.metrics.evaluated_windows, 2);
-  assert.equal(view.metrics.evaluated_events, 1);
-  assert.equal(view.metrics.event_window_recall, 1);
-  assert.equal(view.metrics.false_probability_ge_0_5_windows, 0);
-  assert.equal(view.metrics.false_alerts_top_n_policy, 1);
-  assert.equal(view.false_alerts.policy_selected_episodes, 2);
-  assert.equal(view.false_alerts.policy_selected_non_event_episodes, 1);
-  assert.equal(view.events[0].hit, true);
-  assert.equal(view.audit_context.excluded_earlier_release_windows, 1);
-  assert.equal(view.source_evaluation_artifact_hash, "sha256:source");
-
-  const waiting = buildIssuedEvaluationReportingView(artifact, {
-    modelRelease: "reset-model/0.4.0",
-  });
-  assert.equal(waiting.status, "waiting_for_mature_rows");
-});
-
-test("issued baseline numerator uses the same covered maximum-age risk window as its denominator", () => {
-  const makeOutcome = (knownAt, start, end) => ({
-    data: {
-      known_at: knownAt,
-      occurred_time_range: { start, end },
-    },
-  });
-  const cutoff = "2026-07-25T12:00:00.000Z";
-  const eligible = makeOutcome(
-    "2026-07-20T11:00:00.000Z",
-    "2026-07-20T10:00:00.000Z",
-    "2026-07-20T11:00:00.000Z",
-  );
-  const tooOld = makeOutcome(
-    "2026-06-01T11:00:00.000Z",
-    "2026-06-01T10:00:00.000Z",
-    "2026-06-01T11:00:00.000Z",
-  );
-  const uncovered = makeOutcome(
-    "2026-07-22T11:00:00.000Z",
-    "2026-07-22T10:00:00.000Z",
-    "2026-07-22T11:00:00.000Z",
-  );
-  const learnedLater = makeOutcome(
-    "2026-07-26T00:00:00.000Z",
-    "2026-07-21T10:00:00.000Z",
-    "2026-07-21T11:00:00.000Z",
-  );
-  const selected = baselineOutcomesAt(
-    [eligible, tooOld, uncovered, learnedLater],
-    cutoff,
-    [{
-      start: "2026-07-01T00:00:00.000Z",
-      end: "2026-07-21T00:00:00.000Z",
-    }],
-    30,
-  );
-  assert.deepEqual(selected, [eligible]);
-});
-
 test("walk-forward four-hour windows stay inside their frozen fold", () => {
   const origin = new Date("2026-07-20T00:00:00.000Z");
   const end = new Date("2026-07-27T00:00:00.000Z");
@@ -1473,142 +1120,6 @@ test("feature selection filters extractor rollback revisions before selecting th
   });
   assert.deepEqual(vector.sourceRecords, [valid]);
   assert.equal(vector.features.competitor_model_release_decay, 0);
-});
-
-test("settlement never backdates future coverage into an older live cutoff", async () => {
-  const windowStart = Date.parse("2026-07-25T12:00:00.000Z");
-  const prediction = createRecord({
-    recordType: "prediction",
-    naturalKey: "future-coverage-settlement",
-    createdAt: "2026-07-25T11:00:00.000Z",
-    producer: producer("test", "1"),
-    data: {
-      slots: Array.from({ length: 4 }, (_, index) => ({
-        start: new Date(windowStart + index * 3_600_000).toISOString(),
-        end: new Date(windowStart + (index + 1) * 3_600_000).toISOString(),
-      })),
-    },
-  });
-  const futureCoverage = {
-    assertion_id: "future-settlement-coverage",
-    revision: 1,
-    provider: "fixture",
-    start: "2026-07-25T12:00:00.000Z",
-    end: "2026-07-25T16:00:00.000Z",
-    adequacy: "negative_label_eligible",
-    revoked: false,
-    asserted_at: "2026-07-25T18:00:00.000Z",
-    mode: "fixture_declared_complete",
-    evidence_refs: [{
-      kind: "fixture_manifest",
-      method: "synthetic_fixture_manifest",
-    }],
-  };
-  const store = {
-    async all(type) {
-      return type === "prediction" ? [prediction] : [];
-    },
-    async allAudit() {
-      return [futureCoverage];
-    },
-    async appendMany(records) {
-      return records.map(() => ({ inserted: true }));
-    },
-  };
-  const result = await settleIssuedPredictions(store, modelConfig(), {
-    settlementCutoff: "2026-07-25T17:00:00.000Z",
-  });
-  assert.equal(result.records.length, 1);
-  assert.equal(result.records[0].data.status, "censored");
-  assert.equal(result.records[0].data.coverage.complete, false);
-  assert.equal(result.records[0].data.outcome_as_of_mode, AS_OF_MODE.LIVE);
-  assert.equal(
-    result.records[0].data.coverage_as_of_mode,
-    COVERAGE_AS_OF_MODE.LIVE,
-  );
-});
-
-test("coverage supersession revises settlement and preserves exact assertion lineage", async () => {
-  const windowStart = Date.parse("2026-07-25T12:00:00.000Z");
-  const prediction = createRecord({
-    recordType: "prediction",
-    naturalKey: "settlement-coverage-revision",
-    createdAt: "2026-07-25T11:00:00.000Z",
-    producer: producer("test", "1"),
-    data: {
-      slots: Array.from({ length: 4 }, (_, index) => ({
-        start: new Date(windowStart + index * 3_600_000).toISOString(),
-        end: new Date(windowStart + (index + 1) * 3_600_000).toISOString(),
-      })),
-    },
-  });
-  const coverageRevisionOne = {
-    assertion_id: "settlement-revision-coverage",
-    revision: 1,
-    provider: "fixture",
-    start: "2026-07-25T12:00:00.000Z",
-    end: "2026-07-25T16:00:00.000Z",
-    adequacy: "negative_label_eligible",
-    revoked: false,
-    asserted_at: "2026-07-25T16:00:00.000Z",
-    evidence_refs: testCompletenessEvidence(
-      "2026-07-25T16:00:00.000Z",
-    ),
-  };
-  const revokedRevision = {
-    ...coverageRevisionOne,
-    revision: 2,
-    revoked: true,
-    asserted_at: "2026-07-25T18:00:00.000Z",
-  };
-  let coverageRevisions = [coverageRevisionOne];
-  let existingSettlements = [];
-  const store = {
-    async all(type) {
-      if (type === "prediction") return [prediction];
-      if (type === "prediction_settlement") return existingSettlements;
-      return [];
-    },
-    async allAudit() {
-      return coverageRevisions;
-    },
-    async readBlob() {
-      return testCoverageEvidence;
-    },
-    async appendMany(records) {
-      return records.map(() => ({ inserted: true }));
-    },
-  };
-  const initial = await settleIssuedPredictions(store, modelConfig(), {
-    settlementCutoff: "2026-07-25T17:00:00.000Z",
-  });
-  assert.equal(initial.records[0].data.status, "negative");
-  assert.deepEqual(initial.records[0].data.coverage_assertion_refs, [{
-    assertion_id: coverageRevisionOne.assertion_id,
-    revision: 1,
-  }]);
-  assert.equal(
-    initial.records[0].data.coverage_assertion_snapshot_hash,
-    hashLabel([coverageRevisionOne]),
-  );
-
-  existingSettlements = initial.records;
-  coverageRevisions = [coverageRevisionOne, revokedRevision];
-  const revised = await settleIssuedPredictions(store, modelConfig(), {
-    settlementCutoff: "2026-07-25T19:00:00.000Z",
-  });
-  assert.equal(revised.records.length, 1);
-  assert.equal(revised.records[0].revision, 2);
-  assert.deepEqual(revised.records[0].supersedes, {
-    record_id: initial.records[0].record_id,
-    revision: initial.records[0].revision,
-  });
-  assert.equal(revised.records[0].data.status, "censored");
-  assert.deepEqual(revised.records[0].data.coverage_assertion_refs, []);
-  assert.equal(
-    revised.records[0].data.coverage_assertion_snapshot_hash,
-    hashLabel([]),
-  );
 });
 
 test("archive coverage replay requires an independently attested availability clock", () => {
@@ -2229,14 +1740,17 @@ test("no-reset probability retains tiny survival mass without subtractive cancel
 });
 
 test("forecast preserves its cutoff and rolls a crossed horizon forward before publication", async () => {
-  const config = modelConfig();
+  const config = {
+    ...modelConfig(),
+    config_hash: `sha256:${"0".repeat(64)}`,
+  };
   const dimension = FEATURE_NAMES.length + 1;
   const champion = {
     artifact_version: MODEL_ARTIFACT_VERSION,
     family: config.model.family,
     model_version: `${MODEL_VERSION_PREFIX}-test`,
     training_cutoff: "2026-07-01T00:00:00.000Z",
-    training_data_hash: "training-test",
+    training_data_hash: `sha256:${"1".repeat(64)}`,
     feature_schema_version: config.feature_schema_version,
     model_contract_hash: modelContractHash(config),
     feature_names: FEATURE_NAMES,
@@ -2254,8 +1768,6 @@ test("forecast preserves its cutoff and rolls a crossed horizon forward before p
     converged: true,
   };
   champion.artifact_hash = sha256(stableStringify(champion));
-  let appended = null;
-  const appendedSnapshots = [];
   const store = {
     async readModel() {
       return champion;
@@ -2269,13 +1781,11 @@ test("forecast preserves its cutoff and rolls a crossed horizon forward before p
     async readState(_name, fallback) {
       return fallback;
     },
-    async appendOrReuseMany(records) {
-      appendedSnapshots.push(...records);
-      return records.map((record) => ({ record, inserted: true }));
+    async appendOrReuseMany() {
+      throw new Error("v0.8.0 in-memory forecast must never persist feature_snapshot records");
     },
-    async append(record) {
-      appended = record;
-      return { inserted: true };
+    async append() {
+      throw new Error("v0.8.0 in-memory forecast must never persist prediction.jsonl records");
     },
   };
   const result = await issueForecast(store, config, {
@@ -2283,18 +1793,20 @@ test("forecast preserves its cutoff and rolls a crossed horizon forward before p
     horizonStart: "2026-07-25T13:00:00.000Z",
     clock: () => new Date("2026-07-25T13:05:00.000Z"),
   });
-  assert.equal(result.prediction, appended);
-  assert.equal(appended.data.knowledge_cutoff, "2026-07-25T12:34:56.000Z");
-  assert.equal(appended.data.horizon.start, "2026-07-25T14:00:00.000Z");
-  assert.equal(appended.data.issued_at, "2026-07-25T13:05:00.000Z");
-  assert.ok(Date.parse(appended.data.issued_at) <= Date.parse(appended.data.horizon.start));
-  assert.equal(appended.data.slots.length, 168);
-  assert.equal(appended.data.post_outcome_refractory.status, "disabled");
-  assert.deepEqual(Object.keys(appendedSnapshots[0].data.features).sort(), [...FEATURE_NAMES].sort());
-  const firstPrediction = appended;
+  const firstPrediction = result.prediction;
+  assert.equal(firstPrediction.data.knowledge_cutoff, "2026-07-25T12:34:56.000Z");
+  assert.equal(firstPrediction.data.horizon.start, "2026-07-25T14:00:00.000Z");
+  assert.equal(firstPrediction.data.issued_at, "2026-07-25T13:05:00.000Z");
+  assert.ok(Date.parse(firstPrediction.data.issued_at) <= Date.parse(firstPrediction.data.horizon.start));
+  assert.equal(firstPrediction.data.slots.length, 168);
+  assert.equal(firstPrediction.data.post_outcome_refractory.status, "disabled");
+  assert.equal(firstPrediction.data.feature_summary.slot_count, 168);
+  assert.equal(firstPrediction.data.feature_summary.feature_count, FEATURE_NAMES.length);
+  assert.match(firstPrediction.data.feature_summary.feature_vector_digest, /^sha256:[a-f0-9]{64}$/);
+  assert.deepEqual(Object.keys(result.slots_features[0].features).sort(), [...FEATURE_NAMES].sort());
+
   const integrity = assessPredictionIntegrity({
     prediction: firstPrediction,
-    featureSnapshots: appendedSnapshots.slice(0, 168),
     champion,
     config,
   });
@@ -2303,7 +1815,6 @@ test("forecast preserves its cutoff and rolls a crossed horizon forward before p
   delete missingRefractory.data.post_outcome_refractory;
   const missingRefractoryIntegrity = assessPredictionIntegrity({
     prediction: missingRefractory,
-    featureSnapshots: appendedSnapshots.slice(0, 168),
     champion,
     config,
   });
@@ -2315,13 +1826,8 @@ test("forecast preserves its cutoff and rolls a crossed horizon forward before p
   );
   const tamperedPrediction = structuredClone(firstPrediction);
   tamperedPrediction.data.slots[0].hazard += 0.01;
-  tamperedPrediction.data.slots[0].first_reset_probability =
-    tamperedPrediction.data.slots[0].hazard;
-  tamperedPrediction.data.slots[0].reset_by_end_probability =
-    tamperedPrediction.data.slots[0].hazard;
   assert.equal(assessPredictionIntegrity({
     prediction: tamperedPrediction,
-    featureSnapshots: appendedSnapshots.slice(0, 168),
     champion,
     config,
   }).valid, false);
@@ -2330,11 +1836,12 @@ test("forecast preserves its cutoff and rolls a crossed horizon forward before p
       ...firstPrediction,
       data: {
         ...firstPrediction.data,
-        feature_snapshot_refs:
-          firstPrediction.data.feature_snapshot_refs.slice(0, 167),
+        feature_summary: {
+          ...firstPrediction.data.feature_summary,
+          slot_count: 167,
+        },
       },
     },
-    featureSnapshots: appendedSnapshots.slice(0, 168),
     champion,
     config,
   }).valid, false);

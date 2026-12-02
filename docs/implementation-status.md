@@ -31,7 +31,7 @@ tests; it does not turn synthetic data into evidence of real-world accuracy.
 | Telegram bot | One public Bot accepts ordinary users only in their own private chats, keeps explicit groups read-only, separates administrator commands and operations alerts, rate-limits ordinary commands, supports stable plus versioned 1..168h/1%..99% probability subscriptions (`experimental` remains a 4h/50% alias), silently baselines/reset-recovers its forecast-input cursor, rejects events emitted before each dynamic subscription started, requests sparse points only for distinct active horizons (tail/gate only when none), binds queued probability jobs to preference generation/hash and current outcome gate, defaults presentation to Asia/Tokyo/UTC+9 while canonical time stays UTC, and keeps bot-ID-bound single-writer delivery state | telegram-runtime tests and container health check |
 | Origin traffic operations | Privacy-preserving one-minute/UTC-day route aggregates, complete-day growth against a seven-day median, five-minute user-impact/resource-pressure evaluation, lightweight liveness, protected admin summary, and an independent transition-alert cursor that never enters model/publication data | traffic-monitor and Telegram operations tests |
 | Ten-minute operation | Non-overlapping 10-minute collection and hourly-slot feature/forecast refresh in a dedicated worker isolate, exact coverage-recheck wakeups, at-most-daily batch train/evaluate attempt, frozen training cutoff, stable model fallback, atomic `serving-snapshot/3` publication, and uninterrupted HTTP service from the prior read model while work runs or fails | scheduler, pipeline-worker, read-model, pipeline, and Docker smoke tests |
-| Lite serving mode | `runtime.lite_mode` collects only the required sources, serves only the model its pack names after checking the model contract before touching records, reuses the guarded snapshots for the issued forecast, keeps the snapshots of the forecast on display, and skips reference sources, fitting, evaluation, promotion, settlement, and profile rebuilds; `export-lite` waits, within a limit, for an instant between runs at which runtime state, serving snapshot, and publication projection all describe the last completed run, exports the logs, forecast, and model of that one round, verifies reference closure and an empty publication projection, and refuses a data root that is not issuing forecasts; a lite process refuses a serving snapshot its pack does not back; health/page expose the frozen training cutoff | lite-mode tests |
+| Three-plane architecture | `forecaster-web` (strictly read-only `<data_dir>/published/` + `<data_dir>/delivery/`), `forecaster-collector` (single online writer with JSONL power-loss tail self-healing, hot-reloading `models/active-model.json`, in-memory 168-slot inference, bounded `forecast-inputs.jsonl`), and offline compute-agnostic `batch` (`training-bundle/1` ↔ `model-bundle/1`, `ridge_logistic_hazard/1` and `mlp_tabular_hazard/1` via Node CPU or `scripts/train_external.py` on CPU/GPU/TPU) plus lossless `migrate-v1` slimming tool | isolation, JSONL tail-repair, portable-model, Python trainer, and v1-migration tests |
 | Personal quota optimizer | Deferred by confirmed MVP scope | `docs/personal-optimizer.md` |
 
 ## Local mechanics evidence
@@ -126,9 +126,10 @@ stale exact sources, a current pipeline error, or an incompatible champion.
 
 ## Current release and contract versions
 
-Version `0.7.0` with canonical contract `reset-intel/0.2` implements the website,
-notification read models, and operations monitoring while keeping the personal
-optimizer as a post-MVP TODO. Synthetic fixtures
+Version `0.8.0` with canonical contract `reset-intel/0.2` implements the
+three-plane decoupled architecture (`forecaster-web`, `forecaster-collector`,
+and compute-agnostic offline `batch` via `training-bundle/1` ↔ `model-bundle/1`
+and `portable-model/1`), while keeping the personal optimizer as a post-MVP TODO. Synthetic fixtures
 exercise the mechanics only. Any model or evaluation artifact created under the
 older inferred-archive-coverage policy is incompatible with the current feature,
 deduplication, coverage, and evaluation contracts and must not be served as current

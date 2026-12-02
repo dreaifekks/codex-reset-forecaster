@@ -1,36 +1,25 @@
 import { hashLabel } from "../core/hash.mjs";
-import { confirmationIdentityIds } from "../core/sources.mjs";
 import {
-  evaluationContractHash,
-  modelContractHash,
-} from "../model/contract.mjs";
-import {
-  AS_OF_MODE,
-  latestObservationsAsOf,
-  latestOutcomesAsOf,
-  latestSignalsAsOf,
-} from "../model/as-of.mjs";
-import {
-  COVERAGE_AS_OF_MODE,
-  adequateCoverageAssertionsAsOf,
-  coverageAssertionRevisions,
-} from "../model/coverage-as-of.mjs";
-import { verifyIssuedEvaluationArtifact } from "../model/issued-evaluation.mjs";
+  CALIBRATION_PROFILES_SCHEMA_VERSION,
+  NOTIFICATION_THRESHOLD_CALIBRATION_VERSION,
+  PROBABILITY_THRESHOLD_PROFILE_VERSION,
+  UI_NOTIFICATION_HORIZON_HOURS,
+  parseProbabilityProfileHorizon,
+  projectNotificationCalibration,
+} from "../core/calibration-contract.mjs";
 import {
   MODEL_VERSION_PREFIX,
   modelReleaseFromVersion,
 } from "../model/model-version.mjs";
-import { normalizeCoverageIntervals } from "../pipeline/coverage.mjs";
-import {
-  buildOutcomeEligibilityContext,
-  isEligibleConfirmedOutcome,
-} from "../pipeline/outcomes.mjs";
-import { selectCurrentSignals } from "../pipeline/signal-selection.mjs";
 
-export const PROBABILITY_THRESHOLD_PROFILE_VERSION =
-  "probability-threshold-profile/1";
-export const NOTIFICATION_THRESHOLD_CALIBRATION_VERSION =
-  "notification-threshold-calibration/1";
+export {
+  CALIBRATION_PROFILES_SCHEMA_VERSION,
+  NOTIFICATION_THRESHOLD_CALIBRATION_VERSION,
+  PROBABILITY_THRESHOLD_PROFILE_VERSION,
+  UI_NOTIFICATION_HORIZON_HOURS,
+  parseProbabilityProfileHorizon,
+  projectNotificationCalibration,
+};
 
 const HOUR_MS = 3_600_000;
 const DEFAULT_BIN_COUNT = 20;
@@ -78,18 +67,6 @@ function boundedProbability(value) {
   return Number.isFinite(value) && value >= 0 && value <= 1
     ? value
     : null;
-}
-
-export function parseProbabilityProfileHorizon(value) {
-  const text = String(value ?? "").trim();
-  if (!/^\d+$/.test(text)) {
-    throw new RangeError("horizon_hours must be an integer from 1 through 168");
-  }
-  const horizonHours = Number(text);
-  if (horizonHours < 1 || horizonHours > 168) {
-    throw new RangeError("horizon_hours must be an integer from 1 through 168");
-  }
-  return horizonHours;
 }
 
 function validateProfileOptions({
@@ -324,8 +301,6 @@ function distributionSummaryFor(rows) {
     };
   }
 
-  // Welford's algorithm keeps the calculation on the original eligible-row
-  // probabilities and avoids introducing histogram or grid-rounding error.
   let mean = 0;
   let squaredDifferenceSum = 0;
   let observedLower = Infinity;
@@ -366,8 +341,6 @@ function distributionSummaryFor(rows) {
       Math.ceil(displayUpperIndex + missingSteps / 2),
     );
   }
-  // Symmetric expansion can still be truncated by the probability boundary.
-  // Shift the remaining width to the side that has room while staying on-grid.
   if (displayUpperIndex - displayLowerIndex < minimumDisplayGridSteps) {
     if (displayLowerIndex === 0) {
       displayUpperIndex = minimumDisplayGridSteps;
@@ -468,7 +441,7 @@ function thresholdCurve(rows, scorableOutcomeKeys, step) {
     const independent = nonOverlappingRows(selected);
     const independentPositive = independent.filter((row) => row.label === 1);
     const hitOutcomeKeys = new Set(
-      selected.flatMap((row) => row.outcome_refs.map(exactRefKey)),
+      selected.flatMap((row) => (row.outcome_refs ?? []).map(exactRefKey)),
     );
     return {
       threshold,
@@ -526,55 +499,12 @@ function compactPoints(rows, curve) {
   });
 }
 
-function emptyProfile({
-  horizonHours,
-  evaluationCutoff,
-  modelRelease,
-  minimumWindows,
-  minimumEvents,
-  status,
-  reason,
-  lineage = {},
-  binCount = DEFAULT_BIN_COUNT,
-}) {
-  const distribution = distributionFor([], binCount);
-  const distributionSummary = distributionSummaryFor([]);
+function profileSemantics(sourceMode = "walk_forward") {
+  const probabilityDescription = sourceMode === "as_issued"
+    ? "as-issued cumulative first-reset probability through the selected hourly horizon"
+    : "walk-forward out-of-sample cumulative first-reset probability through the selected hourly horizon";
   return {
-    schema_version: NOTIFICATION_THRESHOLD_CALIBRATION_VERSION,
-    detail_schema_version: PROBABILITY_THRESHOLD_PROFILE_VERSION,
-    status,
-    reason,
-    preliminary: true,
-    horizon_hours: horizonHours,
-    evaluation_cutoff: evaluationCutoff,
-    model_release: modelRelease,
-    sample_count: 0,
-    min_sample_count: minimumWindows,
-    event_count: 0,
-    min_event_count: minimumEvents,
-    points: [],
-    sample_gate: {
-      minimum_windows: minimumWindows,
-      minimum_events: minimumEvents,
-      evaluated_windows: 0,
-      evaluated_events: 0,
-      windows_passed: false,
-      events_passed: false,
-      passed: false,
-    },
-    exclusions: {},
-    distribution_summary: distributionSummary,
-    distribution,
-    threshold_curve: [],
-    lineage,
-    semantics: profileSemantics(),
-  };
-}
-
-function profileSemantics() {
-  return {
-    probability:
-      "as-issued cumulative first-reset probability through the selected hourly horizon",
+    probability: probabilityDescription,
     positive_label:
       "an eligible confirmed reset starts after the forecast anchor and overlaps the half-open horizon",
     negative_label:
@@ -588,9 +518,9 @@ function profileSemantics() {
     confidence_above_field:
       "compact transport alias for historical_hit_rate_above; it is not extraction confidence, epistemic confidence, or forecast probability",
     density:
-      "boundary-reflected Gaussian kernel density over eligible as-issued probabilities",
+      "boundary-reflected Gaussian kernel density over eligible probabilities",
     display_range:
-      "visualization-only range over eligible as-issued probabilities; clipped rows remain included in all statistics, samples, and threshold calculations",
+      "visualization-only range over eligible probabilities; clipped rows remain included in all statistics, samples, and threshold calculations",
     suggested_threshold:
       "mean plus two population standard deviations, rounded up to a real one-percent threshold point and bounded to 0.01 through 0.99",
     threshold_comparison: "probability strictly greater than threshold",
@@ -602,6 +532,104 @@ function profileSemantics() {
   };
 }
 
+/**
+ * Builds a single horizon calibration profile directly from pre-classified
+ * out-of-sample (walk-forward or as-issued) rows.
+ */
+export function buildProbabilityThresholdProfileFromRows({
+  rows,
+  horizonHours,
+  evaluationCutoff,
+  modelRelease = MODEL_VERSION_PREFIX,
+  minimumWindows = 1008,
+  minimumEvents = 20,
+  exclusions = {},
+  binCount = DEFAULT_BIN_COUNT,
+  thresholdStep = DEFAULT_THRESHOLD_STEP,
+  lineage = {},
+  sourceMode = "walk_forward",
+  emptyReason = "no_mature_covered_windows",
+}) {
+  const horizon = parseProbabilityProfileHorizon(horizonHours);
+  validateProfileOptions({
+    horizonHours: horizon,
+    minimumWindows,
+    minimumEvents,
+    binCount,
+    thresholdStep,
+  });
+  if (finiteTimestamp(evaluationCutoff) === null) {
+    throw new TypeError("evaluationCutoff must be a valid timestamp");
+  }
+  const sortedRows = [...(rows ?? [])]
+    .filter((row) =>
+      boundedProbability(row?.probability) !== null &&
+      (row?.label === 0 || row?.label === 1) &&
+      typeof row?.window_start === "string" &&
+      typeof row?.window_end === "string"
+    )
+    .sort((left, right) => left.window_start.localeCompare(right.window_start));
+  const scorableOutcomeKeys = new Set(
+    sortedRows.flatMap((row) => (row.outcome_refs ?? []).map(exactRefKey)),
+  );
+  const gate = {
+    minimum_windows: minimumWindows,
+    minimum_events: minimumEvents,
+    evaluated_windows: sortedRows.length,
+    evaluated_events: scorableOutcomeKeys.size,
+    windows_passed: sortedRows.length >= minimumWindows,
+    events_passed: scorableOutcomeKeys.size >= minimumEvents,
+  };
+  gate.passed = gate.windows_passed && gate.events_passed;
+  const distribution = distributionFor(sortedRows, binCount);
+  const distributionSummary = distributionSummaryFor(sortedRows);
+  const curve = thresholdCurve(sortedRows, scorableOutcomeKeys, thresholdStep);
+  return {
+    schema_version: NOTIFICATION_THRESHOLD_CALIBRATION_VERSION,
+    detail_schema_version: PROBABILITY_THRESHOLD_PROFILE_VERSION,
+    status: sortedRows.length === 0
+      ? "insufficient"
+      : gate.passed
+        ? "available"
+        : "preliminary",
+    reason: sortedRows.length === 0
+      ? emptyReason
+      : gate.passed
+        ? null
+        : "minimum_sample_gate_not_met",
+    preliminary: !gate.passed,
+    horizon_hours: horizon,
+    evaluation_cutoff: new Date(evaluationCutoff).toISOString(),
+    model_release: modelRelease,
+    sample_count: sortedRows.length,
+    min_sample_count: minimumWindows,
+    event_count: scorableOutcomeKeys.size,
+    min_event_count: minimumEvents,
+    points: sortedRows.length === 0 ? [] : compactPoints(sortedRows, curve),
+    sample_gate: gate,
+    sample: {
+      positive_windows: sortedRows.filter((row) => row.label === 1).length,
+      negative_windows: sortedRows.filter((row) => row.label === 0).length,
+      first_window_start: sortedRows[0]?.window_start ?? null,
+      last_window_start: sortedRows.at(-1)?.window_start ?? null,
+    },
+    exclusions: { ...exclusions },
+    distribution_summary: distributionSummary,
+    distribution,
+    threshold_curve: sortedRows.length === 0 ? [] : curve,
+    lineage: {
+      source_mode: sourceMode,
+      ...lineage,
+      evaluated_row_hash: hashLabel(sortedRows),
+    },
+    semantics: profileSemantics(sourceMode),
+  };
+}
+
+/**
+ * Builds a probability threshold profile directly from prediction records,
+ * outcomes, and coverage intervals (used by unit tests and offline tools).
+ */
 export function buildProbabilityThresholdProfile({
   predictions,
   outcomes,
@@ -673,388 +701,73 @@ export function buildProbabilityThresholdProfile({
       outcome_refs: classification.outcomeRefs,
     });
   }
-  const scorableOutcomeKeys = new Set(
-    rows.flatMap((row) => row.outcome_refs.map(exactRefKey)),
-  );
-  const gate = {
-    minimum_windows: minimumWindows,
-    minimum_events: minimumEvents,
-    evaluated_windows: rows.length,
-    evaluated_events: scorableOutcomeKeys.size,
-    windows_passed: rows.length >= minimumWindows,
-    events_passed: scorableOutcomeKeys.size >= minimumEvents,
-  };
-  gate.passed = gate.windows_passed && gate.events_passed;
-  const distribution = distributionFor(rows, binCount);
-  const distributionSummary = distributionSummaryFor(rows);
-  const curve = thresholdCurve(rows, scorableOutcomeKeys, thresholdStep);
-  return {
-    schema_version: NOTIFICATION_THRESHOLD_CALIBRATION_VERSION,
-    detail_schema_version: PROBABILITY_THRESHOLD_PROFILE_VERSION,
-    status: rows.length === 0
-      ? "insufficient"
-      : gate.passed
-        ? "available"
-        : "preliminary",
-    reason: rows.length === 0
-      ? "no_mature_covered_as_issued_windows"
-      : gate.passed
-        ? null
-        : "minimum_sample_gate_not_met",
-    preliminary: !gate.passed,
-    horizon_hours: horizon,
-    evaluation_cutoff: new Date(evaluationCutoff).toISOString(),
-    model_release: modelRelease,
-    sample_count: rows.length,
-    min_sample_count: minimumWindows,
-    event_count: scorableOutcomeKeys.size,
-    min_event_count: minimumEvents,
-    points: compactPoints(rows, curve),
-    sample_gate: gate,
-    sample: {
-      positive_windows: rows.filter((row) => row.label === 1).length,
-      negative_windows: rows.filter((row) => row.label === 0).length,
-      first_window_start: rows[0]?.window_start ?? null,
-      last_window_start: rows.at(-1)?.window_start ?? null,
-    },
-    exclusions,
-    distribution_summary: distributionSummary,
-    distribution,
-    threshold_curve: curve,
-    lineage: {
-      ...lineage,
-      evaluated_row_hash: hashLabel(rows),
-    },
-    semantics: profileSemantics(),
-  };
-}
-
-async function exactPredictionsForArtifact(store, artifact, modelRelease) {
-  const rows = (artifact.rows ?? []).filter((row) =>
-    modelReleaseFromVersion(row.model_version) === modelRelease
-  );
-  const refs = [...new Map(rows.map((row) => [
-    exactRefKey(row.prediction_ref),
-    row.prediction_ref,
-  ])).values()];
-  const predictions = await store.allByRefs("prediction", refs);
-  return { refs, predictions };
-}
-
-function unavailableProfileContext({
-  reason,
-  evaluationCutoff,
-  modelRelease,
-  minimumWindows,
-  minimumEvents,
-  lineage = {},
-}) {
-  const generationHash = hashLabel({
-    status: "insufficient",
-    reason,
-    evaluation_cutoff: evaluationCutoff,
-    model_release: modelRelease,
-    lineage,
-  });
-  return {
-    schema_version: "probability-threshold-profile-context/1",
-    status: "insufficient",
-    reason,
-    evaluation_cutoff: evaluationCutoff,
-    model_release: modelRelease,
-    minimum_windows: minimumWindows,
-    minimum_events: minimumEvents,
-    generation_hash: generationHash,
-    predictions: [],
-    outcomes: [],
-    ambiguous_outcomes: [],
-    coverage_intervals: [],
-    lineage,
-  };
-}
-
-export async function loadProbabilityThresholdProfileContext(
-  store,
-  config,
-  { modelRelease = MODEL_VERSION_PREFIX } = {},
-) {
-  const minimumWindows = config.model.minimum_live_evaluation_windows;
-  const minimumEvents = config.model.minimum_live_evaluation_events;
-  const summary = await store.readState("issued-evaluation-summary", null);
-  const fallbackCutoff = new Date(0).toISOString();
-  if (!summary) {
-    return unavailableProfileContext({
-      evaluationCutoff: fallbackCutoff,
-      modelRelease,
-      minimumWindows,
-      minimumEvents,
-      reason: "issued_evaluation_not_ready",
-    });
-  }
-  const evaluationCutoff = summary.evaluation_cutoff;
-  if (
-    finiteTimestamp(evaluationCutoff) === null ||
-    summary.provenance?.model_contract_hash !== modelContractHash(config) ||
-    summary.provenance?.evaluation_contract_hash !==
-      evaluationContractHash(config)
-  ) {
-    return unavailableProfileContext({
-      evaluationCutoff: finiteTimestamp(evaluationCutoff) === null
-        ? fallbackCutoff
-        : new Date(evaluationCutoff).toISOString(),
-      modelRelease,
-      minimumWindows,
-      minimumEvents,
-      reason: "issued_evaluation_incompatible",
-      lineage: {
-        source_evaluation_artifact_hash:
-          summary.evaluation_artifact_hash ?? null,
-      },
-    });
-  }
-  const verification = await verifyIssuedEvaluationArtifact(store, summary);
-  if (!verification.valid) {
-    return unavailableProfileContext({
-      evaluationCutoff: new Date(evaluationCutoff).toISOString(),
-      modelRelease,
-      minimumWindows,
-      minimumEvents,
-      reason: verification.reason,
-      lineage: {
-        source_evaluation_artifact_hash:
-          summary.evaluation_artifact_hash ?? null,
-      },
-    });
-  }
-  const { refs, predictions } = await exactPredictionsForArtifact(
-    store,
-    verification.artifact,
+  return buildProbabilityThresholdProfileFromRows({
+    rows,
+    horizonHours: horizon,
+    evaluationCutoff,
     modelRelease,
-  );
-  if (refs.length === 0) {
-    return unavailableProfileContext({
-      evaluationCutoff: new Date(evaluationCutoff).toISOString(),
-      modelRelease,
-      minimumWindows,
-      minimumEvents,
-      reason: "current_model_release_has_no_mature_as_issued_rows",
-      lineage: {
-        source_evaluation_artifact_hash:
-          summary.evaluation_artifact_hash ?? null,
-      },
-    });
-  }
-  const expectedSnapshotByRef = new Map(
-    (summary.provenance?.prediction_snapshot_refs ?? []).map((entry) => [
-      exactRefKey(entry),
-      entry.data_hash,
-    ]),
-  );
-  const predictionsValid = predictions.length === refs.length &&
-    predictions.every((prediction) =>
-      expectedSnapshotByRef.get(exactRefKey(prediction)) ===
-        hashLabel(prediction.data)
-    );
-  if (!predictionsValid) {
-    return unavailableProfileContext({
-      evaluationCutoff: new Date(evaluationCutoff).toISOString(),
-      modelRelease,
-      minimumWindows,
-      minimumEvents,
-      reason: "prediction_snapshot_mismatch",
-      lineage: {
-        source_evaluation_artifact_hash:
-          summary.evaluation_artifact_hash ?? null,
-      },
-    });
-  }
-  // The exact records can carry large feature/provenance payloads that are not
-  // needed by the calibration view. Keep the verified identity and hourly
-  // curve only, so the shared request cache does not pin the full artifacts in
-  // the serving process for its entire TTL.
-  const compactPredictions = predictions.map((prediction) => ({
-    record_id: prediction.record_id,
-    revision: prediction.revision,
-    data: {
-      issued_at: prediction.data.issued_at,
-      knowledge_cutoff: prediction.data.knowledge_cutoff,
-      model: { version: prediction.data.model.version },
-      slots: prediction.data.slots.map((slot) => ({
-        start: slot.start,
-        end: slot.end,
-        reset_by_end_probability: slot.reset_by_end_probability,
-      })),
-    },
-  }));
-  const [outcomeRevisions, signalRevisions, observationRevisions, assertions] =
-    await Promise.all([
-      store.all("reset_outcome", { latestOnly: false }),
-      store.all("normalized_signal", { latestOnly: false }),
-      store.all("raw_observation", { latestOnly: false }),
-      coverageAssertionRevisions(
-        store,
-        config.model.outcome_coverage_providers,
-        { config },
-      ),
-    ]);
-  const signals = selectCurrentSignals(latestSignalsAsOf(
-    signalRevisions,
-    evaluationCutoff,
-    AS_OF_MODE.LIVE,
-  ));
-  const observations = latestObservationsAsOf(
-    observationRevisions,
-    evaluationCutoff,
-    AS_OF_MODE.LIVE,
-  );
-  const eligibility = {
-    ...buildOutcomeEligibilityContext({ observations, signals, config }),
-    confirmationIdentityIds: confirmationIdentityIds(config),
-  };
-  const outcomeCandidates = latestOutcomesAsOf(
-    outcomeRevisions,
-    evaluationCutoff,
-    AS_OF_MODE.LIVE,
-  ).filter((outcome) =>
-    outcome.data.status === "confirmed" &&
-    outcome.data.occurred_time_range
-  );
-  const outcomes = outcomeCandidates.filter((outcome) =>
-    isEligibleConfirmedOutcome(outcome, eligibility)
-  );
-  const ambiguousOutcomes = outcomeCandidates.filter((outcome) =>
-    !outcomes.includes(outcome)
-  );
-  const adequateAssertions = adequateCoverageAssertionsAsOf(
-    assertions,
-    evaluationCutoff,
-    config.model.outcome_coverage_providers,
-    COVERAGE_AS_OF_MODE.LIVE,
-  );
-  const outcomeSnapshot = outcomeCandidates.map((outcome) => ({
-    record_id: outcome.record_id,
-    revision: outcome.revision,
-    data_hash: hashLabel(outcome.data),
-  })).sort((left, right) =>
-    left.record_id.localeCompare(right.record_id) ||
-    left.revision - right.revision
-  );
-  const lineage = {
-    source_mode: "as_issued",
-    source_evaluation_artifact_hash: summary.evaluation_artifact_hash,
-    source_evaluation_row_sample_hash:
-      summary.provenance.row_sample_hash,
-    prediction_snapshot_hash:
-      summary.provenance.prediction_snapshot_hash,
-    outcome_snapshot_hash: hashLabel(outcomeSnapshot),
-    coverage_assertion_snapshot_hash: hashLabel(adequateAssertions),
-  };
-  return {
-    schema_version: "probability-threshold-profile-context/1",
-    status: "ready",
-    reason: null,
-    evaluation_cutoff: new Date(evaluationCutoff).toISOString(),
-    model_release: modelRelease,
-    minimum_windows: minimumWindows,
-    minimum_events: minimumEvents,
-    generation_hash: hashLabel({
-      evaluation_cutoff: evaluationCutoff,
-      model_release: modelRelease,
-      lineage,
-    }),
-    predictions: compactPredictions,
-    outcomes,
-    ambiguous_outcomes: ambiguousOutcomes,
-    coverage_intervals: normalizeCoverageIntervals(adequateAssertions),
+    minimumWindows,
+    minimumEvents,
+    exclusions,
+    binCount,
+    thresholdStep,
     lineage,
-  };
-}
-
-export function buildProbabilityThresholdProfileFromContext(context, {
-  horizonHours,
-  binCount = DEFAULT_BIN_COUNT,
-  thresholdStep = DEFAULT_THRESHOLD_STEP,
-} = {}) {
-  const horizon = parseProbabilityProfileHorizon(horizonHours);
-  validateProfileOptions({
-    horizonHours: horizon,
-    minimumWindows: context.minimum_windows,
-    minimumEvents: context.minimum_events,
-    binCount,
-    thresholdStep,
-  });
-  if (context.status !== "ready") {
-    return emptyProfile({
-      horizonHours: horizon,
-      evaluationCutoff: context.evaluation_cutoff,
-      modelRelease: context.model_release,
-      minimumWindows: context.minimum_windows,
-      minimumEvents: context.minimum_events,
-      status: "insufficient",
-      reason: context.reason,
-      binCount,
-      lineage: {
-        ...context.lineage,
-        context_generation_hash: context.generation_hash,
-      },
-    });
-  }
-  return buildProbabilityThresholdProfile({
-    predictions: context.predictions,
-    outcomes: context.outcomes,
-    ambiguousOutcomes: context.ambiguous_outcomes,
-    coverageIntervals: context.coverage_intervals,
-    evaluationCutoff: context.evaluation_cutoff,
-    horizonHours: horizon,
-    modelRelease: context.model_release,
-    minimumWindows: context.minimum_windows,
-    minimumEvents: context.minimum_events,
-    binCount,
-    thresholdStep,
-    lineage: {
-      ...context.lineage,
-      context_generation_hash: context.generation_hash,
-    },
+    sourceMode: "as_issued",
+    emptyReason: "no_mature_covered_as_issued_windows",
   });
 }
 
-export async function loadProbabilityThresholdProfiles(store, config, {
-  horizons,
+/**
+ * Builds the complete precomputed calibration-profiles/1 artifact covering
+ * all UI notification slider horizons (28 horizons by default).
+ */
+export function buildCalibrationProfilesArtifact({
+  rowsByHorizon = new Map(),
+  horizons = UI_NOTIFICATION_HORIZON_HOURS,
+  evaluationCutoff,
+  generatedAt = new Date().toISOString(),
+  modelVersion,
+  artifactHash,
   modelRelease = MODEL_VERSION_PREFIX,
-  binCount = DEFAULT_BIN_COUNT,
-  thresholdStep = DEFAULT_THRESHOLD_STEP,
-} = {}) {
-  if (!Array.isArray(horizons) || horizons.length === 0) {
-    throw new TypeError("horizons must contain at least one horizon_hours value");
-  }
+  computeBackend = "node-cpu",
+  sourceMode = "walk_forward",
+  minimumWindows = 1008,
+  minimumEvents = 20,
+  lineage = {},
+  emptyReason = "no_walk_forward_windows",
+}) {
   const normalizedHorizons = [
     ...new Set(horizons.map(parseProbabilityProfileHorizon)),
-  ];
-  const context = await loadProbabilityThresholdProfileContext(store, config, {
-    modelRelease,
-  });
-  return new Map(normalizedHorizons.map((horizonHours) => [
-    horizonHours,
-    buildProbabilityThresholdProfileFromContext(context, {
-      horizonHours,
-      binCount,
-      thresholdStep,
-    }),
-  ]));
-}
-
-export async function loadProbabilityThresholdProfile(store, config, {
-  horizonHours,
-  modelRelease = MODEL_VERSION_PREFIX,
-  binCount = DEFAULT_BIN_COUNT,
-  thresholdStep = DEFAULT_THRESHOLD_STEP,
-} = {}) {
-  const context = await loadProbabilityThresholdProfileContext(store, config, {
-    modelRelease,
-  });
-  return buildProbabilityThresholdProfileFromContext(context, {
-    horizonHours,
-    binCount,
-    thresholdStep,
-  });
+  ].sort((left, right) => left - right);
+  const horizonMap = {};
+  for (const horizon of normalizedHorizons) {
+    const entry = rowsByHorizon instanceof Map
+      ? rowsByHorizon.get(horizon)
+      : (rowsByHorizon?.[String(horizon)] ?? rowsByHorizon?.[horizon]);
+    const rows = Array.isArray(entry) ? entry : (entry?.rows ?? []);
+    const exclusions = Array.isArray(entry) ? {} : (entry?.exclusions ?? {});
+    horizonMap[String(horizon)] = buildProbabilityThresholdProfileFromRows({
+      rows,
+      horizonHours: horizon,
+      evaluationCutoff,
+      modelRelease,
+      minimumWindows,
+      minimumEvents,
+      exclusions,
+      lineage,
+      sourceMode,
+      emptyReason,
+    });
+  }
+  return {
+    schema_version: CALIBRATION_PROFILES_SCHEMA_VERSION,
+    generated_at: new Date(generatedAt).toISOString(),
+    evaluation_cutoff: new Date(evaluationCutoff).toISOString(),
+    model_version: modelVersion,
+    artifact_hash: artifactHash,
+    model_release: modelRelease,
+    compute_backend: computeBackend,
+    source_mode: sourceMode,
+    horizons: horizonMap,
+  };
 }

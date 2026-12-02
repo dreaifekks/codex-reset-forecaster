@@ -1,7 +1,10 @@
 services:
-  reset-forecaster:
+  forecaster-web:
     networks:
-      default: {}
+      default:
+        aliases:
+          - forecaster-web
+          - reset-forecaster
       cloudflare-ingress:
         aliases:
           - codex-reset-forecaster
