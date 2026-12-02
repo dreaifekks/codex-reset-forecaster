@@ -19,6 +19,7 @@ import {
   collectAndProject,
   createActiveModelLoader,
 } from "../src/pipeline/collect-and-project.mjs";
+import { startScheduler } from "../src/runtime/scheduler.mjs";
 import { createForecastInputStream } from "../src/notifications/forecast-input.mjs";
 import { processRecords } from "../src/pipeline/run.mjs";
 import { FixtureProvider } from "../src/providers/fixture-provider.mjs";
@@ -1752,4 +1753,250 @@ test("S3 hardening: streaming tar order, non-empty backup guard, S3_PREFIX valid
   assert.equal(stateAfter101.event_cursor, "101");
   assert.equal(stateAfter101.outbox.length, 1);
   assert.equal(stateAfter101.outbox[0].chat_id, "77777");
+});
+
+test("S3 final convergence: core-only non-empty backup guard, multi-target staged restore + rollback, and non-blocking single-flight background S3 scheduler", async (t) => {
+  const rootTmp = await fs.mkdtemp(path.join(os.tmpdir(), "reset-s3-converge-"));
+  t.after(() => fs.rm(rootTmp, { recursive: true, force: true }));
+
+  const credentials = {
+    accessKeyId: "CONVERGEKEY",
+    secretAccessKey: "converge-secret-value",
+  };
+  const mockS3 = await startMockS3Server(credentials);
+  t.after(() => mockS3.close());
+  const s3Cfg = await loadConfig({
+    overrides: {
+      runtime: {
+        data_dir: path.join(rootTmp, "core-data"),
+        s3_sync: {
+          enabled: true,
+          endpoint: mockS3.endpoint,
+          region: "auto",
+          bucket: "converge-bucket",
+          prefix: "cvg/",
+          force_path_style: true,
+        },
+      },
+    },
+  });
+  const s3Client = createS3Client({
+    endpoint: mockS3.endpoint,
+    region: "auto",
+    bucket: "converge-bucket",
+    forcePathStyle: true,
+    credentials,
+  });
+
+  // 1. Core volume non-empty count: empty /data (even with empty core subdirs!)
+  //    + non-empty Bot dirs MUST fail BEFORE PUT and never overwrite existing snapshot.
+  const goodSnapBuf = Buffer.from("existing-good-snapshot");
+  await s3Client.putObject("cvg/snapshots/state-latest.tar.gz", goodSnapBuf);
+
+  const emptyCoreDir = path.join(rootTmp, "empty-core-with-bots");
+  await fs.mkdir(path.join(emptyCoreDir, "canonical"), { recursive: true });
+  await fs.mkdir(path.join(emptyCoreDir, "published"), { recursive: true });
+  await fs.mkdir(path.join(emptyCoreDir, "state"), { recursive: true });
+  const nonEmptyBotZh = path.join(rootTmp, "non-empty-bot-zh");
+  const nonEmptyBotEn = path.join(rootTmp, "non-empty-bot-en");
+  await fs.mkdir(nonEmptyBotZh, { recursive: true });
+  await fs.mkdir(nonEmptyBotEn, { recursive: true });
+  await fs.writeFile(path.join(nonEmptyBotZh, "state.json"), '{"locale":"zh-CN"}\n');
+  await fs.writeFile(path.join(nonEmptyBotEn, "state.json"), '{"locale":"en"}\n');
+
+  await assert.rejects(
+    backupSnapshotToS3(emptyCoreDir, s3Cfg, {
+      client: s3Client,
+      botZhDir: nonEmptyBotZh,
+      botEnDir: nonEmptyBotEn,
+    }),
+    /zero packable core runtime files/i,
+  );
+  const untouched = await s3Client.getObject("cvg/snapshots/state-latest.tar.gz");
+  assert.deepEqual(untouched.body, goodSnapBuf, "Existing good snapshot must stay untouched");
+
+  // 2. Multi-target restore: stage ALL targets before swapping + roll back siblings on failure
+  const srcData = path.join(rootTmp, "src-data");
+  await fs.mkdir(path.join(srcData, "state"), { recursive: true });
+  await fs.mkdir(path.join(srcData, "canonical"), { recursive: true });
+  await fs.mkdir(path.join(srcData, "published"), { recursive: true });
+  await fs.writeFile(path.join(srcData, "state", "marker.json"), '{"version":"new-from-s3"}\n');
+  await fs.writeFile(path.join(srcData, "published", "publication-events-meta.json"), '{"cursor":42}\n');
+  const backupOk = await backupSnapshotToS3(srcData, s3Cfg, {
+    client: s3Client,
+    botZhDir: nonEmptyBotZh,
+    botEnDir: nonEmptyBotEn,
+  });
+  assert.equal(backupOk.ok, true);
+  assert.equal(backupOk.core_files, 2);
+  assert.equal(backupOk.bot_files, 2);
+
+  // Prepare pre-existing target dirs with sentinel "old-local" files
+  const tgtData = path.join(rootTmp, "tgt-data");
+  const tgtBotZh = path.join(rootTmp, "tgt-bot-zh");
+  const tgtBotEn = path.join(rootTmp, "tgt-bot-en");
+  await fs.mkdir(path.join(tgtData, "state"), { recursive: true });
+  await fs.mkdir(tgtBotZh, { recursive: true });
+  await fs.mkdir(tgtBotEn, { recursive: true });
+  await fs.writeFile(path.join(tgtData, "state", "marker.json"), '{"version":"old-local"}\n');
+  await fs.writeFile(path.join(tgtBotZh, "state.json"), '{"locale":"old-zh"}\n');
+  await fs.writeFile(path.join(tgtBotEn, "state.json"), '{"locale":"old-en"}\n');
+
+  // 2a. Read-only Bot mount fails in staging BEFORE swapping /data or zh-CN bot
+  if (typeof process.getuid === "function" && process.getuid() !== 0) {
+    await fs.chmod(tgtBotEn, 0o555);
+    t.after(() => fs.chmod(tgtBotEn, 0o755).catch(() => {}));
+    await assert.rejects(
+      restoreSnapshotFromS3(s3Cfg, {
+        targetDir: tgtData,
+        botZhDir: tgtBotZh,
+        botEnDir: tgtBotEn,
+        force: true,
+        client: s3Client,
+      }),
+      /EACCES|EROFS|permission denied/i,
+    );
+    await fs.chmod(tgtBotEn, 0o755);
+    assert.equal(
+      await fs.readFile(path.join(tgtData, "state", "marker.json"), "utf8"),
+      '{"version":"old-local"}\n',
+      "/data must remain completely untouched when bot-en mount is read-only",
+    );
+    assert.equal(
+      await fs.readFile(path.join(tgtBotZh, "state.json"), "utf8"),
+      '{"locale":"old-zh"}\n',
+      "bot-zh must remain completely untouched when bot-en mount is read-only",
+    );
+  }
+
+  // 2b. Mid-swap error on target #3 (bot:en) AFTER /data and bot:zh-CN swapped -> rolls back BOTH!
+  const swapOrder = [];
+  await assert.rejects(
+    restoreSnapshotFromS3(s3Cfg, {
+      targetDir: tgtData,
+      botZhDir: tgtBotZh,
+      botEnDir: tgtBotEn,
+      force: true,
+      client: s3Client,
+      beforeSwap(plan) {
+        swapOrder.push(plan.label);
+        if (plan.label === "bot:en") {
+          throw new Error("simulated mid-swap I/O failure on bot:en");
+        }
+      },
+    }),
+    /simulated mid-swap I\/O failure on bot:en/,
+  );
+  assert.deepEqual(swapOrder, ["data", "bot:zh-CN", "bot:en"]);
+  assert.equal(
+    await fs.readFile(path.join(tgtData, "state", "marker.json"), "utf8"),
+    '{"version":"old-local"}\n',
+    "/data must be rolled back after sibling swap failure",
+  );
+  assert.equal(
+    await fs.readFile(path.join(tgtBotZh, "state.json"), "utf8"),
+    '{"locale":"old-zh"}\n',
+    "bot:zh-CN must be rolled back after sibling swap failure",
+  );
+  assert.equal(
+    await fs.readFile(path.join(tgtBotEn, "state.json"), "utf8"),
+    '{"locale":"old-en"}\n',
+  );
+  for (const checkDir of [tgtData, tgtBotZh, tgtBotEn]) {
+    const leftover = (await fs.readdir(checkDir)).filter((n) => n.startsWith(".s3-restore-"));
+    assert.deepEqual(leftover, [], `Zero staging/rollback leftovers in ${checkDir}`);
+  }
+
+  // 3. Scheduler: local 10m cadence never blocked by slow S3; single-flight skips
+  //    overlapping S3 triggers; model activation re-projection serializes with main
+  //    run; waitForIdle() waits for in-flight background S3 on SIGTERM.
+  const schedStore = await new JsonlStore(path.join(rootTmp, "sched-data")).init();
+  const schedConfig = await loadConfig({
+    overrides: {
+      runtime: {
+        data_dir: schedStore.root,
+        run_on_start: false,
+        scheduler_interval_minutes: 10,
+        s3_sync: {
+          enabled: true,
+          endpoint: mockS3.endpoint,
+          bucket: "converge-bucket",
+        },
+      },
+    },
+  });
+
+  let releaseSlowS3;
+  const slowS3Gate = new Promise((resolve) => {
+    releaseSlowS3 = resolve;
+  });
+  let s3Invocations = 0;
+  let localRunCount = 0;
+  let reprojectCount = 0;
+  let activeRuns = 0;
+  let maxConcurrentRuns = 0;
+  let s3Done = false;
+
+  const scheduler = startScheduler({
+    store: schedStore,
+    config: schedConfig,
+    now: () => new Date("2026-07-22T18:30:00.000Z"),
+    logger: { info() {}, warn() {}, error() {} },
+    heartbeatIntervalMs: 0,
+    keepAlive: false,
+    run: async (_store, _cfg, opts) => {
+      assert.equal(opts.s3Sync, false, "Scheduler local round must never block on inline S3");
+      activeRuns += 1;
+      maxConcurrentRuns = Math.max(maxConcurrentRuns, activeRuns);
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        if (opts.collect === false && opts.process === false) {
+          reprojectCount += 1;
+        } else {
+          localRunCount += 1;
+        }
+        return {
+          status: "completed",
+          forecast: { prediction: { record_id: `pred_${localRunCount}_${reprojectCount}` } },
+          runtime_state: { last_run_duration_ms: 25, last_model_version: "v-new" },
+        };
+      } finally {
+        activeRuns -= 1;
+      }
+    },
+    runS3Sync: async (_store, _cfg, { onModelActivated }) => {
+      s3Invocations += 1;
+      await slowS3Gate;
+      await onModelActivated({ status: "published" });
+      s3Done = true;
+      return { model_pull: { status: "published" }, dataset: { status: "skipped" }, snapshot: { status: "skipped" } };
+    },
+  });
+
+  // Round 1 finishes locally without waiting on slowS3Gate and arms nextRunAt
+  await scheduler.runNow();
+  assert.equal(localRunCount, 1);
+  assert.equal(scheduler.running, false);
+  assert.ok(scheduler.nextRunAt, "Next 10-minute timer must already be scheduled");
+  assert.equal(scheduler.s3SyncRunning, true, "Background S3 must be running in flight");
+  assert.equal(s3Invocations, 1);
+
+  // Round 2 runs immediately while S3 #1 is STILL blocked, and single-flight skips a 2nd S3 run
+  await scheduler.runNow();
+  assert.equal(localRunCount, 2);
+  assert.equal(s3Invocations, 1, "Single-flight must skip launching overlapping S3 sync");
+  assert.equal(s3Done, false);
+
+  // Trigger Round 3 concurrently with releasing S3 -> onModelActivated must serialize cleanly (maxConcurrentRuns === 1)
+  const round3Promise = scheduler.runNow();
+  releaseSlowS3();
+  await round3Promise;
+
+  // SIGTERM path: stop() + waitForIdle() MUST wait for in-flight S3 and its re-projection to complete
+  scheduler.stop();
+  await scheduler.waitForIdle();
+  assert.equal(s3Done, true, "waitForIdle must wait until in-flight background S3 finishes");
+  assert.equal(reprojectCount, 1, "Model activation re-projection must complete cleanly");
+  assert.equal(maxConcurrentRuns, 1, "Main round and model-activation re-projection must never overlap");
+  assert.equal(scheduler.s3SyncRunning, false);
 });

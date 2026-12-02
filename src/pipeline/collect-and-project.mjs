@@ -1161,56 +1161,46 @@ export async function collectAndProject(store, config, {
     // Run S3 sync strictly AFTER local inference, serving-snapshot write, and
     // notification projection so slow or failing S3 calls can never delay the
     // on-time forecast window or shift ceilHour across an hour boundary.
+    // (The long-running daemon passes s3Sync: false and launches
+    // runCollectorS3Sync as a single-flight background task.)
     if (s3SyncEnabled) {
-      let s3ModelPull = null;
-      if (config.runtime?.s3_sync?.model_pull_enabled === true) {
-        s3ModelPull = await syncS3ModelPull(store, config, {
-          now: currentTime(),
-          client: s3Client,
-          logger,
-          assessPromotionGuard,
-        });
-        if (s3ModelPull?.status === "published") {
-          try {
-            const reprojected = await collectAndProject(store, config, {
-              ...(now !== null && now !== undefined ? { now } : {}),
-              clock,
-              collect: false,
-              process: false,
-              projectNotifications,
-              modelLoader,
-              publicationProjector,
-              forecastInputProjector,
-              assessPromotionGuard,
-              s3Sync: false,
-              logger,
-            });
-            finalResult = {
-              ...reprojected,
-              collection,
-              processing,
-              model_reloaded: true,
-            };
-          } catch (error) {
-            logger?.warn?.(
-              `[s3-sync] post-activation re-projection failed: ${error.message}`,
-            );
-          }
-        }
-      }
-
-      const s3PostSync = await syncS3AfterCollectorRound(store, config, {
-        now: currentTime(),
+      const s3Outcome = await runCollectorS3Sync(store, config, {
+        ...(now !== null && now !== undefined ? { now } : {}),
+        clock,
         outcomes,
-        client: s3Client,
+        s3Client,
+        assessPromotionGuard,
         logger,
+        onModelActivated: async () =>
+          collectAndProject(store, config, {
+            ...(now !== null && now !== undefined ? { now } : {}),
+            clock,
+            collect: false,
+            process: false,
+            projectNotifications,
+            modelLoader,
+            publicationProjector,
+            forecastInputProjector,
+            assessPromotionGuard,
+            s3Sync: false,
+            logger,
+          }),
       });
-
-      finalResult.s3_sync = {
-        model_pull: s3ModelPull,
-        dataset: s3PostSync?.dataset ?? { status: "skipped" },
-        snapshot: s3PostSync?.snapshot ?? { status: "skipped" },
-      };
+      if (s3Outcome?.reprojected) {
+        finalResult = {
+          ...s3Outcome.reprojected,
+          collection,
+          processing,
+          model_reloaded: true,
+        };
+      }
+      finalResult.s3_sync = s3Outcome
+        ? {
+            model_pull: s3Outcome.model_pull,
+            dataset: s3Outcome.dataset,
+            snapshot: s3Outcome.snapshot,
+          }
+        : null;
     }
 
     return finalResult;
@@ -1245,4 +1235,67 @@ export async function collectAndProject(store, config, {
     }
     throw runError;
   }
+}
+
+/**
+ * Runs one collector S3 sync pass:
+ * 1. Check/pull <prefix>models/latest.tar.gz and invoke `onModelActivated` if a
+ *    new bundle was promoted.
+ * 2. Run interval/outcome-gated dataset export push and full snapshot backup.
+ *
+ * One-shot commands (`collector --once`, `cli.mjs collector-once`) await this
+ * synchronously inside `collectAndProject`; the daemon scheduler launches it as
+ * a single-flight background task so slow transfers never delay the 10-minute
+ * local forecast cadence.
+ */
+export async function runCollectorS3Sync(store, config, {
+  now = null,
+  clock = () => new Date(),
+  outcomes = null,
+  s3Client = null,
+  assessPromotionGuard = assessLiveForecastPromotionGuard,
+  onModelActivated = null,
+  logger = console,
+} = {}) {
+  if (config.runtime?.s3_sync?.enabled !== true) {
+    return null;
+  }
+  const currentTime = pipelineClock(now, clock);
+
+  let s3ModelPull = null;
+  let reprojected = null;
+  if (config.runtime?.s3_sync?.model_pull_enabled === true) {
+    s3ModelPull = await syncS3ModelPull(store, config, {
+      now: currentTime(),
+      client: s3Client,
+      logger,
+      assessPromotionGuard,
+    });
+    if (
+      s3ModelPull?.status === "published" &&
+      typeof onModelActivated === "function"
+    ) {
+      try {
+        reprojected = await onModelActivated(s3ModelPull);
+      } catch (error) {
+        logger?.warn?.(
+          `[s3-sync] post-activation re-projection failed: ${error.message}`,
+        );
+      }
+    }
+  }
+
+  const s3PostSync = await syncS3AfterCollectorRound(store, config, {
+    now: currentTime(),
+    outcomes,
+    client: s3Client,
+    logger,
+  });
+
+  return {
+    model_pull: s3ModelPull,
+    dataset: s3PostSync?.dataset ?? { status: "skipped" },
+    snapshot: s3PostSync?.snapshot ?? { status: "skipped" },
+    reprojected,
+  };
 }

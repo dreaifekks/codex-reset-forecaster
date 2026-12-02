@@ -22,6 +22,7 @@ async function main() {
       collect: !options.noCollect,
       process: true,
       projectNotifications: true,
+      s3Sync: config.runtime?.s3_sync?.enabled === true,
     });
     console.log(JSON.stringify({
       ok: true,

@@ -1336,26 +1336,37 @@ whenever those volumes contain bot state.
 
 During each `forecaster-collector` round:
 
-1. **Local critical path first:** runs normal collection, normalization,
-   in-memory inference, `serving-snapshot.json` publication, and notification
-   projection *before* touching S3 so slow or failing S3 calls never delay the
-   10-minute forecast window or shift `ceilHour` across an hour boundary.
-2. **Model hot-pull:** sends `HEAD <prefix>models/latest.tar.gz`. When the
+1. **Local critical path first (non-blocking 10-minute cadence):** runs normal
+   collection, normalization, in-memory inference, `serving-snapshot.json`
+   publication, and notification projection *before* touching S3, and arms the
+   next 10-minute timer immediately so slow or failing S3 transfers never delay
+   the on-time forecast cadence or shift `ceilHour` across an hour boundary.
+2. **Single-flight background S3 sync (daemon) vs synchronous (`--once`):** in
+   the long-running `forecaster-collector` daemon, S3 sync runs as a
+   single-flight background task triggered after each local round (if a previous
+   S3 transfer is still in flight, the new trigger is skipped rather than
+   stalling the 10-minute loop; `SIGTERM` waits for any in-flight S3 task via
+   `waitForIdle()` before exiting). One-shot commands (`node src/collector.mjs
+   --once` and `node src/cli.mjs collector-once`) await S3 sync synchronously
+   before exiting.
+3. **Model hot-pull:** sends `HEAD <prefix>models/latest.tar.gz`. When the
    `ETag` differs from `state/s3-sync.json`, downloads, extracts safely
    (rejecting `..`, absolute paths, and non-regular entries), and calls
-   `publishModelBundle`. When activated, immediately runs a fast no-collect
-   in-memory re-projection so the new model serves on the same round. Permanent
-   candidate/content rejections record the `ETag` to prevent 10-minute
-   re-download loops; transient network/5xx/truncation errors, local FS errors
-   (such as `ENOSPC`/`EACCES`), and `live_forecast_promotion_guard_blocked`
-   leave the `ETag` unprocessed so later rounds retry.
-3. **Dataset & snapshot push:** exports and uploads `<prefix>datasets/latest.tar.gz`
+   `publishModelBundle`. When activated, runs a fast no-collect in-memory
+   re-projection serialized with the main scheduler lock so the new model serves
+   immediately without concurrent writes. Permanent candidate/content rejections
+   record the `ETag` to prevent 10-minute re-download loops; transient
+   network/5xx/truncation errors, local FS errors (such as `ENOSPC`/`EACCES`),
+   and `live_forecast_promotion_guard_blocked` leave the `ETag` unprocessed so
+   later rounds retry.
+4. **Dataset & snapshot push:** exports and uploads `<prefix>datasets/latest.tar.gz`
    whenever `S3_DATASET_PUSH_INTERVAL_MINUTES` has elapsed or the set of
    confirmed `reset_outcome` revisions has changed (set `0` to disable), and
    streams `<prefix>snapshots/state-latest.tar.gz` whenever
    `S3_SNAPSHOT_PUSH_INTERVAL_MINUTES` has elapsed (set `0` to disable, after
-   verifying the source directory contains valid non-empty runtime files).
-4. **Fault isolation:** any S3 timeout, 5xx, network failure, or corrupt bundle
+   verifying the core `/data` volume itself contains non-empty runtime files —
+   Bot files alone are never accepted as a valid `/data` snapshot).
+5. **Fault isolation:** any S3 timeout, 5xx, network failure, or corrupt bundle
    is logged and recorded in `state/s3-sync.json` (`last_error`) without ever
    blocking local collection, inference projection, or notification delivery.
 
@@ -1397,13 +1408,52 @@ node src/cli.mjs batch s3-restore \
   --bot-en-dir /bot-data-en
 ```
 
-`batch s3-restore` stages extraction inside an existing target directory (such
-as a Docker volume mountpoint `/data`) to guarantee same-filesystem renames
-without `EXDEV`, verifies core runtime directories before swapping, restores
-both Telegram bot `state.json` files when `--bot-zh-dir` / `--bot-en-dir` (or
-`S3_BOT_*_DATA_DIR`) are configured, preserves exact `delivery/`,
-`state/publication-projection.json`, `published/publication-events-meta.json`,
-and `published/forecast-inputs-meta.json` cursors so Telegram bots and Web Push
+#### Docker Compose one-command VPS migration and recovery
+
+> [!IMPORTANT]
+> **Planned migration vs. online hot backup:**
+> - For a **planned migration** (for example moving from an old host to a new
+>   small VPS), run `docker compose stop` on the old host first so `/data` and
+>   both Telegram bots stop writing, then run `batch s3-backup`. A quiescent
+>   snapshot strictly guarantees zero duplicate deliveries across both bots when
+>   the new host starts up.
+> - **Periodic online hot backups** are intended for disaster-recovery failover
+>   (streamed in fixed order `state/` → `delivery/` / `models/` / `canonical/` /
+>   `blobs/` / `bots/` → `published/` last, paired with `409 ahead_of_tail`
+>   cursor self-healing).
+
+Because `compose.yaml` mounts the two Bot volumes read-only (`:ro`) into
+`forecaster-collector` for routine backups, explicitly override both mounts to
+`:rw` when running `batch s3-restore` via Docker Compose (replace `<project>`
+with your Compose project name from `docker volume ls`):
+
+```bash
+# 1. Stop services on the target host before restoring
+docker compose -f compose.yaml -f compose.cloudflare.yaml stop
+
+# 2. Restore /data and both Bot volumes (explicit :rw overrides for Bot mounts)
+docker compose -f compose.yaml -f compose.cloudflare.yaml \
+  run --rm --no-deps \
+  -v <project>_reset-forecaster-bot-data:/bot-data-zh:rw \
+  -v <project>_reset-forecaster-bot-en-data:/bot-data-en:rw \
+  forecaster-collector \
+  node src/cli.mjs batch s3-restore \
+    --target /data \
+    --bot-zh-dir /bot-data-zh \
+    --bot-en-dir /bot-data-en \
+    --force
+
+# 3. Start the restored stack
+docker compose -f compose.yaml -f compose.cloudflare.yaml up -d
+```
+
+`batch s3-restore` stages extraction and verifies write permissions inside
+*every* target directory (`/data` and any configured Bot volumes) before
+swapping any live target—guaranteeing same-filesystem renames without `EXDEV`
+and rolling back already-swapped sibling directories if a later target fails
+mid-swap. It preserves exact `delivery/`, `state/publication-projection.json`,
+`published/publication-events-meta.json`, and
+`published/forecast-inputs-meta.json` cursors so Telegram bots and Web Push
 never replay historical alerts, and runs an offline no-collect projection only
 if `published/serving-snapshot.json` is missing or incompatible. If `/data` is
 ever rolled back independently while a Telegram bot retains an ahead-of-tail

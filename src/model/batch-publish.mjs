@@ -1,7 +1,6 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { hashLabel } from "../core/hash.mjs";
 import { ceilHour } from "../core/time.mjs";
 import {
   CALIBRATION_PROFILES_SCHEMA_VERSION,
@@ -56,10 +55,10 @@ function foldsShareIdenticalLabels(prevFold, nextFold) {
     typeof nextFold.label_fingerprint === "string" && nextFold.label_fingerprint.length > 0
       ? nextFold.label_fingerprint
       : null;
-  if (prevFp && nextFp) {
-    return prevFp === nextFp && prevFold.evaluated_windows === nextFold.evaluated_windows;
-  }
-  return prevFold.evaluated_windows === nextFold.evaluated_windows;
+  // Both sides must carry an identical non-empty label_fingerprint; a legacy
+  // fold missing label_fingerprint is never treated as label-equal.
+  if (!prevFp || !nextFp) return false;
+  return prevFp === nextFp && prevFold.evaluated_windows === nextFold.evaluated_windows;
 }
 
 function aggregateSharedFoldMetrics(folds) {
@@ -127,16 +126,13 @@ function aggregateSharedFoldMetrics(folds) {
   };
 }
 
-function compareValidatedEvaluationsOnSharedFolds(
-  previousEval,
-  candidateEval,
-  { previousLineageStale = false } = {},
-) {
+function compareValidatedEvaluationsOnSharedFolds(previousEval, candidateEval) {
   if (!isPlainObject(previousEval) || !Array.isArray(previousEval.folds)) {
     return {
       allowed: false,
       reason: "no_shared_walk_forward_folds_for_validated_comparison",
       shared_fold_count: 0,
+      label_revised_fold_count: 0,
     };
   }
   const prevMap = new Map();
@@ -155,6 +151,7 @@ function compareValidatedEvaluationsOnSharedFolds(
       allowed: false,
       reason: "no_shared_walk_forward_folds_for_validated_comparison",
       shared_fold_count: 0,
+      label_revised_fold_count: 0,
     };
   }
 
@@ -169,23 +166,9 @@ function compareValidatedEvaluationsOnSharedFolds(
   }
 
   if (matchedKeys.length === 0) {
-    const outcomeRefsChanged =
-      hashLabel(previousEval?.provenance?.outcome_refs ?? null) !==
-      hashLabel(candidateEval?.provenance?.outcome_refs ?? null);
-    const coverageRefsChanged =
-      hashLabel(previousEval?.provenance?.coverage_assertion_refs ?? null) !==
-      hashLabel(candidateEval?.provenance?.coverage_assertion_refs ?? null);
-    if (previousLineageStale || outcomeRefsChanged || coverageRefsChanged) {
-      return {
-        allowed: true,
-        shared_fold_count: 0,
-        label_revised_fold_count: labelRevisedKeys.length,
-        comparison_mode: "label_revised_after_outcome_update",
-      };
-    }
     return {
       allowed: false,
-      reason: "overlapping_fold_label_mismatch_without_outcome_revision",
+      reason: "no_shared_walk_forward_folds_for_validated_comparison",
       shared_fold_count: 0,
       label_revised_fold_count: labelRevisedKeys.length,
     };
@@ -486,10 +469,8 @@ export async function publishModelBundle(store, config, {
 
   // Verify referenced outcome & coverage assertion revisions have not been
   // superseded or retracted in canonical storage before publishing as validated.
-  let currentOutcomes = null;
-  let currentCoverageAssertions = null;
   if (force !== true && model.validation_status === "validated") {
-    [currentOutcomes, currentCoverageAssertions] = await Promise.all([
+    const [currentOutcomes, currentCoverageAssertions] = await Promise.all([
       store.all("reset_outcome"),
       verifiedCoverageAssertionRevisions(
         store,
@@ -583,19 +564,9 @@ export async function publishModelBundle(store, config, {
       store,
       compatiblePrevious,
     );
-    const previousLineageFreshness =
-      currentOutcomes && currentCoverageAssertions && previousEval
-        ? assessEvaluationLineageFreshness({
-            evaluationSummary: previousEval,
-            model: compatiblePrevious,
-            currentOutcomes,
-            currentCoverageAssertions,
-          })
-        : null;
     const comparison = compareValidatedEvaluationsOnSharedFolds(
       previousEval,
       evaluationSummary,
-      { previousLineageStale: previousLineageFreshness?.fresh === false },
     );
     if (!comparison.allowed) {
       return {
@@ -604,10 +575,13 @@ export async function publishModelBundle(store, config, {
         ...(comparison.reason === "no_shared_walk_forward_folds_for_validated_comparison"
           ? {
               message:
-                "Candidate validated model has no overlapping walk-forward folds with the active validated model; pass --force to override.",
+                "Candidate validated model has no shared walk-forward folds with identical label_fingerprint against the active validated model; pass --force to override.",
             }
           : {}),
         shared_fold_count: comparison.shared_fold_count,
+        ...(comparison.label_revised_fold_count !== undefined
+          ? { label_revised_fold_count: comparison.label_revised_fold_count }
+          : {}),
         model_version: model.model_version,
         artifact_hash: model.artifact_hash,
         active_model_version: compatiblePrevious.model_version,

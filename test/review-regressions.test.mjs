@@ -1739,6 +1739,7 @@ test("Round-2 Item 7: replacing a validated model compares Brier/ECE on shared o
       brier_score: brier,
       expected_calibration_error: ece,
       calibration,
+      label_fingerprint: `sha256:${String(weekIndex).padStart(64, "a")}`,
       evaluated_window_hash: `sha256:${String(weekIndex).padStart(64, "0")}`,
     };
   };
@@ -2160,6 +2161,43 @@ test("walk-forward fold label_fingerprint matches across Node and Python and han
     return dest;
   }
 
+  // First-time promotion from provisional (even with legacy folds missing label_fingerprint) -> validated
+  // MUST succeed without --force!
+  const provLegacy = await buildValidated(
+    "prov-legacy",
+    "fpProv0000",
+    [0, 1].map((w) => {
+      const f = makeFoldWithFp(w, 0.12, 0.05, "prov");
+      delete f.label_fingerprint;
+      return f;
+    }),
+    0.12,
+    0.05,
+  );
+  // Demote provLegacy to provisional before publishing it as the initial active model
+  {
+    const provManifest = JSON.parse(await fs.readFile(path.join(provLegacy, "manifest.json"), "utf8"));
+    const provModel = JSON.parse(await fs.readFile(path.join(provLegacy, "model.json"), "utf8"));
+    const provEval = JSON.parse(await fs.readFile(path.join(provLegacy, "evaluation-summary.json"), "utf8"));
+    provModel.validation_status = "provisional";
+    provModel.artifact_hash = computePortableModelHash(provModel);
+    provManifest.validation_status = "provisional";
+    provManifest.artifact_hash = provModel.artifact_hash;
+    provEval.validation_status = "provisional";
+    provEval.model.artifact_hash = provModel.artifact_hash;
+    const provCal = JSON.parse(await fs.readFile(path.join(provLegacy, "calibration-profiles.json"), "utf8"));
+    provCal.artifact_hash = provModel.artifact_hash;
+    await writeJson(path.join(provLegacy, "manifest.json"), provManifest);
+    await writeJson(path.join(provLegacy, "model.json"), provModel);
+    await writeJson(path.join(provLegacy, "evaluation-summary.json"), provEval);
+    await writeJson(path.join(provLegacy, "calibration-profiles.json"), provCal);
+  }
+  assert.equal(
+    (await publishModelBundle(store, config, { bundleDir: provLegacy, now, forceProvisional: true })).published,
+    true,
+  );
+
+  // Upgrading provisional -> validated works without --force even though provisional lacked label_fingerprint
   const activeBundle = await buildValidated(
     "active",
     "fpBase0001",
@@ -2207,23 +2245,29 @@ test("walk-forward fold label_fingerprint matches across Node and Python and han
   assert.equal(resRegUnchanged.reason, "challenger_regressed_brier");
   assert.equal(resRegUnchanged.shared_fold_count, 3);
 
-  // Case C: ALL overlapping weeks have changed label_fingerprint WITHOUT any outcome revision -> REJECTED!
-  const allChangedNoOutcomeRev = await buildValidated(
-    "all-changed-no-rev",
-    "fpNoRev004",
-    [0, 1, 2, 3].map((w) => makeFoldWithFp(w, 0.05, 0.02, "bogus-v99")),
-    0.05,
-    0.02,
+  // Case C: Candidate validated model MISSING label_fingerprint -> shared_fold_count === 0 -> REJECTED with --force hint!
+  const missingFpCandidate = await buildValidated(
+    "missing-fp-candidate",
+    "fpNoFp0004",
+    [0, 1, 2, 3].map((w) => {
+      const f = makeFoldWithFp(w, 0.04, 0.01, "v1");
+      delete f.label_fingerprint;
+      return f;
+    }),
+    0.04,
+    0.01,
   );
-  const resNoRev = await publishModelBundle(store, config, {
-    bundleDir: allChangedNoOutcomeRev,
+  const resMissingFp = await publishModelBundle(store, config, {
+    bundleDir: missingFpCandidate,
     now,
   });
-  assert.equal(resNoRev.published, false);
-  assert.equal(resNoRev.reason, "overlapping_fold_label_mismatch_without_outcome_revision");
+  assert.equal(resMissingFp.published, false);
+  assert.equal(resMissingFp.reason, "no_shared_walk_forward_folds_for_validated_comparison");
+  assert.equal(resMissingFp.shared_fold_count, 0);
+  assert.match(resMissingFp.message, /--force/);
 
   // Case D: After a real canonical reset_outcome revision, ALL overlapping weeks have revised label_fingerprint
-  // and candidate references the new outcome revision -> ACCEPTED without --force!
+  // (shared_fold_count === 0) -> REJECTED by default with --force hint, ACCEPTED only with --force!
   const currentOutcomes = await store.all("reset_outcome");
   const targetOutcome = currentOutcomes[0];
   const revisedOutcome = {
@@ -2249,9 +2293,47 @@ test("walk-forward fold label_fingerprint matches across Node and Python and han
     0.035,
     updatedOutcomeRefs,
   );
-  const resAllRevised = await publishModelBundle(store, config, {
+  const resAllRevisedBlocked = await publishModelBundle(store, config, {
     bundleDir: allRevisedAfterOutcome,
     now,
   });
-  assert.equal(resAllRevised.published, true);
+  assert.equal(resAllRevisedBlocked.published, false);
+  assert.equal(resAllRevisedBlocked.reason, "no_shared_walk_forward_folds_for_validated_comparison");
+  assert.equal(resAllRevisedBlocked.shared_fold_count, 0);
+  assert.match(resAllRevisedBlocked.message, /--force/);
+
+  // Explicit --force overrides when zero shared label-identical folds exist
+  const resAllRevisedForced = await publishModelBundle(store, config, {
+    bundleDir: allRevisedAfterOutcome,
+    now,
+    force: true,
+  });
+  assert.equal(resAllRevisedForced.published, true);
+
+  // Case E: Active validated model missing label_fingerprint (legacy) vs modern candidate ->
+  // MUST NOT treat legacy missing fingerprint as label-equal (rejected without --force, allowed with --force)!
+  const legacyActive = await buildValidated(
+    "legacy-active",
+    "fpLegAct06",
+    [0, 1, 2, 3].map((w) => {
+      const f = makeFoldWithFp(w, 0.07, 0.03, "legacy");
+      delete f.label_fingerprint;
+      return f;
+    }),
+    0.07,
+    0.03,
+    updatedOutcomeRefs,
+  );
+  assert.equal(
+    (await publishModelBundle(store, config, { bundleDir: legacyActive, now, force: true })).published,
+    true,
+  );
+  const resVsLegacy = await publishModelBundle(store, config, {
+    bundleDir: allRevisedAfterOutcome,
+    now,
+  });
+  assert.equal(resVsLegacy.published, false);
+  assert.equal(resVsLegacy.reason, "no_shared_walk_forward_folds_for_validated_comparison");
+  assert.equal(resVsLegacy.shared_fold_count, 0);
+  assert.match(resVsLegacy.message, /--force/);
 });

@@ -5,6 +5,7 @@ import {
 import {
   collectAndProject,
   createActiveModelLoader,
+  runCollectorS3Sync,
 } from "../pipeline/collect-and-project.mjs";
 
 const MINUTE_MS = 60_000;
@@ -29,7 +30,9 @@ function untilNextRun(now, delayMs, intervalMinutes, preferredAt = null) {
 
 /**
  * Serial scheduler for Plane 2 (forecaster-collector).
- * Runs collectAndProject on scheduler_interval_minutes with zero online retraining.
+ * Runs local collectAndProject on scheduler_interval_minutes with zero online
+ * retraining, and triggers optional S3 sync as a single-flight background task
+ * so slow S3 transfers never delay the 10-minute forecast cadence.
  */
 export function startScheduler({
   store,
@@ -37,8 +40,11 @@ export function startScheduler({
   now = () => new Date(),
   logger = console,
   run = collectAndProject,
+  runS3Sync = runCollectorS3Sync,
+  s3Client = null,
   afterRun = null,
   afterState = null,
+  afterS3Sync = null,
   heartbeatIntervalMs = 30_000,
   keepAlive = true,
 }) {
@@ -49,7 +55,84 @@ export function startScheduler({
   let running = false;
   let scheduledFor = null;
   let currentExecution = null;
+  let currentS3Sync = null;
+  let projectionChain = Promise.resolve();
   let currentHeartbeat = Promise.resolve();
+
+  function serializeProjection(fn) {
+    const task = projectionChain.then(fn, fn);
+    projectionChain = task.catch(() => {});
+    return task;
+  }
+
+  function triggerBackgroundS3Sync() {
+    if (stopped || config.runtime?.s3_sync?.enabled !== true) {
+      return null;
+    }
+    if (currentS3Sync) {
+      logger.info?.(
+        "[s3-sync] previous background S3 sync still in flight; skipping trigger",
+      );
+      return null;
+    }
+    const task = (async () => {
+      try {
+        const result = await runS3Sync(store, config, {
+          clock: now,
+          s3Client,
+          logger,
+          onModelActivated: async () =>
+            serializeProjection(async () => {
+              const reprojected = await run(store, config, {
+                clock: now,
+                collect: false,
+                process: false,
+                projectNotifications: true,
+                modelLoader,
+                s3Sync: false,
+                logger,
+              });
+              if (reprojected?.runtime_state?.last_model_version) {
+                logger.info?.(
+                  `collector hot-reloaded active model from S3: ${reprojected.runtime_state.last_model_version}`,
+                );
+              }
+              return reprojected;
+            }),
+        });
+        if (typeof afterS3Sync === "function") {
+          try {
+            await afterS3Sync({ status: "success", result, error: null });
+          } catch (callbackError) {
+            logger.error?.(
+              `collector scheduler afterS3Sync callback failed: ${callbackError.stack ?? callbackError.message}`,
+            );
+          }
+        }
+        return result;
+      } catch (error) {
+        logger.warn?.(
+          `[s3-sync] background sync failed: ${error?.stack ?? error?.message ?? String(error)}`,
+        );
+        if (typeof afterS3Sync === "function") {
+          try {
+            await afterS3Sync({ status: "failure", result: null, error });
+          } catch (callbackError) {
+            logger.error?.(
+              `collector scheduler afterS3Sync callback failed: ${callbackError.stack ?? callbackError.message}`,
+            );
+          }
+        }
+        return null;
+      } finally {
+        if (currentS3Sync === task) {
+          currentS3Sync = null;
+        }
+      }
+    })();
+    currentS3Sync = task;
+    return task;
+  }
 
   function writeHeartbeat() {
     if (stopped) return currentHeartbeat;
@@ -123,15 +206,19 @@ export function startScheduler({
     running = true;
     const startedAt = now();
     let preferredNextRunAt = null;
+    let localSucceeded = false;
     try {
-      const result = await run(store, config, {
-        clock: now,
-        collect: true,
-        process: true,
-        projectNotifications: true,
-        modelLoader,
-        logger,
-      });
+      const result = await serializeProjection(() =>
+        run(store, config, {
+          clock: now,
+          collect: true,
+          process: true,
+          projectNotifications: true,
+          modelLoader,
+          s3Sync: false,
+          logger,
+        }),
+      );
       const finishedAt = now();
       const coverageWaiting = result.status === "waiting_for_coverage"
         ? normalizeCoverageWaitingSummary(result.coverage_waiting, {
@@ -157,6 +244,7 @@ export function startScheduler({
         result,
         error: null,
       });
+      localSucceeded = true;
       if (result.model_reloaded) {
         logger.info?.(
           `collector hot-reloaded active model: ${result.runtime_state?.last_model_version ?? "none"}`,
@@ -195,6 +283,9 @@ export function startScheduler({
       running = false;
       schedule(preferredNextRunAt);
       await writeHeartbeat();
+      if (localSucceeded) {
+        triggerBackgroundS3Sync();
+      }
     }
   }
 
@@ -225,11 +316,17 @@ export function startScheduler({
       scheduledFor = null;
     },
     async waitForIdle() {
-      await currentExecution;
+      while (currentExecution || currentS3Sync) {
+        await Promise.all([currentExecution, currentS3Sync]);
+      }
+      await projectionChain;
       await currentHeartbeat;
     },
     get running() {
       return running;
+    },
+    get s3SyncRunning() {
+      return currentS3Sync !== null;
     },
     get nextRunAt() {
       return scheduledFor;

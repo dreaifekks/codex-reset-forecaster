@@ -657,12 +657,15 @@ export async function backupSnapshotToS3(
     maxTotalBytes,
   });
   const botsBackedUp = [];
+  let coreFiles = 0;
+  let botFiles = 0;
   let packed;
   try {
-    await packer.addDirectory(absDataDir, {
+    const prePublished = await packer.addDirectory(absDataDir, {
       filter: snapshotBeforePublishedFilter,
       topLevelOrder: SNAPSHOT_ROOT_DIRS,
     });
+    coreFiles += prePublished.files;
 
     for (const [localeKey, rawBotDir] of [
       ["zh-CN", botZhDir],
@@ -671,17 +674,19 @@ export async function backupSnapshotToS3(
       if (typeof rawBotDir !== "string" || rawBotDir.trim().length === 0) continue;
       const absBotDir = path.resolve(rawBotDir.trim());
       if (!(await directoryHasRegularFiles(absBotDir))) continue;
-      await packer.addDirectory(absBotDir, {
+      const addedBot = await packer.addDirectory(absBotDir, {
         archivePrefix: `${BOT_ARCHIVE_ROOT}/${localeKey}`,
         filter: nonTempFilter,
       });
+      botFiles += addedBot.files;
       botsBackedUp.push(localeKey);
     }
 
-    await packer.addDirectory(absDataDir, {
+    const publishedAdded = await packer.addDirectory(absDataDir, {
       filter: snapshotPublishedOnlyFilter,
       topLevelOrder: SNAPSHOT_ROOT_DIRS,
     });
+    coreFiles += publishedAdded.files;
 
     packed = await packer.finish();
   } catch (error) {
@@ -689,9 +694,10 @@ export async function backupSnapshotToS3(
     throw error;
   }
 
-  if (packed.files === 0) {
+  if (coreFiles === 0) {
     throw new Error(
-      `Refusing to upload empty snapshot from ${absDataDir}: zero packable runtime files found`,
+      `Refusing to upload empty snapshot from ${absDataDir}: zero packable core runtime files found` +
+      (botFiles > 0 ? ` (found ${botFiles} bot file(s), which cannot replace core /data state)` : ""),
     );
   }
 
@@ -700,6 +706,7 @@ export async function backupSnapshotToS3(
     metadata: {
       "backed-up-at": backupTime.toISOString(),
       "file-count": String(packed.files),
+      "core-file-count": String(coreFiles),
     },
   });
   return {
@@ -708,6 +715,8 @@ export async function backupSnapshotToS3(
     etag: putResult.etag,
     size: putResult.size,
     files: packed.files,
+    core_files: coreFiles,
+    bot_files: botFiles,
     uncompressed_bytes: packed.uncompressedBytes,
     bots_backed_up: botsBackedUp,
     data_dir: absDataDir,
@@ -725,19 +734,18 @@ async function copyDirectoryContents(srcDir, dstDir) {
       await copyDirectoryContents(srcPath, dstPath);
     } else if (entry.isFile()) {
       const stats = await fs.stat(srcPath);
-      const tmpDst = `${dstPath}.${process.pid}.${Date.now()}.tmp`;
       const mode = (stats.mode & 0o666) | 0o600;
-      await fs.copyFile(srcPath, tmpDst);
-      await fs.chmod(tmpDst, mode).catch(() => {});
-      await fs.rename(tmpDst, dstPath);
+      await fs.copyFile(srcPath, dstPath);
+      await fs.chmod(dstPath, mode).catch(() => {});
     }
   }
 }
 
-async function createSameFsStagingDir(absTarget, targetExisted) {
+async function createSameFsStagingDir(absTarget, targetExisted, { newDirMode = 0o755 } = {}) {
   // When the target directory already exists (e.g. a Docker volume mountpoint
-  // like /data), ALWAYS stage inside absTarget so staging and target are
-  // guaranteed to share st_dev and rename() can never fail with EXDEV.
+  // like /data or /bot-data-zh), ALWAYS stage inside absTarget so staging and
+  // target share st_dev (zero EXDEV) and read-only mounts fail immediately with
+  // EROFS/EACCES before any target is mutated.
   if (targetExisted) {
     const dir = await fs.mkdtemp(path.join(absTarget, ".s3-restore-staging-"));
     return { stagingDir: dir, insideTarget: true };
@@ -745,27 +753,32 @@ async function createSameFsStagingDir(absTarget, targetExisted) {
   const parentDir = path.dirname(absTarget);
   await fs.mkdir(parentDir, { recursive: true });
   const dir = await fs.mkdtemp(path.join(parentDir, ".s3-restore-staging-"));
+  if (newDirMode !== undefined) {
+    await fs.chmod(dir, newDirMode).catch(() => {});
+  }
   return { stagingDir: dir, insideTarget: false };
 }
 
-async function moveStagedIntoTarget({
-  stagingDir,
-  insideTarget,
-  absTarget,
-  targetExisted,
-}) {
-  // Strip bots/ from stagingDir before moving core runtime dirs into absTarget
-  // so /data stays clean (bot dirs are restored to their dedicated volumes).
-  await fs.rm(path.join(stagingDir, BOT_ARCHIVE_ROOT), { recursive: true, force: true });
+/**
+ * Atomically swaps one prepared staging directory into its target directory
+ * and returns a `{ commit, rollback }` handle so multi-target restores can
+ * roll back already-swapped siblings if a later target swap fails.
+ */
+async function swapStagedTarget(plan) {
+  const { absTarget, targetExisted, stagingDir, insideTarget } = plan;
 
   if (!targetExisted && !insideTarget) {
     await fs.rename(stagingDir, absTarget);
-    return { renamedRoot: true };
+    plan.stagingDir = null;
+    return {
+      async commit() {},
+      async rollback() {
+        await fs.rm(absTarget, { recursive: true, force: true });
+      },
+    };
   }
 
   await fs.mkdir(absTarget, { recursive: true });
-  // Always create rollback dir inside absTarget when insideTarget is true so
-  // every rename stays on the exact same mountpoint (zero EXDEV).
   const rollbackParent = insideTarget ? absTarget : path.dirname(absTarget);
   const rollbackDir = await fs.mkdtemp(
     path.join(rollbackParent, ".s3-restore-rollback-"),
@@ -774,6 +787,17 @@ async function moveStagedIntoTarget({
   const rollbackBase = path.basename(rollbackDir);
   const movedExisting = [];
   const movedStaged = [];
+
+  async function restoreRollback() {
+    for (const name of movedStaged) {
+      await fs.rm(path.join(absTarget, name), { recursive: true, force: true }).catch(() => {});
+    }
+    for (const name of movedExisting) {
+      await fs.rename(path.join(rollbackDir, name), path.join(absTarget, name)).catch(() => {});
+    }
+    await fs.rm(rollbackDir, { recursive: true, force: true }).catch(() => {});
+  }
+
   try {
     const existingEntries = await fs.readdir(absTarget);
     for (const name of existingEntries) {
@@ -786,16 +810,18 @@ async function moveStagedIntoTarget({
       await fs.rename(path.join(stagingDir, name), path.join(absTarget, name));
       movedStaged.push(name);
     }
-    await fs.rm(rollbackDir, { recursive: true, force: true });
-    return { renamedRoot: false };
+    return {
+      async commit() {
+        await fs.rm(rollbackDir, { recursive: true, force: true });
+        await fs.rm(stagingDir, { recursive: true, force: true });
+        plan.stagingDir = null;
+      },
+      async rollback() {
+        await restoreRollback();
+      },
+    };
   } catch (error) {
-    for (const name of movedStaged) {
-      await fs.rm(path.join(absTarget, name), { recursive: true, force: true }).catch(() => {});
-    }
-    for (const name of movedExisting) {
-      await fs.rename(path.join(rollbackDir, name), path.join(absTarget, name)).catch(() => {});
-    }
-    await fs.rm(rollbackDir, { recursive: true, force: true }).catch(() => {});
+    await restoreRollback();
     throw error;
   }
 }
@@ -808,14 +834,16 @@ async function readJsonSafe(filePath, fallback = null) {
   }
 }
 
-async function assertBotTargetWritable(rawBotDir, localeKey, force) {
+async function inspectBotTarget(rawBotDir, localeKey, force) {
   if (typeof rawBotDir !== "string" || rawBotDir.trim().length === 0) return null;
   const absBotDir = path.resolve(rawBotDir.trim());
+  let existed = false;
   try {
     const stats = await fs.stat(absBotDir);
     if (!stats.isDirectory()) {
       throw new Error(`Bot (${localeKey}) restore target is not a directory: ${absBotDir}`);
     }
+    existed = true;
     const entries = (await fs.readdir(absBotDir)).filter((name) => !isTempFileName(name));
     if (entries.length > 0 && !force) {
       throw new Error(
@@ -825,7 +853,7 @@ async function assertBotTargetWritable(rawBotDir, localeKey, force) {
   } catch (error) {
     if (error.code !== "ENOENT") throw error;
   }
-  return absBotDir;
+  return { localeKey, absBotDir, existed };
 }
 
 export async function restoreSnapshotFromS3(
@@ -841,6 +869,7 @@ export async function restoreSnapshotFromS3(
     client = null,
     clientOptions = {},
     logger = console,
+    beforeSwap = null,
   } = {},
 ) {
   const restoreTime = new Date(now);
@@ -856,7 +885,7 @@ export async function restoreSnapshotFromS3(
       throw new Error(`Restore target exists and is not a directory: ${absTarget}`);
     }
     targetExisted = true;
-    const entries = await fs.readdir(absTarget);
+    const entries = (await fs.readdir(absTarget)).filter((name) => !isTempFileName(name));
     if (entries.length > 0 && !force) {
       throw new Error(
         `Restore target directory is not empty: ${absTarget}. Pass --force to overwrite.`,
@@ -866,28 +895,37 @@ export async function restoreSnapshotFromS3(
     if (error.code !== "ENOENT") throw error;
   }
 
-  const resolvedBotTargets = new Map();
+  const resolvedBotTargets = [];
   for (const [localeKey, rawBotDir] of [
     ["zh-CN", botZhDir],
     ["en", botEnDir],
   ]) {
-    const checked = await assertBotTargetWritable(rawBotDir, localeKey, force);
-    if (checked) resolvedBotTargets.set(localeKey, checked);
+    const inspected = await inspectBotTarget(rawBotDir, localeKey, force);
+    if (inspected) resolvedBotTargets.push(inspected);
   }
 
   const s3 = client ?? createS3ClientFromConfig(config, clientOptions);
   const keys = s3ObjectKeys(config?.runtime?.s3_sync?.prefix ?? "");
   const downloaded = await s3.getObject(keys.snapshot);
 
-  const { stagingDir: createdStaging, insideTarget } =
-    await createSameFsStagingDir(absTarget, targetExisted);
-  let stagingDir = createdStaging;
+  const swapPlans = [];
   try {
-    const extracted = await extractTarGzToDirectory(downloaded.body, stagingDir, {
+    // Phase 1: Stage and extract the archive inside /data's own filesystem.
+    const coreStage = await createSameFsStagingDir(absTarget, targetExisted);
+    const corePlan = {
+      label: "data",
+      absTarget,
+      targetExisted,
+      stagingDir: coreStage.stagingDir,
+      insideTarget: coreStage.insideTarget,
+    };
+    swapPlans.push(corePlan);
+
+    const extracted = await extractTarGzToDirectory(downloaded.body, corePlan.stagingDir, {
       maxFiles,
       maxTotalBytes,
     });
-    const topEntries = await fs.readdir(stagingDir, { withFileTypes: true });
+    const topEntries = await fs.readdir(corePlan.stagingDir, { withFileTypes: true });
     const presentDirs = new Set(
       topEntries
         .filter((entry) => entry.isDirectory() && SNAPSHOT_ROOT_SET.has(entry.name))
@@ -899,26 +937,68 @@ export async function restoreSnapshotFromS3(
         `Snapshot archive does not contain required runtime directories (expected at least one of: ${SNAPSHOT_REQUIRED_ANY_DIRS.join(", ")})`,
       );
     }
+    let hasCoreFiles = false;
+    for (const dirName of presentDirs) {
+      if (await directoryHasRegularFiles(path.join(corePlan.stagingDir, dirName))) {
+        hasCoreFiles = true;
+        break;
+      }
+    }
+    if (!hasCoreFiles) {
+      throw new Error(
+        "Snapshot archive contains empty core directories with zero runtime files",
+      );
+    }
 
-    // Restore optional Bot state directories atomically onto their target volumes
-    // (copy+atomic rename avoids cross-volume EXDEV between /data and /bot-data*).
+    // Phase 2: Prepare ALL optional Bot targets (verify write permissions +
+    // stage extracted bot state inside each bot target's own filesystem) BEFORE
+    // swapping any target directory so a read-only mount or error never leaves
+    // /data or a sibling bot half-restored.
     const botsRestored = [];
-    for (const [localeKey, absBotTarget] of resolvedBotTargets.entries()) {
-      const stagedBotDir = path.join(stagingDir, BOT_ARCHIVE_ROOT, localeKey);
-      if (!(await directoryHasRegularFiles(stagedBotDir))) continue;
-      await fs.mkdir(absBotTarget, { recursive: true, mode: 0o700 });
-      await copyDirectoryContents(stagedBotDir, absBotTarget);
+    for (const { localeKey, absBotDir, existed: botExisted } of resolvedBotTargets) {
+      const stagedBotSource = path.join(corePlan.stagingDir, BOT_ARCHIVE_ROOT, localeKey);
+      if (!(await directoryHasRegularFiles(stagedBotSource))) continue;
+      const botStage = await createSameFsStagingDir(absBotDir, botExisted, {
+        newDirMode: 0o700,
+      });
+      const botPlan = {
+        label: `bot:${localeKey}`,
+        absTarget: absBotDir,
+        targetExisted: botExisted,
+        stagingDir: botStage.stagingDir,
+        insideTarget: botStage.insideTarget,
+      };
+      swapPlans.push(botPlan);
+      await copyDirectoryContents(stagedBotSource, botPlan.stagingDir);
       botsRestored.push(localeKey);
     }
 
-    const { renamedRoot } = await moveStagedIntoTarget({
-      stagingDir,
-      insideTarget,
-      absTarget,
-      targetExisted,
+    // Strip bots/ from core staging now that all bot files are staged in their
+    // own target volumes, so /data stays clean.
+    await fs.rm(path.join(corePlan.stagingDir, BOT_ARCHIVE_ROOT), {
+      recursive: true,
+      force: true,
     });
-    if (renamedRoot) {
-      stagingDir = null;
+
+    // Phase 3: Swap ALL targets; if any target swap throws, roll back every
+    // already-swapped sibling in reverse order before re-throwing.
+    const swapped = [];
+    try {
+      for (const plan of swapPlans) {
+        if (typeof beforeSwap === "function") {
+          await beforeSwap(plan);
+        }
+        const handle = await swapStagedTarget(plan);
+        swapped.push(handle);
+      }
+      for (const handle of swapped) {
+        await handle.commit();
+      }
+    } catch (error) {
+      for (const handle of [...swapped].reverse()) {
+        await handle.rollback().catch(() => {});
+      }
+      throw error;
     }
 
     const restoredStore = await new JsonlStore(absTarget, { logger }).init();
@@ -961,8 +1041,10 @@ export async function restoreSnapshotFromS3(
       forecast_input_tail_sequence: inputMeta?.tail_sequence ?? 0,
     };
   } finally {
-    if (stagingDir) {
-      await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+    for (const plan of swapPlans) {
+      if (plan.stagingDir) {
+        await fs.rm(plan.stagingDir, { recursive: true, force: true }).catch(() => {});
+      }
     }
   }
 }

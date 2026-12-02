@@ -379,6 +379,8 @@ export function createTarGzPacker({
     if (finished) {
       throw new Error("Tar packer has already finished");
     }
+    const startFiles = files;
+    const startUncompressedBytes = uncompressedBytes;
     const absSource = path.resolve(sourceDir);
     const normalizedPrefix = archivePrefix
       ? sanitizeArchiveEntryPath(archivePrefix)
@@ -434,6 +436,10 @@ export function createTarGzPacker({
     }
 
     await walk(absSource, "");
+    return {
+      files: files - startFiles,
+      uncompressedBytes: uncompressedBytes - startUncompressedBytes,
+    };
   }
 
   async function finish() {
