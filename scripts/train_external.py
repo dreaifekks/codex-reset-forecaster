@@ -22,13 +22,21 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timedelta, timezone
 import hashlib
+import hmac
+import io
 import json
 import math
 import os
 from pathlib import Path
 import random
+import shutil
 import sys
+import tarfile
+import tempfile
 from typing import Any
+import urllib.error
+import urllib.parse
+import urllib.request
 
 EPSILON = 1e-12
 PORTABLE_MODEL_SCHEMA = "portable-model/1"
@@ -1654,12 +1662,368 @@ def build_calibration_profile_for_horizon(
     }
 
 
+# ---------------------------------------------------------------------------
+# Zero-dependency AWS SigV4 S3 client & safe .tar.gz helpers
+# ---------------------------------------------------------------------------
+
+S3_EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+
+def s3_normalize_prefix(prefix: str | None) -> str:
+    if not prefix:
+        return ""
+    cleaned = prefix.strip().strip("/")
+    return f"{cleaned}/" if cleaned else ""
+
+
+def s3_encode_rfc3986(value: str) -> str:
+    return urllib.parse.quote(value, safe="-_.~")
+
+
+def s3_canonical_uri(pathname: str) -> str:
+    raw = pathname if pathname.startswith("/") else f"/{pathname}"
+    parts = []
+    for seg in raw.split("/"):
+        if not seg:
+            parts.append("")
+        else:
+            parts.append(s3_encode_rfc3986(urllib.parse.unquote(seg)))
+    return "/".join(parts)
+
+
+def s3_normalize_etag(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    val = raw.strip()
+    if val.startswith("W/"):
+        val = val[2:].strip()
+    if len(val) >= 2 and val.startswith('"') and val.endswith('"'):
+        val = val[1:-1]
+    return val or None
+
+
+def s3_strip_quotes(raw: str) -> str:
+    val = raw.strip()
+    if len(val) >= 2 and (
+        (val[0] == '"' and val[-1] == '"') or (val[0] == "'" and val[-1] == "'")
+    ):
+        return val[1:-1]
+    return val
+
+
+def s3_load_credentials(credentials_file: str | None) -> tuple[str, str, str | None]:
+    effective_file = (
+        credentials_file.strip()
+        if isinstance(credentials_file, str) and credentials_file.strip()
+        else os.environ.get("S3_CREDENTIALS_FILE", "").strip()
+    )
+    if effective_file:
+        path = Path(effective_file).expanduser().resolve()
+        try:
+            content = path.read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            raise RuntimeError(f"Failed to read S3 credentials file ({path}): {exc}") from exc
+        if not content:
+            raise RuntimeError(f"S3 credentials file is empty: {path}")
+        if content.startswith("{"):
+            try:
+                parsed = json.loads(content)
+            except json.JSONDecodeError as exc:
+                raise RuntimeError(f"S3 credentials file is not valid JSON ({path}): {exc}") from exc
+            if not isinstance(parsed, dict):
+                raise RuntimeError(f"S3 credentials JSON must be an object: {path}")
+            access_key = (
+                parsed.get("access_key_id")
+                or parsed.get("accessKeyId")
+                or parsed.get("S3_ACCESS_KEY_ID")
+                or parsed.get("AWS_ACCESS_KEY_ID")
+                or ""
+            )
+            secret_key = (
+                parsed.get("secret_access_key")
+                or parsed.get("secretAccessKey")
+                or parsed.get("S3_SECRET_ACCESS_KEY")
+                or parsed.get("AWS_SECRET_ACCESS_KEY")
+                or ""
+            )
+            session_token = (
+                parsed.get("session_token")
+                or parsed.get("sessionToken")
+                or parsed.get("S3_SESSION_TOKEN")
+                or parsed.get("AWS_SESSION_TOKEN")
+                or None
+            )
+        else:
+            kv: dict[str, str] = {}
+            for raw_line in content.splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("export "):
+                    line = line[7:].strip()
+                if "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                kv[k.strip().lower()] = s3_strip_quotes(v)
+            access_key = (
+                kv.get("access_key_id")
+                or kv.get("s3_access_key_id")
+                or kv.get("aws_access_key_id")
+                or ""
+            )
+            secret_key = (
+                kv.get("secret_access_key")
+                or kv.get("s3_secret_access_key")
+                or kv.get("aws_secret_access_key")
+                or ""
+            )
+            session_token = (
+                kv.get("session_token")
+                or kv.get("s3_session_token")
+                or kv.get("aws_session_token")
+                or None
+            )
+        access_key = str(access_key).strip()
+        secret_key = str(secret_key).strip()
+        session_token = str(session_token).strip() if session_token else None
+        if not access_key or not secret_key:
+            raise RuntimeError(
+                f"S3 credentials file ({path}) is missing access_key_id or secret_access_key"
+            )
+        return access_key, secret_key, session_token
+
+    access_key = os.environ.get("S3_ACCESS_KEY_ID", "").strip()
+    secret_key = os.environ.get("S3_SECRET_ACCESS_KEY", "").strip()
+    session_token = os.environ.get("S3_SESSION_TOKEN", "").strip() or None
+    if not access_key or not secret_key:
+        raise RuntimeError(
+            "S3 credentials not configured: set --s3-credentials-file / S3_CREDENTIALS_FILE "
+            "or S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY"
+        )
+    return access_key, secret_key, session_token
+
+
+def s3_build_object_url(
+    endpoint: str,
+    bucket: str,
+    key: str,
+    force_path_style: bool,
+) -> tuple[str, str]:
+    parsed = urllib.parse.urlsplit(endpoint.strip())
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise RuntimeError(f"Invalid S3 endpoint URL: {endpoint}")
+    clean_bucket = bucket.strip()
+    if not clean_bucket or "/" in clean_bucket:
+        raise RuntimeError(f"Invalid S3 bucket: {bucket}")
+    clean_key = key.lstrip("/")
+    encoded_key = "/".join(s3_encode_rfc3986(seg) for seg in clean_key.split("/"))
+    base_path = parsed.path.rstrip("/")
+
+    port = parsed.port
+    default_port = 80 if parsed.scheme == "http" else 443
+    hostname = parsed.hostname
+    if not force_path_style:
+        hostname = f"{clean_bucket}.{hostname}"
+    host_display = f"[{hostname}]" if ":" in hostname else hostname
+    netloc = host_display if (port is None or port == default_port) else f"{host_display}:{port}"
+
+    if force_path_style:
+        req_path = f"{base_path}/{s3_encode_rfc3986(clean_bucket)}/{encoded_key}"
+    else:
+        req_path = f"{base_path}/{encoded_key}"
+
+    url = urllib.parse.urlunsplit((parsed.scheme, netloc, req_path, "", ""))
+    return url, netloc
+
+
+def _hmac_sha256(key: bytes, msg: str) -> bytes:
+    return hmac.new(key, msg.encode("utf-8"), hashlib.sha256).digest()
+
+
+def s3_request(
+    *,
+    method: str,
+    endpoint: str,
+    bucket: str,
+    key: str,
+    region: str,
+    force_path_style: bool,
+    creds: tuple[str, str, str | None],
+    body: bytes | None = None,
+    content_type: str | None = None,
+    timeout: float = 60.0,
+) -> tuple[int, dict[str, str], bytes]:
+    access_key, secret_key, session_token = creds
+    url, host_header = s3_build_object_url(endpoint, bucket, key, force_path_style)
+    parsed = urllib.parse.urlsplit(url)
+    payload = body if body is not None else b""
+    payload_hash = hashlib.sha256(payload).hexdigest() if payload else S3_EMPTY_SHA256
+
+    now_utc = datetime.now(timezone.utc)
+    date_stamp = now_utc.strftime("%Y%m%d")
+    amz_date = now_utc.strftime("%Y%m%dT%H%M%SZ")
+    effective_region = region.strip() or "auto"
+
+    signed_map: dict[str, str] = {
+        "host": host_header,
+        "x-amz-content-sha256": payload_hash,
+        "x-amz-date": amz_date,
+    }
+    if session_token:
+        signed_map["x-amz-security-token"] = session_token
+    if content_type:
+        signed_map["content-type"] = content_type
+
+    sorted_keys = sorted(signed_map.keys())
+    canonical_headers = "".join(f"{k}:{signed_map[k].strip()}\n" for k in sorted_keys)
+    signed_headers = ";".join(sorted_keys)
+    canonical_uri = s3_canonical_uri(parsed.path)
+    query_pairs = sorted(
+        (s3_encode_rfc3986(k), s3_encode_rfc3986(v))
+        for k, v in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+    )
+    canonical_query = "&".join(f"{k}={v}" for k, v in query_pairs)
+
+    canonical_request = "\n".join([
+        method.upper(),
+        canonical_uri,
+        canonical_query,
+        canonical_headers,
+        signed_headers,
+        payload_hash,
+    ])
+    credential_scope = f"{date_stamp}/{effective_region}/s3/aws4_request"
+    string_to_sign = "\n".join([
+        "AWS4-HMAC-SHA256",
+        amz_date,
+        credential_scope,
+        hashlib.sha256(canonical_request.encode("utf-8")).hexdigest(),
+    ])
+    k_date = _hmac_sha256(f"AWS4{secret_key}".encode("utf-8"), date_stamp)
+    k_region = _hmac_sha256(k_date, effective_region)
+    k_service = _hmac_sha256(k_region, "s3")
+    k_signing = _hmac_sha256(k_service, "aws4_request")
+    signature = hmac.new(k_signing, string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
+
+    auth_header = (
+        f"AWS4-HMAC-SHA256 Credential={access_key}/{credential_scope}, "
+        f"SignedHeaders={signed_headers}, Signature={signature}"
+    )
+
+    req_headers = {k: v for k, v in signed_map.items() if k != "host"}
+    req_headers["Authorization"] = auth_header
+
+    req = urllib.request.Request(
+        url,
+        data=payload if method.upper() == "PUT" else None,
+        headers=req_headers,
+        method=method.upper(),
+    )
+    is_loopback = parsed.hostname in ("127.0.0.1", "localhost", "::1")
+    opener = (
+        urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        if is_loopback
+        else urllib.request.build_opener()
+    )
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            status = int(resp.status)
+            resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+            data = resp.read()
+    except urllib.error.HTTPError as exc:
+        err_snippet = ""
+        try:
+            err_snippet = exc.read().decode("utf-8", errors="replace")[:200].strip()
+        except Exception:
+            pass
+        detail = f": {err_snippet}" if err_snippet else ""
+        raise RuntimeError(f"S3 {method.upper()} {key} failed with HTTP {exc.code}{detail}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"S3 {method.upper()} {key} network error: {exc.reason}") from exc
+
+    expected_len = resp_headers.get("content-length")
+    if expected_len is not None and expected_len.strip().isdigit():
+        if len(data) != int(expected_len.strip()):
+            raise RuntimeError(
+                f"S3 {method.upper()} {key} truncated transfer: got {len(data)} of {expected_len} bytes"
+            )
+    return status, resp_headers, data
+
+
+def s3_extract_tar_gz_safe(archive_bytes: bytes, dest_dir: Path) -> int:
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    abs_dest = dest_dir.resolve()
+    extracted = 0
+    with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:gz") as tf:
+        for member in tf.getmembers():
+            raw_name = member.name
+            if not raw_name or "\x00" in raw_name or "\\" in raw_name:
+                raise RuntimeError(f"Tar archive contains unsafe member path: {raw_name!r}")
+            if raw_name.startswith("/") or (len(raw_name) >= 2 and raw_name[1] == ":"):
+                raise RuntimeError(f"Tar archive contains disallowed absolute path: {raw_name!r}")
+            cleaned = raw_name
+            while cleaned.startswith("./"):
+                cleaned = cleaned[2:]
+            cleaned = cleaned.rstrip("/")
+            if cleaned in ("", "."):
+                if member.isdir():
+                    continue
+                raise RuntimeError(f"Tar archive contains invalid file path: {raw_name!r}")
+            parts = [p for p in cleaned.split("/") if p not in ("", ".")]
+            if any(p == ".." for p in parts):
+                raise RuntimeError(f"Tar archive contains disallowed path traversal: {raw_name!r}")
+            if not (member.isfile() or member.isdir()):
+                raise RuntimeError(f"Tar archive contains disallowed non-regular entry: {raw_name!r}")
+            target = (abs_dest / Path(*parts)).resolve()
+            if target != abs_dest and abs_dest not in target.parents:
+                raise RuntimeError(f"Tar archive entry escapes target directory: {raw_name!r}")
+            if member.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                src = tf.extractfile(member)
+                if src is None:
+                    raise RuntimeError(f"Failed to read file member from archive: {raw_name!r}")
+                with src:
+                    target.write_bytes(src.read())
+                extracted += 1
+    return extracted
+
+
+def s3_pack_dir_to_tar_gz(source_dir: Path) -> bytes:
+    buf = io.BytesIO()
+    abs_source = source_dir.resolve()
+    with tarfile.open(fileobj=buf, mode="w:gz", format=tarfile.PAX_FORMAT) as tf:
+        for item in sorted(abs_source.rglob("*"), key=lambda p: p.relative_to(abs_source).as_posix()):
+            name = item.name
+            if name.startswith(".tmp") or ".tmp." in name or name.endswith(".tmp"):
+                continue
+            if item.is_symlink():
+                continue
+            rel = item.relative_to(abs_source).as_posix()
+            if item.is_dir():
+                info = tarfile.TarInfo(name=rel)
+                info.type = tarfile.DIRTYPE
+                info.mode = 0o755
+                info.mtime = int(item.stat().st_mtime)
+                tf.addfile(info)
+            elif item.is_file():
+                data = item.read_bytes()
+                info = tarfile.TarInfo(name=rel)
+                info.type = tarfile.REGTYPE
+                info.size = len(data)
+                info.mode = 0o644
+                info.mtime = int(item.stat().st_mtime)
+                tf.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Compute-agnostic offline trainer for codex-reset-forecaster (training-bundle/1 -> model-bundle/1)",
     )
-    parser.add_argument("--dataset", required=True, help="Path to exported training-bundle/1 directory")
-    parser.add_argument("--output", required=True, help="Path to output model-bundle/1 directory")
+    parser.add_argument("--dataset", default=None, help="Path to exported training-bundle/1 directory")
+    parser.add_argument("--output", default=None, help="Path to output model-bundle/1 directory")
     parser.add_argument("--arch", choices=["linear", "mlp"], default="linear", help="Model architecture")
     parser.add_argument("--backend", choices=["auto", "torch", "jax", "numpy", "stdlib"], default="auto")
     parser.add_argument("--hidden-dims", default="32,16", help="Comma-separated MLP hidden layer widths")
@@ -1669,10 +2033,125 @@ def main() -> int:
     parser.add_argument("--weight-decay", type=float, default=0.01, help="L2 weight decay for MLP")
     parser.add_argument("--ensemble", type=int, default=3, help="Number of MLP ensemble members (1 = single MLP)")
     parser.add_argument("--seed", type=int, default=42, help="Random seed")
+    parser.add_argument(
+        "--s3",
+        action="store_true",
+        help="Pull datasets/latest.tar.gz from S3, train, and push models/latest.tar.gz back to S3",
+    )
+    parser.add_argument("--s3-pull", action="store_true", help="Pull datasets/latest.tar.gz from S3")
+    parser.add_argument("--s3-push", action="store_true", help="Push trained model-bundle/1 to S3 models/latest.tar.gz")
+    parser.add_argument("--s3-credentials-file", default=None, help="Path to S3 credentials file (JSON or KEY=VALUE)")
+    parser.add_argument("--s3-endpoint", default=None, help="S3 endpoint URL (defaults to S3_ENDPOINT)")
+    parser.add_argument("--s3-bucket", default=None, help="S3 bucket name (defaults to S3_BUCKET)")
+    parser.add_argument("--s3-region", default=None, help="S3 region (defaults to S3_REGION or 'auto')")
+    parser.add_argument("--s3-prefix", default=None, help="Optional S3 key prefix (defaults to S3_PREFIX)")
+    parser.add_argument(
+        "--s3-force-path-style",
+        choices=["true", "false"],
+        default=None,
+        help="Use path-style S3 URLs (defaults to S3_FORCE_PATH_STYLE or 'true')",
+    )
     args = parser.parse_args()
 
-    dataset_dir = Path(args.dataset)
-    output_dir = Path(args.output)
+    s3_pull = bool(args.s3 or args.s3_pull)
+    s3_push = bool(args.s3 or args.s3_push)
+    if not s3_pull and not args.dataset:
+        parser.error("--dataset is required unless --s3 or --s3-pull is set")
+    if not s3_push and not args.output:
+        parser.error("--output is required unless --s3 or --s3-push is set")
+
+    s3_settings: dict[str, Any] | None = None
+    if s3_pull or s3_push:
+        endpoint = (args.s3_endpoint or os.environ.get("S3_ENDPOINT", "")).strip()
+        bucket = (args.s3_bucket or os.environ.get("S3_BUCKET", "")).strip()
+        region = (args.s3_region or os.environ.get("S3_REGION", "auto")).strip() or "auto"
+        prefix = s3_normalize_prefix(
+            args.s3_prefix if args.s3_prefix is not None else os.environ.get("S3_PREFIX", "")
+        )
+        raw_path_style = (
+            args.s3_force_path_style
+            if args.s3_force_path_style is not None
+            else os.environ.get("S3_FORCE_PATH_STYLE", "true")
+        )
+        force_path_style = raw_path_style.strip().lower() != "false"
+        timeout_ms_raw = os.environ.get("S3_REQUEST_TIMEOUT_MS", "60000").strip()
+        timeout_sec = max(1.0, int(timeout_ms_raw) / 1000.0) if timeout_ms_raw.isdigit() else 60.0
+        if not endpoint or not bucket:
+            raise SystemExit("S3 mode requires S3_ENDPOINT (--s3-endpoint) and S3_BUCKET (--s3-bucket)")
+        creds = s3_load_credentials(args.s3_credentials_file)
+        s3_settings = {
+            "endpoint": endpoint,
+            "bucket": bucket,
+            "region": region,
+            "prefix": prefix,
+            "force_path_style": force_path_style,
+            "timeout": timeout_sec,
+            "creds": creds,
+        }
+
+    temp_dirs: list[Path] = []
+    s3_pull_meta: dict[str, Any] | None = None
+    s3_push_meta: dict[str, Any] | None = None
+
+    try:
+        if s3_pull:
+            assert s3_settings is not None
+            if args.dataset:
+                dataset_dir = Path(args.dataset)
+            else:
+                tmp_ds = Path(tempfile.mkdtemp(prefix="reset-train-s3-dataset-"))
+                temp_dirs.append(tmp_ds)
+                dataset_dir = tmp_ds
+            dataset_key = f"{s3_settings['prefix']}datasets/latest.tar.gz"
+            _, headers, archive_bytes = s3_request(
+                method="GET",
+                endpoint=s3_settings["endpoint"],
+                bucket=s3_settings["bucket"],
+                key=dataset_key,
+                region=s3_settings["region"],
+                force_path_style=s3_settings["force_path_style"],
+                creds=s3_settings["creds"],
+                timeout=s3_settings["timeout"],
+            )
+            extracted_files = s3_extract_tar_gz_safe(archive_bytes, dataset_dir)
+            s3_pull_meta = {
+                "key": dataset_key,
+                "etag": s3_normalize_etag(headers.get("etag")),
+                "size": len(archive_bytes),
+                "extracted_files": extracted_files,
+            }
+        else:
+            dataset_dir = Path(args.dataset)
+
+        if args.output:
+            output_dir = Path(args.output)
+        else:
+            tmp_out = Path(tempfile.mkdtemp(prefix="reset-train-s3-model-"))
+            temp_dirs.append(tmp_out)
+            output_dir = tmp_out
+
+        return _run_training(
+            args=args,
+            dataset_dir=dataset_dir,
+            output_dir=output_dir,
+            s3_push=s3_push,
+            s3_settings=s3_settings,
+            s3_pull_meta=s3_pull_meta,
+        )
+    finally:
+        for tmp in temp_dirs:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _run_training(
+    *,
+    args: argparse.Namespace,
+    dataset_dir: Path,
+    output_dir: Path,
+    s3_push: bool,
+    s3_settings: dict[str, Any] | None,
+    s3_pull_meta: dict[str, Any] | None,
+) -> int:
     manifest = json.loads((dataset_dir / "manifest.json").read_text(encoding="utf-8"))
     if manifest.get("schema_version") != "training-bundle/1":
         raise SystemExit(f"Unsupported dataset schema_version: {manifest.get('schema_version')}")
@@ -2200,9 +2679,32 @@ def main() -> int:
     write_json_atomic(output_dir / "evaluation-summary.json", evaluation_summary)
     write_json_atomic(output_dir / "calibration-profiles.json", calibration_profiles)
 
-    print(json.dumps({
+    s3_push_meta: dict[str, Any] | None = None
+    if s3_push:
+        assert s3_settings is not None
+        model_key = f"{s3_settings['prefix']}models/latest.tar.gz"
+        archive_bytes = s3_pack_dir_to_tar_gz(output_dir)
+        _, push_headers, _ = s3_request(
+            method="PUT",
+            endpoint=s3_settings["endpoint"],
+            bucket=s3_settings["bucket"],
+            key=model_key,
+            region=s3_settings["region"],
+            force_path_style=s3_settings["force_path_style"],
+            creds=s3_settings["creds"],
+            body=archive_bytes,
+            content_type="application/gzip",
+            timeout=s3_settings["timeout"],
+        )
+        s3_push_meta = {
+            "key": model_key,
+            "etag": s3_normalize_etag(push_headers.get("etag")),
+            "size": len(archive_bytes),
+        }
+
+    summary_payload: dict[str, Any] = {
         "ok": True,
-        "output_dir": str(output_dir.resolve()),
+        "output_dir": str(output_dir.resolve()) if args.output else None,
         "architecture": fitted_full["architecture"],
         "compute_backend": effective_backend,
         "model_version": model_version,
@@ -2212,7 +2714,12 @@ def main() -> int:
         "evaluated_windows": n_rows,
         "brier_score": brier,
         "brier_skill": brier_skill,
-    }, indent=2))
+    }
+    if s3_pull_meta is not None:
+        summary_payload["s3_pull"] = s3_pull_meta
+    if s3_push_meta is not None:
+        summary_payload["s3_push"] = s3_push_meta
+    print(json.dumps(summary_payload, indent=2))
     return 0
 
 

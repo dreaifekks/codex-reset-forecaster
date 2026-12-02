@@ -83,9 +83,10 @@ npm run start:web
 
 In production, the read-only web server (`forecaster-web`) and the background
 collector (`forecaster-collector`) run as separate processes, while offline
-model training runs on demand on local CPU, GPU, or Colab GPU/TPU. See
-[operations](docs/operations.md) for live credentials, offline training, and
-Docker deployment.
+model training runs on demand on local CPU, GPU, or Colab GPU/TPU (optionally
+exchanging datasets, models, and full state backups through an S3-compatible
+bucket such as Cloudflare R2). See [operations](docs/operations.md) for live
+credentials, offline training, S3 sync, and Docker deployment.
 
 ### Docker
 
@@ -111,7 +112,8 @@ to a Cloudflare Tunnel network.
   Select one with `RESET_CONFIG`.
 - **Environment variables** for Docker are listed and commented in
   `.env.example`: port, data volume, scheduler, public base URL, Web Push,
-  Telegram, and the optional X Search Gateway and semantic assistance.
+  Telegram, optional S3/R2 sync, and the optional X Search Gateway and semantic
+  assistance.
 - **Secrets** are never placed in config or `.env`. Each one is read from a file,
   using mode `0400`/`0600` and the `*_TOKEN_FILE` / `*_KEYS_FILE` variables, and
   Compose mounts that file read-only.
@@ -125,6 +127,7 @@ to a Cloudflare Tunnel network.
 src/providers/      Source adapters (X, RSSHub, X Search Gateway, archive, fixtures)
 src/pipeline/       Relevance, extraction, linking, outcomes, coverage, collector loop
 src/model/          Features, portable inference, dataset export, offline batch training
+src/storage/        Zero-dependency S3/R2 SigV4 client, PAX/USTAR tar.gz, sync & restore
 src/notifications/  Publication ledger, Atom feeds, bounded forecast inputs
 src/web/, public/   Read-only HTTP server (forecaster-web) and website
 src/web-server.mjs  Plane 1 web entrypoint

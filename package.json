@@ -22,6 +22,12 @@
     "batch:train": "node src/cli.mjs batch train",
     "batch:publish": "node src/cli.mjs batch publish-model",
     "batch:optimize": "node src/cli.mjs batch optimize",
+    "s3:push-dataset": "node src/cli.mjs batch s3-push-dataset",
+    "s3:pull-dataset": "node src/cli.mjs batch s3-pull-dataset",
+    "s3:push-model": "node src/cli.mjs batch s3-push-model",
+    "s3:pull-model": "node src/cli.mjs batch s3-pull-model",
+    "s3:backup": "node src/cli.mjs batch s3-backup",
+    "s3:restore": "node src/cli.mjs batch s3-restore",
     "migrate:v1": "node src/cli.mjs migrate-v1",
     "web-push:generate-keys": "node scripts/generate-vapid-keys.mjs"
   },

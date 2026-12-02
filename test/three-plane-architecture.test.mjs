@@ -46,6 +46,7 @@ const FORBIDDEN_PLANE1_IMPORTS = [
   "src/model/batch-publish.mjs",
   "src/runtime/readiness.mjs",
   "src/runtime/scheduler.mjs",
+  "src/storage/",
   "node:worker_threads",
 ];
 

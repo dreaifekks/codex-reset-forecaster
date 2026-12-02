@@ -1092,6 +1092,7 @@ export async function migrateV1ToV2({
     collect: false,
     process: false,
     projectNotifications: false,
+    s3Sync: false,
   });
   report.offline_projection = {
     status: projection.status,

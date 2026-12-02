@@ -308,6 +308,20 @@
       "vapid_subject": null,
       "dispatch_interval_seconds": 15,
       "max_subscriptions": 5000
+    },
+    "s3_sync": {
+      "enabled": false,
+      "endpoint": null,
+      "region": "auto",
+      "bucket": null,
+      "prefix": "",
+      "force_path_style": true,
+      "credentials_file": null,
+      "request_timeout_ms": 60000,
+      "model_pull_enabled": true,
+      "allow_provisional_promotion": true,
+      "dataset_push_interval_minutes": 360,
+      "snapshot_push_interval_minutes": 720
     }
   }
 }

@@ -1271,6 +1271,119 @@ node src/cli.mjs batch reprocess
 node src/cli.mjs batch reprocess --apply
 ```
 
+## Small VPS + S3/R2 cross-device training and backup/restore
+
+A small VPS can run only `forecaster-web`, `forecaster-collector`, and the
+optional Telegram bots while offloading training to a local GPU workstation or
+Google Colab GPU/TPU through a single S3-compatible bucket (such as Cloudflare
+R2, AWS S3, or MinIO). Both Node and `scripts/train_external.py` use built-in
+AWS SigV4 and `.tar.gz` archiving with zero extra runtime packages (`awscli` and
+`rclone` are not needed in the container image).
+
+### Bucket layout
+
+With an optional `S3_PREFIX` (for example `""` or `"crf/"`), the system uses
+three fixed object keys:
+
+- `<prefix>datasets/latest.tar.gz` — exported `training-bundle/1` directory.
+- `<prefix>models/latest.tar.gz` — trained `model-bundle/1` directory.
+- `<prefix>snapshots/state-latest.tar.gz` — full runtime backup covering
+  `canonical/`, `blobs/`, `models/`, `published/`, `delivery/`, and `state/`
+  (excluding `.tmp*` files while preserving exact notification cursors).
+
+### Credentials and collector configuration
+
+Keep S3 credentials out of `config/*.json`, `.env`, and logs. Write a mode-600
+host file (either JSON or `KEY=VALUE`):
+
+```json
+{
+  "access_key_id": "...",
+  "secret_access_key": "..."
+}
+```
+
+Set the non-secret variables in `.env` (read only by `forecaster-collector`,
+never mounted into `forecaster-web`; `runtime.s3_sync` is excluded from
+`config_hash` and `serving_config_hash`):
+
+```dotenv
+S3_SYNC_ENABLED=true
+S3_ENDPOINT=https://<account-id>.r2.cloudflarestorage.com
+S3_REGION=auto
+S3_BUCKET=codex-reset-sync
+S3_PREFIX=crf/
+S3_FORCE_PATH_STYLE=true
+S3_CREDENTIALS_FILE_HOST=./.secrets/s3-credentials.json
+S3_CREDENTIALS_FILE=/run/secrets/s3-credentials
+S3_MODEL_PULL_ENABLED=true
+S3_ALLOW_PROVISIONAL_PROMOTION=true
+S3_DATASET_PUSH_INTERVAL_MINUTES=360
+S3_SNAPSHOT_PUSH_INTERVAL_MINUTES=720
+```
+
+During each `forecaster-collector` round:
+
+1. **Before inference:** sends `HEAD <prefix>models/latest.tar.gz`. When the
+   `ETag` differs from `state/s3-sync.json`, downloads, extracts safely (rejecting
+   `..`, absolute paths, and non-regular entries), and calls `publishModelBundle`.
+   When activated, the same round immediately forecasts with the new model.
+   If the archive is corrupt or rejected by promotion gates (including refusing
+   to downgrade an active `validated` model to `provisional`), that `ETag` is
+   recorded so the collector does not re-download it every 10 minutes; transient
+   network/5xx/truncation download errors leave the `ETag` unprocessed for retry.
+2. **After projection:** exports and uploads `<prefix>datasets/latest.tar.gz`
+   whenever `S3_DATASET_PUSH_INTERVAL_MINUTES` has elapsed or the set of
+   confirmed `reset_outcome` revisions has changed (set `0` to disable), and
+   uploads `<prefix>snapshots/state-latest.tar.gz` whenever
+   `S3_SNAPSHOT_PUSH_INTERVAL_MINUTES` has elapsed (set `0` to disable).
+3. **Fault isolation:** any S3 timeout, 5xx, network failure, or corrupt bundle
+   is logged and recorded in `state/s3-sync.json` (`last_error`) without ever
+   blocking local collection, inference projection, or notification delivery.
+
+### One-command Colab / external GPU training loop
+
+On any external machine or Colab notebook with `S3_ENDPOINT`, `S3_BUCKET`,
+`S3_REGION`, `S3_PREFIX`, and credentials (`--s3-credentials-file` or
+`S3_ACCESS_KEY_ID` + `S3_SECRET_ACCESS_KEY`):
+
+```bash
+python3 scripts/train_external.py --s3 --arch mlp --epochs 250
+```
+
+This pulls `<prefix>datasets/latest.tar.gz` into a temporary directory, trains
+the portable model on CUDA/MPS/TPU/CPU, packs `model-bundle/1`, uploads
+`<prefix>models/latest.tar.gz`, and cleans up temporary directories.
+`forecaster-collector` detects the new `ETag` on its next 10-minute tick and
+hot-reloads the model automatically. Use `--s3-pull` or `--s3-push` separately
+when you want to inspect local `--dataset` / `--output` directories.
+
+### Manual S3 CLI commands and VPS migration / recovery
+
+```bash
+# Push dataset / pull dataset (s3-pull-dataset needs no local /data store)
+node src/cli.mjs batch s3-push-dataset
+node src/cli.mjs batch s3-pull-dataset --output /tmp/training-bundle
+
+# Push validated local model bundle / pull & activate model locally
+node src/cli.mjs batch s3-push-model --bundle /tmp/model-bundle
+node src/cli.mjs batch s3-pull-model --force-provisional
+
+# Manual full snapshot backup (read-only on /data)
+node src/cli.mjs batch s3-backup
+
+# One-command restore onto a new VPS (refuses non-empty target unless --force)
+node src/cli.mjs batch s3-restore --target /data
+```
+
+`batch s3-restore` downloads and extracts into a same-filesystem staging
+directory, verifies core runtime directories before moving into the target
+directory, preserves exact `delivery/`, `state/publication-projection.json`,
+`published/publication-events-meta.json`, and `published/forecast-inputs-meta.json`
+cursors so Telegram bots and Web Push never replay historical alerts, and runs
+an offline no-collect projection only if `published/serving-snapshot.json` is
+missing or incompatible.
+
 ## Migrating a v1 data volume to v2 (lossless, zero duplicate alerts)
 
 `migrate-v1` is strictly read-only on the source v1 directory. It skips the

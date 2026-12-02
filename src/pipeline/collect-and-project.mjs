@@ -49,6 +49,10 @@ import {
   createForecastInputProjector,
   createForecastInputStream,
 } from "../notifications/forecast-input.mjs";
+import {
+  syncS3AfterCollectorRound,
+  syncS3ModelBeforeInference,
+} from "../storage/s3-sync.mjs";
 
 const CORE_SIGNAL_ROLES = new Set([
   "official",
@@ -852,6 +856,9 @@ export async function collectAndProject(store, config, {
   publicationProjector = null,
   forecastInputProjector = null,
   assessPromotionGuard = assessLiveForecastPromotionGuard,
+  s3Sync = null,
+  s3Client = null,
+  logger = console,
 } = {}) {
   const currentTime = pipelineClock(now, clock);
   const startedAt = currentTime();
@@ -895,6 +902,17 @@ export async function collectAndProject(store, config, {
     if (shouldProcess) {
       processing = await processRecords(store, config, { now: currentTime() });
       timing.processing_completed_at = currentTime().toISOString();
+    }
+
+    const s3SyncEnabled =
+      s3Sync !== false && config.runtime?.s3_sync?.enabled === true;
+    let s3ModelPull = null;
+    if (s3SyncEnabled && config.runtime?.s3_sync?.model_pull_enabled === true) {
+      s3ModelPull = await syncS3ModelBeforeInference(store, config, {
+        now: currentTime(),
+        client: s3Client,
+        logger,
+      });
     }
 
     const knowledgeCutoff = currentTime();
@@ -1132,6 +1150,16 @@ export async function collectAndProject(store, config, {
       });
     }
 
+    let s3PostSync = null;
+    if (s3SyncEnabled) {
+      s3PostSync = await syncS3AfterCollectorRound(store, config, {
+        now: currentTime(),
+        outcomes,
+        client: s3Client,
+        logger,
+      });
+    }
+
     return {
       status,
       collection,
@@ -1145,6 +1173,13 @@ export async function collectAndProject(store, config, {
       forecast_input: forecastInputResult,
       runtime_state: runtimeState,
       timing,
+      s3_sync: s3SyncEnabled
+        ? {
+            model_pull: s3ModelPull,
+            dataset: s3PostSync?.dataset ?? { status: "skipped" },
+            snapshot: s3PostSync?.snapshot ?? { status: "skipped" },
+          }
+        : null,
     };
   } catch (error) {
     runError = error;

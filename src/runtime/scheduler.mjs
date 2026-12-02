@@ -130,6 +130,7 @@ export function startScheduler({
         process: true,
         projectNotifications: true,
         modelLoader,
+        logger,
       });
       const finishedAt = now();
       const coverageWaiting = result.status === "waiting_for_coverage"

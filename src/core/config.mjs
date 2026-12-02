@@ -457,6 +457,81 @@ function validatePublicationRuntime(config) {
   }
 }
 
+function validateS3SyncRuntime(config) {
+  const s3 = config.runtime?.s3_sync;
+  if (!s3 || typeof s3 !== "object" || Array.isArray(s3)) {
+    throw new TypeError("runtime.s3_sync must be an object");
+  }
+  for (const key of ["endpoint", "bucket", "credentials_file"]) {
+    if (typeof s3[key] === "string") {
+      const trimmed = s3[key].trim();
+      s3[key] = trimmed.length > 0 ? trimmed : null;
+    } else if (s3[key] === undefined) {
+      s3[key] = null;
+    }
+  }
+  if (typeof s3.region === "string") {
+    s3.region = s3.region.trim();
+  }
+  if (typeof s3.prefix === "string") {
+    s3.prefix = s3.prefix.trim();
+  }
+
+  if (
+    typeof s3.enabled !== "boolean" ||
+    ![null, "string"].includes(s3.endpoint === null ? null : typeof s3.endpoint) ||
+    typeof s3.region !== "string" ||
+    s3.region.length === 0 ||
+    ![null, "string"].includes(s3.bucket === null ? null : typeof s3.bucket) ||
+    (typeof s3.bucket === "string" && s3.bucket.includes("/")) ||
+    typeof s3.prefix !== "string" ||
+    typeof s3.force_path_style !== "boolean" ||
+    ![null, "string"].includes(
+      s3.credentials_file === null ? null : typeof s3.credentials_file,
+    ) ||
+    !Number.isInteger(s3.request_timeout_ms) ||
+    s3.request_timeout_ms < 100 ||
+    s3.request_timeout_ms > 600_000 ||
+    typeof s3.model_pull_enabled !== "boolean" ||
+    typeof s3.allow_provisional_promotion !== "boolean" ||
+    !Number.isInteger(s3.dataset_push_interval_minutes) ||
+    s3.dataset_push_interval_minutes < 0 ||
+    s3.dataset_push_interval_minutes > 43_200 ||
+    !Number.isInteger(s3.snapshot_push_interval_minutes) ||
+    s3.snapshot_push_interval_minutes < 0 ||
+    s3.snapshot_push_interval_minutes > 43_200
+  ) {
+    throw new TypeError("runtime.s3_sync must declare bounded runtime-only S3 settings");
+  }
+
+  if (s3.endpoint !== null) {
+    let parsed;
+    try {
+      parsed = new URL(s3.endpoint);
+    } catch {
+      throw new TypeError("runtime.s3_sync.endpoint must be an absolute HTTP(S) URL");
+    }
+    if (
+      !["http:", "https:"].includes(parsed.protocol) ||
+      parsed.username ||
+      parsed.password ||
+      parsed.search ||
+      parsed.hash
+    ) {
+      throw new TypeError(
+        "runtime.s3_sync.endpoint must be a credential-free HTTP(S) URL",
+      );
+    }
+    s3.endpoint = parsed.toString().replace(/\/$/, "");
+  }
+
+  if (s3.enabled && (!s3.endpoint || !s3.bucket)) {
+    throw new TypeError(
+      "runtime.s3_sync.enabled=true requires both endpoint (S3_ENDPOINT) and bucket (S3_BUCKET)",
+    );
+  }
+}
+
 function semanticProvidersForHash(providers) {
   if (!providers || typeof providers !== "object") return providers;
   const normalized = {};
@@ -537,6 +612,66 @@ export async function loadConfig({ configPath = process.env.RESET_CONFIG, overri
     config.runtime.web_push.vapid_subject =
       process.env.WEB_PUSH_VAPID_SUBJECT.trim();
   }
+  const s3Sync = config.runtime.s3_sync;
+  if (process.env.S3_SYNC_ENABLED !== undefined && process.env.S3_SYNC_ENABLED.trim() !== "") {
+    s3Sync.enabled = process.env.S3_SYNC_ENABLED.trim() === "true";
+  }
+  if (process.env.S3_ENDPOINT?.trim()) {
+    s3Sync.endpoint = process.env.S3_ENDPOINT.trim();
+  }
+  if (process.env.S3_REGION?.trim()) {
+    s3Sync.region = process.env.S3_REGION.trim();
+  }
+  if (process.env.S3_BUCKET?.trim()) {
+    s3Sync.bucket = process.env.S3_BUCKET.trim();
+  }
+  if (process.env.S3_PREFIX !== undefined) {
+    s3Sync.prefix = process.env.S3_PREFIX.trim();
+  }
+  if (
+    process.env.S3_FORCE_PATH_STYLE !== undefined &&
+    process.env.S3_FORCE_PATH_STYLE.trim() !== ""
+  ) {
+    s3Sync.force_path_style = process.env.S3_FORCE_PATH_STYLE.trim() === "true";
+  }
+  if (process.env.S3_CREDENTIALS_FILE?.trim()) {
+    s3Sync.credentials_file = process.env.S3_CREDENTIALS_FILE.trim();
+  }
+  if (
+    process.env.S3_REQUEST_TIMEOUT_MS !== undefined &&
+    process.env.S3_REQUEST_TIMEOUT_MS.trim() !== ""
+  ) {
+    s3Sync.request_timeout_ms = Number(process.env.S3_REQUEST_TIMEOUT_MS.trim());
+  }
+  if (
+    process.env.S3_MODEL_PULL_ENABLED !== undefined &&
+    process.env.S3_MODEL_PULL_ENABLED.trim() !== ""
+  ) {
+    s3Sync.model_pull_enabled = process.env.S3_MODEL_PULL_ENABLED.trim() === "true";
+  }
+  if (
+    process.env.S3_ALLOW_PROVISIONAL_PROMOTION !== undefined &&
+    process.env.S3_ALLOW_PROVISIONAL_PROMOTION.trim() !== ""
+  ) {
+    s3Sync.allow_provisional_promotion =
+      process.env.S3_ALLOW_PROVISIONAL_PROMOTION.trim() === "true";
+  }
+  if (
+    process.env.S3_DATASET_PUSH_INTERVAL_MINUTES !== undefined &&
+    process.env.S3_DATASET_PUSH_INTERVAL_MINUTES.trim() !== ""
+  ) {
+    s3Sync.dataset_push_interval_minutes = Number(
+      process.env.S3_DATASET_PUSH_INTERVAL_MINUTES.trim(),
+    );
+  }
+  if (
+    process.env.S3_SNAPSHOT_PUSH_INTERVAL_MINUTES !== undefined &&
+    process.env.S3_SNAPSHOT_PUSH_INTERVAL_MINUTES.trim() !== ""
+  ) {
+    s3Sync.snapshot_push_interval_minutes = Number(
+      process.env.S3_SNAPSHOT_PUSH_INTERVAL_MINUTES.trim(),
+    );
+  }
   if (process.env.X_SEARCH_GATEWAY_ENABLED !== undefined) {
     config.providers.x_search_gateway.enabled = process.env.X_SEARCH_GATEWAY_ENABLED === "true";
   }
@@ -605,6 +740,7 @@ export async function loadConfig({ configPath = process.env.RESET_CONFIG, overri
   validateFeatureSupport(config);
   validateImpactTracking(config);
   validatePublicationRuntime(config);
+  validateS3SyncRuntime(config);
   validateSchedulerInterval(config);
   validateSemanticAssistance(config);
   validateResetReview(config);

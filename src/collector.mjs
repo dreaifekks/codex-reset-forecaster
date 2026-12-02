@@ -29,6 +29,7 @@ async function main() {
       prediction_id: result.forecast?.prediction?.record_id ?? null,
       model_version: result.runtime_state?.last_model_version ?? null,
       duration_ms: result.runtime_state?.last_run_duration_ms ?? null,
+      s3_sync: result.s3_sync ?? null,
     }, null, 2));
     return;
   }
@@ -42,7 +43,8 @@ async function main() {
   console.log(
     `forecaster-collector started (data_dir=${config.runtime.data_dir}, ` +
     `interval=${config.runtime.scheduler_interval_minutes}m, ` +
-    `run_on_start=${config.runtime.run_on_start})`,
+    `run_on_start=${config.runtime.run_on_start}, ` +
+    `s3_sync=${config.runtime.s3_sync?.enabled === true ? "enabled" : "disabled"})`,
   );
 
   let shuttingDown = false;

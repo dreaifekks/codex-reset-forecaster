@@ -26,6 +26,14 @@ import {
 import { getReadiness } from "./runtime/readiness.mjs";
 import { confirmManualPlatformReset } from "./operators/manual-reset.mjs";
 import { migrateV1ToV2 } from "./operators/migrate-v1.mjs";
+import {
+  backupSnapshotToS3,
+  pullAndPublishModelFromS3,
+  pullDatasetFromS3,
+  pushDatasetToS3,
+  pushModelBundleToS3,
+  restoreSnapshotFromS3,
+} from "./storage/s3-sync.mjs";
 
 function argument(name, fallback = null) {
   const index = process.argv.indexOf(name);
@@ -58,6 +66,24 @@ Commands:
 
   batch reprocess [--apply] [--now ISO]
       Re-run canonical extraction/adjudication rules (read-only dry-run by default).
+
+  batch s3-push-dataset [--now ISO] [--min-training-days N]
+      Export training-bundle/1 (read-only) and upload <prefix>datasets/latest.tar.gz.
+
+  batch s3-pull-dataset --output DIR
+      Download and extract <prefix>datasets/latest.tar.gz into DIR (no local store needed).
+
+  batch s3-push-model --bundle DIR
+      Verify local model-bundle/1 manifest/hashes and upload <prefix>models/latest.tar.gz.
+
+  batch s3-pull-model [--force] [--force-provisional] [--skip-live-guard] [--now ISO]
+      Download <prefix>models/latest.tar.gz and activate locally via publishModelBundle.
+
+  batch s3-backup [--now ISO]
+      Pack current data directory (read-only) and upload <prefix>snapshots/state-latest.tar.gz.
+
+  batch s3-restore [--target DIR] [--force] [--now ISO]
+      Restore <prefix>snapshots/state-latest.tar.gz safely into DIR with exact cursor continuity.
 
   migrate-v1 --source DIR --target DIR [--now ISO]
       Losslessly migrate a v1 data directory into slim v2 layout (strictly read-only on source).
@@ -98,6 +124,12 @@ const knownBatchSubcommands = new Set([
   "publish-model",
   "optimize",
   "reprocess",
+  "s3-push-dataset",
+  "s3-pull-dataset",
+  "s3-push-model",
+  "s3-pull-model",
+  "s3-backup",
+  "s3-restore",
 ]);
 
 if (
@@ -123,11 +155,22 @@ const config = needsConfig
     })
   : null;
 
+const storelessBatchSubcommands = new Set([
+  "train",
+  "s3-pull-dataset",
+  "s3-push-model",
+  "s3-restore",
+]);
+
 const needsStore = command !== "migrate-v1" &&
-  !(command === "batch" && subcommand === "train");
+  !(command === "batch" && storelessBatchSubcommands.has(subcommand));
 
 const readOnlyStore = command === "status" ||
-  (command === "batch" && subcommand === "export-dataset") ||
+  (command === "batch" && (
+    subcommand === "export-dataset" ||
+    subcommand === "s3-push-dataset" ||
+    subcommand === "s3-backup"
+  )) ||
   (command === "batch" && subcommand === "reprocess" && !process.argv.includes("--apply")) ||
   (command === "batch" && subcommand === "optimize" && !process.argv.includes("--publish"));
 
@@ -171,6 +214,7 @@ try {
         collect: false,
         process: false,
         projectNotifications: true,
+        s3Sync: false,
       });
       output({
         demo_data: fixture.metadata,
@@ -304,6 +348,56 @@ try {
         apply: process.argv.includes("--apply"),
         now,
       }));
+    } else if (subcommand === "s3-push-dataset") {
+      const minDaysRaw = argument("--min-training-days");
+      output(await pushDatasetToS3(store, config, {
+        now,
+        ...(minDaysRaw ? { minimumTrainingDays: Number(minDaysRaw) } : {}),
+      }));
+    } else if (subcommand === "s3-pull-dataset") {
+      const outputDir = argument("--output");
+      if (!outputDir) {
+        throw new TypeError("batch s3-pull-dataset requires --output DIR");
+      }
+      output(await pullDatasetFromS3(config, { outputDir }));
+    } else if (subcommand === "s3-push-model") {
+      const bundleDir = argument("--bundle");
+      if (!bundleDir) {
+        throw new TypeError("batch s3-push-model requires --bundle DIR");
+      }
+      output(await pushModelBundleToS3(config, { bundleDir }));
+    } else if (subcommand === "s3-pull-model") {
+      const result = await pullAndPublishModelFromS3(store, config, {
+        force: process.argv.includes("--force"),
+        forceProvisional: process.argv.includes("--force-provisional"),
+        skipLiveGuard: process.argv.includes("--skip-live-guard"),
+        now,
+      });
+      if (!result.published) {
+        output(result);
+        process.exitCode = 1;
+      } else {
+        output({
+          ok: true,
+          published: true,
+          key: result.key,
+          etag: result.etag,
+          reason: result.reason,
+          model_version: result.model.model_version,
+          artifact_hash: result.model.artifact_hash,
+          architecture: result.model.architecture,
+          compute_backend: result.model.compute_backend,
+          validation_status: result.model.validation_status,
+        });
+      }
+    } else if (subcommand === "s3-backup") {
+      output(await backupSnapshotToS3(config.runtime.data_dir, config, { now }));
+    } else if (subcommand === "s3-restore") {
+      output(await restoreSnapshotFromS3(config, {
+        targetDir: argument("--target") ?? config.runtime.data_dir,
+        force: process.argv.includes("--force"),
+        now,
+      }));
     } else {
       printHelp();
     }
@@ -327,6 +421,7 @@ try {
       model_version: result.runtime_state?.last_model_version ?? null,
       duration_ms: result.runtime_state?.last_run_duration_ms ?? null,
       collection: result.collection,
+      s3_sync: result.s3_sync ?? null,
     });
   } else if (command === "ingest-x") {
     output(await new XProvider({

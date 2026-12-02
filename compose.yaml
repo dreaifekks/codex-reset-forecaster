@@ -89,6 +89,18 @@ services:
       RESET_RUN_ON_START: "${RESET_RUN_ON_START:-true}"
       RESET_PUBLIC_BASE_URL: "${RESET_PUBLIC_BASE_URL:-https://codexreset.dreaife.tokyo}"
       RESET_PUBLICATION_ENABLED: "${RESET_PUBLICATION_ENABLED:-false}"
+      S3_SYNC_ENABLED: "${S3_SYNC_ENABLED:-false}"
+      S3_ENDPOINT: "${S3_ENDPOINT:-}"
+      S3_REGION: "${S3_REGION:-auto}"
+      S3_BUCKET: "${S3_BUCKET:-}"
+      S3_PREFIX: "${S3_PREFIX:-}"
+      S3_FORCE_PATH_STYLE: "${S3_FORCE_PATH_STYLE:-true}"
+      S3_CREDENTIALS_FILE: "${S3_CREDENTIALS_FILE:-}"
+      S3_REQUEST_TIMEOUT_MS: "${S3_REQUEST_TIMEOUT_MS:-60000}"
+      S3_MODEL_PULL_ENABLED: "${S3_MODEL_PULL_ENABLED:-true}"
+      S3_ALLOW_PROVISIONAL_PROMOTION: "${S3_ALLOW_PROVISIONAL_PROMOTION:-true}"
+      S3_DATASET_PUSH_INTERVAL_MINUTES: "${S3_DATASET_PUSH_INTERVAL_MINUTES:-360}"
+      S3_SNAPSHOT_PUSH_INTERVAL_MINUTES: "${S3_SNAPSHOT_PUSH_INTERVAL_MINUTES:-720}"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
@@ -97,6 +109,7 @@ services:
       - "${X_BEARER_TOKEN_FILE_HOST:-/dev/null}:/run/secrets/x-bearer-token:ro"
       - "${X_SEARCH_GATEWAY_TOKEN_FILE_HOST:-/dev/null}:/run/secrets/x-search-gateway-token:ro"
       - "${RESET_SEMANTIC_ASSISTANCE_TOKEN_FILE_HOST:-/dev/null}:/run/secrets/semantic-assistance-token:ro"
+      - "${S3_CREDENTIALS_FILE_HOST:-/dev/null}:/run/secrets/s3-credentials:ro"
     healthcheck:
       interval: 30s
       timeout: 5s
