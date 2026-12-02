@@ -168,7 +168,11 @@
         "training_outcome_snapshot_refs": { "type": "array" },
         "training_outcome_snapshot_hash": { "$ref": "#/$defs/sha256Label" },
         "training_coverage_assertion_refs": { "type": "array" },
-        "training_coverage_assertion_snapshot_hash": { "$ref": "#/$defs/sha256Label" }
+        "training_coverage_assertion_snapshot_hash": { "$ref": "#/$defs/sha256Label" },
+        "evaluation_outcome_refs": { "type": "array" },
+        "evaluation_outcome_refs_hash": { "$ref": "#/$defs/sha256Label" },
+        "evaluation_coverage_assertion_refs": { "type": "array" },
+        "evaluation_coverage_assertion_refs_hash": { "$ref": "#/$defs/sha256Label" }
       }
     },
     "counts": {

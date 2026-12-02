@@ -113,18 +113,10 @@ async function readCompleteJsonlLines(filePath) {
   const lines = content.split("\n");
   let droppedTrailingBytes = 0;
   if (!hasTrailingNewline && lines.length > 0) {
+    // Treat '\n' as the atomic JSONL line commit boundary (matches repairJsonlTail).
     const tail = lines.pop();
-    if (tail && tail.trim().length > 0) {
-      if (tail.includes("\0")) {
-        droppedTrailingBytes = Buffer.byteLength(tail, "utf8");
-      } else {
-        try {
-          JSON.parse(tail);
-          lines.push(tail);
-        } catch {
-          droppedTrailingBytes = Buffer.byteLength(tail, "utf8");
-        }
-      }
+    if (tail && tail.length > 0) {
+      droppedTrailingBytes = Buffer.byteLength(tail, "utf8");
     }
   }
   const records = [];
@@ -425,14 +417,19 @@ function convertV1CalibrationSnapshot(v1Snapshot, activeModel, nowIso) {
   }
 
   const horizons = {};
-  let evaluationCutoff = v1Snapshot.generated_at ?? nowIso;
+  const cutoffsByHorizon = {};
+  const seen = new Set();
   for (const entry of v1Snapshot.profiles) {
     const h = Number(entry?.horizon_hours ?? entry?.profile?.horizon_hours);
     const profile = entry?.profile;
+    const lineageHash = profile?.lineage?.context_generation_hash;
+    const validLineageHash = typeof lineageHash === "string" &&
+      /^sha256:[a-f0-9]{64}$/.test(lineageHash);
     if (
       !Number.isInteger(h) ||
       h < 1 ||
       h > 168 ||
+      seen.has(h) ||
       !profile ||
       typeof profile !== "object" ||
       Array.isArray(profile) ||
@@ -444,6 +441,12 @@ function convertV1CalibrationSnapshot(v1Snapshot, activeModel, nowIso) {
         reason: `calibration_invalid_profile_entry:${entry?.horizon_hours ?? "unknown"}`,
       };
     }
+    if (!validLineageHash || entry?.context_generation_hash !== lineageHash) {
+      return {
+        profiles: null,
+        reason: `calibration_context_generation_hash_mismatch:${h}`,
+      };
+    }
     if (profile.model_release !== expectedRelease) {
       return {
         profiles: null,
@@ -451,8 +454,22 @@ function convertV1CalibrationSnapshot(v1Snapshot, activeModel, nowIso) {
           `calibration_model_release_mismatch:expected=${expectedRelease},found=${profile.model_release ?? "null"}`,
       };
     }
-    horizons[String(h)] = profile;
-    if (profile.evaluation_cutoff) evaluationCutoff = profile.evaluation_cutoff;
+    const horizonCutoff = profile.evaluation_cutoff ?? entry?.evaluation_cutoff ?? null;
+    if (
+      typeof horizonCutoff !== "string" ||
+      !horizonCutoff.endsWith("Z") ||
+      !Number.isFinite(Date.parse(horizonCutoff))
+    ) {
+      return {
+        profiles: null,
+        reason: `calibration_invalid_evaluation_cutoff:${h}`,
+      };
+    }
+    seen.add(h);
+    const clonedProfile = structuredClone(profile);
+    clonedProfile.evaluation_cutoff = horizonCutoff;
+    horizons[String(h)] = clonedProfile;
+    cutoffsByHorizon[String(h)] = horizonCutoff;
   }
 
   const missingHorizons = UI_NOTIFICATION_HORIZON_HOURS.filter(
@@ -465,12 +482,18 @@ function convertV1CalibrationSnapshot(v1Snapshot, activeModel, nowIso) {
     };
   }
 
+  const sortedCutoffs = Object.values(cutoffsByHorizon).sort(
+    (left, right) => Date.parse(left) - Date.parse(right),
+  );
+  const evaluationCutoff = sortedCutoffs.at(-1) ?? v1Snapshot.generated_at ?? nowIso;
+
   return {
     reason: null,
     profiles: {
       schema_version: CALIBRATION_PROFILES_SCHEMA_VERSION,
       generated_at: v1Snapshot.generated_at ?? nowIso,
       evaluation_cutoff: evaluationCutoff,
+      evaluation_cutoffs_by_horizon: cutoffsByHorizon,
       model_version: activeModel.model_version,
       artifact_hash: activeModel.artifact_hash,
       model_release: expectedRelease,

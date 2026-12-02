@@ -584,9 +584,13 @@ export async function loadConfig({ configPath = process.env.RESET_CONFIG, overri
   if (config.timezone_database_version === "system") {
     config.timezone_database_version = `tzdata-${process.versions.tz ?? "unknown"}`;
   }
-  config.providers.x.enabled = process.env.X_BEARER_TOKEN || process.env.X_BEARER_TOKEN_FILE
-    ? true
-    : Boolean(config.providers.x.enabled);
+  if (process.env.X_ENABLED !== undefined) {
+    config.providers.x.enabled = process.env.X_ENABLED === "true";
+  } else if (process.env.X_BEARER_TOKEN) {
+    config.providers.x.enabled = true;
+  } else {
+    config.providers.x.enabled = Boolean(config.providers.x.enabled);
+  }
   validateXOutcomeExhaustivenessContract(config);
   validateHistoricalMonitorCoverage(config);
   validateModelCalibrator(config);

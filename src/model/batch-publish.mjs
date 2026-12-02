@@ -17,7 +17,9 @@ import {
   OFFLINE_EVALUATION_SUMMARY_SCHEMA_VERSION,
 } from "./portable-model.mjs";
 import { assessLiveForecastPromotionGuard } from "./live-forecast-guard.mjs";
+import { verifiedCoverageAssertionRevisions } from "../pipeline/coverage.mjs";
 import { processRecords } from "../pipeline/run.mjs";
+import { assessEvaluationLineageFreshness } from "../runtime/readiness.mjs";
 
 const SAME_FOLD_REGRESSION_TOLERANCE = 1e-12;
 
@@ -31,11 +33,176 @@ function isPlainObject(value) {
   return Boolean(value && typeof value === "object" && !Array.isArray(value));
 }
 
-function foldScopeSignature(folds) {
+function foldKey(fold) {
+  if (
+    !isPlainObject(fold) ||
+    typeof fold.origin !== "string" ||
+    typeof fold.end !== "string" ||
+    !Number.isInteger(fold.evaluated_windows) ||
+    fold.evaluated_windows <= 0
+  ) {
+    return null;
+  }
+  return `${fold.origin}|${fold.end}|${fold.evaluated_windows}`;
+}
+
+function aggregateSharedFoldMetrics(folds) {
   if (!Array.isArray(folds) || folds.length === 0) return null;
-  return folds
-    .map((fold) => `${fold?.origin ?? ""}|${fold?.end ?? ""}|${fold?.evaluated_windows ?? ""}`)
-    .join(",");
+  let totalWindows = 0;
+  let brierSum = 0;
+  for (const fold of folds) {
+    const w = fold.evaluated_windows;
+    if (!Number.isInteger(w) || w <= 0 || !Number.isFinite(fold.brier_score)) {
+      return null;
+    }
+    totalWindows += w;
+    brierSum += w * fold.brier_score;
+  }
+  if (totalWindows <= 0) return null;
+
+  const hasExactBuckets = folds.every((fold) =>
+    Array.isArray(fold.calibration) && fold.calibration.length === 10
+  );
+  let ece = null;
+  if (hasExactBuckets) {
+    const counts = new Array(10).fill(0);
+    const predSums = new Array(10).fill(0);
+    const obsSums = new Array(10).fill(0);
+    let bucketTotal = 0;
+    for (const fold of folds) {
+      for (let i = 0; i < 10; i += 1) {
+        const b = fold.calibration[i];
+        const count = Number(b?.count ?? 0);
+        if (!Number.isInteger(count) || count < 0) return null;
+        if (count === 0) continue;
+        if (
+          !Number.isFinite(b.mean_prediction) ||
+          !Number.isFinite(b.observed_rate)
+        ) {
+          return null;
+        }
+        counts[i] += count;
+        predSums[i] += count * b.mean_prediction;
+        obsSums[i] += count * b.observed_rate;
+        bucketTotal += count;
+      }
+    }
+    if (bucketTotal > 0) {
+      ece = 0;
+      for (let i = 0; i < 10; i += 1) {
+        if (counts[i] === 0) continue;
+        const meanPred = predSums[i] / counts[i];
+        const obsRate = obsSums[i] / counts[i];
+        ece += (counts[i] / bucketTotal) * Math.abs(meanPred - obsRate);
+      }
+    }
+  } else if (folds.every((fold) => Number.isFinite(fold.expected_calibration_error))) {
+    let eceSum = 0;
+    for (const fold of folds) {
+      eceSum += fold.evaluated_windows * fold.expected_calibration_error;
+    }
+    ece = eceSum / totalWindows;
+  }
+  if (!Number.isFinite(ece)) return null;
+  return {
+    brier_score: brierSum / totalWindows,
+    expected_calibration_error: ece,
+    evaluated_windows: totalWindows,
+  };
+}
+
+function compareValidatedEvaluationsOnSharedFolds(previousEval, candidateEval) {
+  if (!isPlainObject(previousEval) || !Array.isArray(previousEval.folds)) {
+    return {
+      allowed: false,
+      reason: "no_shared_walk_forward_folds_for_validated_comparison",
+      shared_fold_count: 0,
+    };
+  }
+  const prevMap = new Map();
+  for (const fold of previousEval.folds) {
+    const key = foldKey(fold);
+    if (key) prevMap.set(key, fold);
+  }
+  const nextMap = new Map();
+  for (const fold of candidateEval?.folds ?? []) {
+    const key = foldKey(fold);
+    if (key) nextMap.set(key, fold);
+  }
+  const sharedKeys = [...prevMap.keys()].filter((key) => nextMap.has(key));
+  if (sharedKeys.length === 0) {
+    return {
+      allowed: false,
+      reason: "no_shared_walk_forward_folds_for_validated_comparison",
+      shared_fold_count: 0,
+    };
+  }
+
+  const identicalFoldSet =
+    sharedKeys.length === prevMap.size && sharedKeys.length === nextMap.size;
+  let prevMetrics;
+  let nextMetrics;
+  if (identicalFoldSet) {
+    prevMetrics = {
+      brier_score: previousEval.metrics?.brier_score,
+      expected_calibration_error:
+        previousEval.metrics?.expected_calibration_error,
+    };
+    nextMetrics = {
+      brier_score: candidateEval.metrics?.brier_score,
+      expected_calibration_error:
+        candidateEval.metrics?.expected_calibration_error,
+    };
+  } else {
+    prevMetrics = aggregateSharedFoldMetrics(
+      sharedKeys.map((key) => prevMap.get(key)),
+    );
+    nextMetrics = aggregateSharedFoldMetrics(
+      sharedKeys.map((key) => nextMap.get(key)),
+    );
+    if (!prevMetrics || !nextMetrics) {
+      return {
+        allowed: false,
+        reason: "shared_fold_metrics_unavailable",
+        shared_fold_count: sharedKeys.length,
+      };
+    }
+  }
+
+  if (
+    Number.isFinite(prevMetrics.brier_score) &&
+    Number.isFinite(nextMetrics.brier_score) &&
+    nextMetrics.brier_score >
+      prevMetrics.brier_score + SAME_FOLD_REGRESSION_TOLERANCE
+  ) {
+    return {
+      allowed: false,
+      reason: "challenger_regressed_brier",
+      shared_fold_count: sharedKeys.length,
+      previous_brier_score: prevMetrics.brier_score,
+      candidate_brier_score: nextMetrics.brier_score,
+    };
+  }
+  if (
+    Number.isFinite(prevMetrics.expected_calibration_error) &&
+    Number.isFinite(nextMetrics.expected_calibration_error) &&
+    nextMetrics.expected_calibration_error >
+      prevMetrics.expected_calibration_error + SAME_FOLD_REGRESSION_TOLERANCE
+  ) {
+    return {
+      allowed: false,
+      reason: "challenger_regressed_calibration",
+      shared_fold_count: sharedKeys.length,
+      previous_expected_calibration_error:
+        prevMetrics.expected_calibration_error,
+      candidate_expected_calibration_error:
+        nextMetrics.expected_calibration_error,
+    };
+  }
+  return {
+    allowed: true,
+    shared_fold_count: sharedKeys.length,
+  };
 }
 
 export function assertEvaluationSummary(evaluationSummary, model, config) {
@@ -258,6 +425,35 @@ export async function publishModelBundle(store, config, {
   const { manifest, model, evaluationSummary, calibrationProfiles } =
     await validateModelBundle(bundleDir, config);
 
+  // Verify referenced outcome & coverage assertion revisions have not been
+  // superseded or retracted in canonical storage before publishing as validated.
+  if (force !== true && model.validation_status === "validated") {
+    const [currentOutcomes, currentCoverageAssertions] = await Promise.all([
+      store.all("reset_outcome"),
+      verifiedCoverageAssertionRevisions(
+        store,
+        config.model.outcome_coverage_providers,
+        { config },
+      ),
+    ]);
+    const lineageFreshness = assessEvaluationLineageFreshness({
+      evaluationSummary,
+      model,
+      currentOutcomes,
+      currentCoverageAssertions,
+    });
+    if (!lineageFreshness.fresh) {
+      return {
+        published: false,
+        reason: "evaluation_lineage_stale",
+        reasons: lineageFreshness.reasons,
+        model_version: model.model_version,
+        artifact_hash: model.artifact_hash,
+        validation_status: model.validation_status,
+      };
+    }
+  }
+
   const allowProvisional =
     force === true ||
     forceProvisional === true ||
@@ -326,41 +522,40 @@ export async function publishModelBundle(store, config, {
       store,
       compatiblePrevious,
     );
-    const prevFoldScope = foldScopeSignature(previousEval?.folds);
-    const nextFoldScope = foldScopeSignature(evaluationSummary.folds);
-    if (prevFoldScope && nextFoldScope && prevFoldScope === nextFoldScope) {
-      const prevBrier = previousEval.metrics?.brier_score;
-      const nextBrier = evaluationSummary.metrics?.brier_score;
-      if (
-        Number.isFinite(prevBrier) &&
-        Number.isFinite(nextBrier) &&
-        nextBrier > prevBrier + SAME_FOLD_REGRESSION_TOLERANCE
-      ) {
-        return {
-          published: false,
-          reason: "challenger_regressed_brier",
-          model_version: model.model_version,
-          artifact_hash: model.artifact_hash,
-          previous_brier_score: prevBrier,
-          candidate_brier_score: nextBrier,
-        };
-      }
-      const prevEce = previousEval.metrics?.expected_calibration_error;
-      const nextEce = evaluationSummary.metrics?.expected_calibration_error;
-      if (
-        Number.isFinite(prevEce) &&
-        Number.isFinite(nextEce) &&
-        nextEce > prevEce + SAME_FOLD_REGRESSION_TOLERANCE
-      ) {
-        return {
-          published: false,
-          reason: "challenger_regressed_calibration",
-          model_version: model.model_version,
-          artifact_hash: model.artifact_hash,
-          previous_expected_calibration_error: prevEce,
-          candidate_expected_calibration_error: nextEce,
-        };
-      }
+    const comparison = compareValidatedEvaluationsOnSharedFolds(
+      previousEval,
+      evaluationSummary,
+    );
+    if (!comparison.allowed) {
+      return {
+        published: false,
+        reason: comparison.reason,
+        ...(comparison.reason === "no_shared_walk_forward_folds_for_validated_comparison"
+          ? {
+              message:
+                "Candidate validated model has no overlapping walk-forward folds with the active validated model; pass --force to override.",
+            }
+          : {}),
+        shared_fold_count: comparison.shared_fold_count,
+        model_version: model.model_version,
+        artifact_hash: model.artifact_hash,
+        active_model_version: compatiblePrevious.model_version,
+        active_artifact_hash: compatiblePrevious.artifact_hash,
+        ...(comparison.previous_brier_score !== undefined
+          ? {
+              previous_brier_score: comparison.previous_brier_score,
+              candidate_brier_score: comparison.candidate_brier_score,
+            }
+          : {}),
+        ...(comparison.previous_expected_calibration_error !== undefined
+          ? {
+              previous_expected_calibration_error:
+                comparison.previous_expected_calibration_error,
+              candidate_expected_calibration_error:
+                comparison.candidate_expected_calibration_error,
+            }
+          : {}),
+      };
     }
   }
 

@@ -436,6 +436,17 @@ export async function trainModelBundleFromDataset({
       });
     }
 
+    const foldBrier = mean(
+      foldRows.map((row) => (row.probability - row.label) ** 2),
+    );
+    const foldCalibration = calibrationBucketsFor(foldRows);
+    const foldEce = foldRows.length === 0
+      ? null
+      : foldCalibration.reduce((sum, bucket) =>
+          sum + (bucket.count === 0
+            ? 0
+            : (bucket.count / foldRows.length) *
+              Math.abs(bucket.mean_prediction - bucket.observed_rate)), 0);
     const evaluatedFold = {
       origin: fold.origin,
       end: fold.end,
@@ -453,6 +464,9 @@ export async function trainModelBundleFromDataset({
       required_anchor_count: fold.required_anchor_count,
       covered_anchor_count: fold.covered_anchor_count,
       coverage_fraction: fold.coverage_fraction,
+      brier_score: foldBrier,
+      expected_calibration_error: foldEce,
+      calibration: foldCalibration,
       evaluated_window_hash: hashLabel(foldRows),
     };
     evaluatedFolds.push(evaluatedFold);
@@ -618,6 +632,14 @@ export async function trainModelBundleFromDataset({
       fold_signature: hashLabel(evaluatedFolds),
       fold_disposition_hash: dispositionSummary.disposition_hash,
       evaluation_sample_hash: hashLabel(allRows),
+      outcome_refs:
+        manifest.lineage?.evaluation_outcome_refs ??
+        manifest.lineage?.training_outcome_snapshot_refs ??
+        [],
+      coverage_assertion_refs:
+        manifest.lineage?.evaluation_coverage_assertion_refs ??
+        manifest.lineage?.training_coverage_assertion_refs ??
+        [],
     },
     metrics,
     calibration: calibrationBuckets,

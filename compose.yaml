@@ -28,6 +28,7 @@ services:
       RESET_PUBLICATION_ENABLED: "${RESET_PUBLICATION_ENABLED:-false}"
       RESET_SEMANTIC_ASSISTANCE_ENABLED: "${RESET_SEMANTIC_ASSISTANCE_ENABLED:-false}"
       RESET_SEMANTIC_ASSISTANCE_MODEL: "${RESET_SEMANTIC_ASSISTANCE_MODEL:-deepseek-flash}"
+      X_ENABLED: "${X_ENABLED:-false}"
       X_SEARCH_GATEWAY_ENABLED: "${X_SEARCH_GATEWAY_ENABLED:-false}"
       X_SEARCH_GATEWAY_PROVIDER: "${X_SEARCH_GATEWAY_PROVIDER:-grokbuild}"
       HISTORICAL_MONITOR_ENABLED: "${HISTORICAL_MONITOR_ENABLED:-false}"
@@ -70,6 +71,7 @@ services:
       - /tmp:size=64m,mode=1777
     command: ["node", "src/collector.mjs"]
     environment:
+      X_ENABLED: "${X_ENABLED:-false}"
       X_BEARER_TOKEN_FILE: "${X_BEARER_TOKEN_FILE:-}"
       X_SEARCH_GATEWAY_ENABLED: "${X_SEARCH_GATEWAY_ENABLED:-false}"
       X_SEARCH_GATEWAY_URL: "${X_SEARCH_GATEWAY_URL:-http://host.docker.internal:8787}"

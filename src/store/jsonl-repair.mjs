@@ -178,22 +178,6 @@ export async function inspectJsonlTail(filePath) {
     const lastNewline = await lastNewlineOffset(handle, stats.size);
     const validBytes = lastNewline === -1 ? 0 : lastNewline + 1;
     const truncatedBytes = stats.size - validBytes;
-    const trailing = await readRange(handle, validBytes, truncatedBytes);
-    const trailingText = trailing.toString("utf8").trim();
-    if (trailingText.length > 0 && !trailing.includes(0x00)) {
-      try {
-        JSON.parse(trailingText);
-        return {
-          exists: true,
-          filePath,
-          size: stats.size,
-          validBytes: stats.size,
-          truncatedBytes: 0,
-        };
-      } catch {
-        // Incomplete or corrupt trailing line without newline.
-      }
-    }
     return {
       exists: true,
       filePath,

@@ -325,12 +325,23 @@ test("X provider reads a bearer token from a read-only file without exposing it 
   assert.equal(JSON.stringify(provider.config).includes("file-token"), false);
 });
 
-test("X_BEARER_TOKEN_FILE enables direct X collection without putting the token in config", {
+test("X_ENABLED with X_BEARER_TOKEN_FILE enables direct X collection without putting the token in config", {
   concurrency: false,
 }, async () => {
-  const previous = process.env.X_BEARER_TOKEN_FILE;
+  const previousEnabled = process.env.X_ENABLED;
+  const previousTokenFile = process.env.X_BEARER_TOKEN_FILE;
+  delete process.env.X_ENABLED;
   process.env.X_BEARER_TOKEN_FILE = "/run/secrets/x-bearer-token";
   try {
+    // Token file alone must not implicitly enable direct X (keeps web/collector config_hash aligned)
+    const implicitConfig = await loadConfig();
+    assert.equal(implicitConfig.providers.x.enabled, false);
+    assert.equal(
+      implicitConfig.providers.x.token_file,
+      "/run/secrets/x-bearer-token",
+    );
+
+    process.env.X_ENABLED = "true";
     const config = await loadConfig();
     assert.equal(config.providers.x.enabled, true);
     assert.equal(
@@ -339,8 +350,10 @@ test("X_BEARER_TOKEN_FILE enables direct X collection without putting the token 
     );
     assert.equal(JSON.stringify(config).includes("file-token"), false);
   } finally {
-    if (previous === undefined) delete process.env.X_BEARER_TOKEN_FILE;
-    else process.env.X_BEARER_TOKEN_FILE = previous;
+    if (previousEnabled === undefined) delete process.env.X_ENABLED;
+    else process.env.X_ENABLED = previousEnabled;
+    if (previousTokenFile === undefined) delete process.env.X_BEARER_TOKEN_FILE;
+    else process.env.X_BEARER_TOKEN_FILE = previousTokenFile;
   }
 });
 

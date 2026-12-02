@@ -36,11 +36,17 @@ import {
   publicationDeliveryKey,
 } from "../src/notifications/ledger.mjs";
 import { createPublicationProjector } from "../src/notifications/projector.mjs";
-import { collectAndProject } from "../src/pipeline/collect-and-project.mjs";
+import {
+  collectAndProject,
+  createActiveModelLoader,
+} from "../src/pipeline/collect-and-project.mjs";
+import { verifiedCoverageAssertionRevisions } from "../src/pipeline/coverage.mjs";
 import { processRecords } from "../src/pipeline/run.mjs";
 import { FixtureProvider } from "../src/providers/fixture-provider.mjs";
 import { rawObservationFromItem } from "../src/providers/raw.mjs";
+import { assessOfflineEvaluationCompatibility } from "../src/runtime/readiness.mjs";
 import { DeliveryStore } from "../src/store/delivery-store.mjs";
+import { repairJsonlTail } from "../src/store/jsonl-repair.mjs";
 import { JsonlStore } from "../src/store/jsonl-store.mjs";
 import { createPublishedReader } from "../src/store/published-reader.mjs";
 import { ForecasterClient } from "../src/telegram/client.mjs";
@@ -657,22 +663,50 @@ test("Item 10: forecast-inputs reader and writer recover cleanly when crash repa
   const stream2 = createForecastInputStream(store2, { retainedInputs: 64 });
   assert.equal(await stream2.getCursor(), 11);
 
+  // Before seq 12 arrives (tail=11 missing), after=10 triggers 409 retention_gap with cursor=11
+  await assert.rejects(
+    stream2.listAfter(10),
+    (err) => err.code === "forecast_input_cursor_reset_required" &&
+      err.reason === "retention_gap" &&
+      err.cursor === 11,
+  );
+
   // Append next forecast -> receives monotonic sequence 12 without throwing!
   const nextRes = await stream2.append(makeCandidate(12));
   assert.equal(nextRes.inserted, true);
   assert.equal(nextRes.input.sequence, 12);
 
-  // Verify forecaster-web + ForecasterClient handle the sparse gap [1..10, 12] cleanly!
+  // Verify forecaster-web + ForecasterClient return 409 retention_gap (cursor=12) across gap [1..10, 12]
+  // so Telegram Bot / Web Push silently rebaseline instead of skipping seq 11!
   const reader = createPublishedReader(dir);
   const server = http.createServer(createRequestHandler({ publishedReader: reader, config }));
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() => new Promise((resolve) => server.close(resolve)));
   const client = new ForecasterClient({ apiBase: `http://127.0.0.1:${server.address().port}` });
 
-  const pageFrom10 = await client.getForecastInputs(10, { horizonHours: [4] });
-  assert.equal(pageFrom10.inputs.length, 1);
-  assert.equal(pageFrom10.inputs[0].sequence, 12);
-  assert.equal(pageFrom10.cursor, "12");
+  const gapFrom10 = await client.getForecastInputs(10, { horizonHours: [4] });
+  assert.equal(gapFrom10.resetRequired, true);
+  assert.equal(gapFrom10.resetReason, "retention_gap");
+  assert.equal(gapFrom10.cursor, "12");
+
+  const gapFrom9 = await client.getForecastInputs(9, { horizonHours: [4] });
+  assert.equal(gapFrom9.resetRequired, true);
+  assert.equal(gapFrom9.resetReason, "retention_gap");
+  assert.equal(gapFrom9.cursor, "12");
+
+  // Caught-up cursor 12 returns 200 [], and subsequent contiguous seq 13 streams normally
+  const caughtUp12 = await client.getForecastInputs(12, { horizonHours: [4] });
+  assert.equal(caughtUp12.resetRequired, false);
+  assert.deepEqual(caughtUp12.inputs, []);
+  assert.equal(caughtUp12.cursor, "12");
+
+  const next13 = await stream2.append(makeCandidate(13));
+  assert.equal(next13.input.sequence, 13);
+  const pageFrom12 = await client.getForecastInputs(12, { horizonHours: [4] });
+  assert.equal(pageFrom12.resetRequired, false);
+  assert.equal(pageFrom12.inputs.length, 1);
+  assert.equal(pageFrom12.inputs[0].sequence, 13);
+  assert.equal(pageFrom12.cursor, "13");
 });
 
 // ---------------------------------------------------------------------------
@@ -1368,4 +1402,440 @@ test("Item 15: collector verifies coverage blobs once per round and train_extern
     modelB.training_data_hash,
     "training_data_hash must hash actual training sample features/exposures, not only counts",
   );
+});
+
+// ---------------------------------------------------------------------------
+// Round-2 Item 1: Explicit X_ENABLED keeps web & collector config_hash aligned
+// ---------------------------------------------------------------------------
+test("Round-2 Item 1: explicit X_ENABLED prevents X_BEARER_TOKEN_FILE from diverging web and collector config_hash", async () => {
+  const configPath = path.join(projectRoot, "config", "tibo-authority-live.json");
+  const inspectScript = `
+    import { loadConfig } from "./src/core/config.mjs";
+    const c = await loadConfig();
+    console.log(JSON.stringify({ x_enabled: c.providers.x.enabled, config_hash: c.config_hash }));
+  `;
+  const runInspect = async (env) => {
+    const cleanEnv = { ...process.env, RESET_CONFIG: configPath, ...env };
+    for (const [k, v] of Object.entries(env)) {
+      if (v === undefined) delete cleanEnv[k];
+    }
+    const { stdout } = await execFileAsync(
+      "node",
+      ["--input-type=module", "-e", inspectScript],
+      { cwd: projectRoot, env: cleanEnv },
+    );
+    return JSON.parse(stdout);
+  };
+
+  // Case A: X_ENABLED=true on both, X_BEARER_TOKEN_FILE only on collector
+  const [colOn, webOn] = await Promise.all([
+    runInspect({
+      X_ENABLED: "true",
+      X_BEARER_TOKEN_FILE: "/run/secrets/x-bearer-token",
+      X_BEARER_TOKEN: undefined,
+    }),
+    runInspect({
+      X_ENABLED: "true",
+      X_BEARER_TOKEN_FILE: undefined,
+      X_BEARER_TOKEN: undefined,
+    }),
+  ]);
+  assert.equal(colOn.x_enabled, true);
+  assert.equal(webOn.x_enabled, true);
+  assert.equal(colOn.config_hash, webOn.config_hash);
+
+  // Case B: X_ENABLED=false on both, even if X_BEARER_TOKEN_FILE is populated on collector
+  const [colOff, webOff] = await Promise.all([
+    runInspect({
+      X_ENABLED: "false",
+      X_BEARER_TOKEN_FILE: "/run/secrets/x-bearer-token",
+      X_BEARER_TOKEN: undefined,
+    }),
+    runInspect({
+      X_ENABLED: "false",
+      X_BEARER_TOKEN_FILE: undefined,
+      X_BEARER_TOKEN: undefined,
+    }),
+  ]);
+  assert.equal(colOff.x_enabled, false);
+  assert.equal(webOff.x_enabled, false);
+  assert.equal(colOff.config_hash, webOff.config_hash);
+});
+
+// ---------------------------------------------------------------------------
+// Round-2 Item 2: Strict '\n' commit boundary across read-only scan and writer repair
+// ---------------------------------------------------------------------------
+test("Round-2 Item 2: valid JSON without trailing newline is ignored by read-only JsonlStore identically to repairJsonlTail", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "reset-r2-nl-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const now = new Date("2026-07-22T18:00:00.000Z");
+  const store = await new JsonlStore(dir).init();
+  await new FixtureProvider({
+    items: generateDemoHistory({ now, days: 14 }),
+    name: "demo",
+    now: () => now,
+  }).collect(store);
+  const rawPath = store.recordPath("raw_observation");
+  const initialRecords = await store.all("raw_observation", { latestOnly: false });
+  assert.ok(initialRecords.length > 0);
+
+  // Append a syntactically valid JSON record WITHOUT a trailing '\n'
+  const extraValidRecord = structuredClone(initialRecords[0]);
+  extraValidRecord.record_id = "obs_uncommitted_no_newline";
+  extraValidRecord.revision = 1;
+  await fs.appendFile(rawPath, JSON.stringify(extraValidRecord), "utf8");
+
+  // Read-only store must ignore the uncommitted line without mutating disk
+  const roStore = await new JsonlStore(dir, {
+    readOnly: true,
+    logger: { warn() {}, info() {}, error() {} },
+  }).init();
+  const roRecords = await roStore.all("raw_observation", { latestOnly: false });
+  assert.equal(roRecords.length, initialRecords.length);
+  assert.equal(
+    roRecords.some((r) => r.record_id === "obs_uncommitted_no_newline"),
+    false,
+  );
+
+  // Writer tail repair truncates the exact same uncommitted line
+  const repairResult = await repairJsonlTail(rawPath, {
+    backupDir: path.join(dir, "corrupt-tails"),
+    logger: { warn() {}, info() {}, error() {} },
+  });
+  assert.equal(repairResult.repaired, true);
+  const rwStore = await new JsonlStore(dir).init();
+  const rwRecords = await rwStore.all("raw_observation", { latestOnly: false });
+  assert.equal(rwRecords.length, roRecords.length);
+
+  // published-reader also treats '\n' as the commit boundary on published/*.jsonl
+  const pubEventsPath = path.join(dir, "published", "publication-events.jsonl");
+  await fs.mkdir(path.dirname(pubEventsPath), { recursive: true });
+  await fs.writeFile(
+    pubEventsPath,
+    `${JSON.stringify({ sequence: 1, event_id: "pub_1" })}\n${JSON.stringify({ sequence: 2, event_id: "pub_2" })}`,
+    "utf8",
+  );
+  const pubReader = createPublishedReader(dir);
+  const pubEvents = await pubReader.publicationLedger.all();
+  assert.deepEqual(pubEvents.map((e) => e.sequence), [1]);
+});
+
+// ---------------------------------------------------------------------------
+// Round-2 Item 4: Single-pointer collector bundle load & strict snapshot-bound calibration fallback
+// ---------------------------------------------------------------------------
+test("Round-2 Item 4: collector pins one active-bundle pointer per load and published-reader rejects mismatched fallback calibration with 503", async (t) => {
+  const { dir, store, config, now, bundleDir } = await seedTrainedStore(t, { days: 42 });
+
+  const makeBundle = async (suffix, versionTag, sampleCount) => {
+    const dest = path.join(dir, `r2-bundle-${suffix}`);
+    await fs.cp(bundleDir, dest, { recursive: true });
+    const manifest = JSON.parse(await fs.readFile(path.join(dest, "manifest.json"), "utf8"));
+    const model = JSON.parse(await fs.readFile(path.join(dest, "model.json"), "utf8"));
+    const evalSum = JSON.parse(await fs.readFile(path.join(dest, "evaluation-summary.json"), "utf8"));
+    const cal = JSON.parse(await fs.readFile(path.join(dest, "calibration-profiles.json"), "utf8"));
+    model.model_version = `reset-model/0.3.2-${versionTag}`;
+    model.artifact_hash = computePortableModelHash(model);
+    manifest.model_version = model.model_version;
+    manifest.artifact_hash = model.artifact_hash;
+    evalSum.model.model_version = model.model_version;
+    evalSum.model.artifact_hash = model.artifact_hash;
+    cal.model_version = model.model_version;
+    cal.artifact_hash = model.artifact_hash;
+    cal.horizons["4"].sample_count = sampleCount;
+    await writeJson(path.join(dest, "manifest.json"), manifest);
+    await writeJson(path.join(dest, "model.json"), model);
+    await writeJson(path.join(dest, "evaluation-summary.json"), evalSum);
+    await writeJson(path.join(dest, "calibration-profiles.json"), cal);
+    return { dest, hash: model.artifact_hash };
+  };
+
+  const bundleA = await makeBundle("a", "bundleA000001", 101);
+  const bundleB = await makeBundle("b", "bundleB000002", 202);
+  const pubA = await publishModelBundle(store, config, { bundleDir: bundleA.dest, now, forceProvisional: true });
+  assert.equal(pubA.published, true);
+  await collectAndProject(store, config, { now, collect: false, process: false });
+
+  // Publish Bundle B without running collector yet (serving-snapshot still points to Bundle A)
+  const pubB = await publishModelBundle(store, config, { bundleDir: bundleB.dest, now, forceProvisional: true });
+  assert.equal(pubB.published, true);
+
+  // 4a. Wrap store.readActiveBundlePointer so a 2nd read would flip A -> B; verify collector reads pointer ONCE!
+  let pointerReads = 0;
+  const wrappedStore = Object.create(store);
+  wrappedStore.readActiveBundlePointer = async () => {
+    pointerReads += 1;
+    return {
+      schema_version: "active-model-bundle/1",
+      artifact_hash: pointerReads === 1 ? bundleA.hash : bundleB.hash,
+    };
+  };
+  const loader = createActiveModelLoader(wrappedStore);
+  const loaded = await loader.load();
+  assert.equal(pointerReads, 1);
+  assert.equal(loaded.fromBundle, true);
+  assert.equal(loaded.model.artifact_hash, bundleA.hash);
+  assert.equal(loaded.evaluationSummary.model.artifact_hash, bundleA.hash);
+
+  // 4b. Delete Bundle A's versioned calibration file so published-reader falls back to published/calibration-profiles.json (which holds Bundle B!).
+  // Snapshot still points to Bundle A -> published-reader MUST reject mismatched Bundle B calibration and return 503!
+  await fs.rm(path.join(dir, "models", "bundles", bundleA.hash, "calibration-profiles.json"));
+  const reader = createPublishedReader(dir);
+  const server = http.createServer(createRequestHandler({
+    publishedReader: reader,
+    config,
+    now: () => now,
+  }));
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const res = await fetch(
+    `http://127.0.0.1:${server.address().port}/api/notification-preferences/calibration?horizon_hours=4`,
+  );
+  assert.equal(res.status, 503);
+  const body = await res.json();
+  assert.equal(body.error, "notification_calibration_unavailable");
+});
+
+// ---------------------------------------------------------------------------
+// Round-2 Item 6: Outcome / coverage assertion ref staleness checks at publish & online collector
+// ---------------------------------------------------------------------------
+test("Round-2 Item 6: superseded outcomes or revoked coverage assertions invalidate offline evaluation and block validated publish without --force", async (t) => {
+  const { dir, store, config, now, bundleDir } = await seedTrainedStore(t, { days: 84 });
+
+  // Prepare a validated bundle referencing the current store's outcomes & coverage assertions
+  const valDir = path.join(dir, "bundle-validated-lineage");
+  await fs.cp(bundleDir, valDir, { recursive: true });
+  const manifest = JSON.parse(await fs.readFile(path.join(valDir, "manifest.json"), "utf8"));
+  const model = JSON.parse(await fs.readFile(path.join(valDir, "model.json"), "utf8"));
+  const evalSum = JSON.parse(await fs.readFile(path.join(valDir, "evaluation-summary.json"), "utf8"));
+  const cal = JSON.parse(await fs.readFile(path.join(valDir, "calibration-profiles.json"), "utf8"));
+  assert.ok(evalSum.provenance.outcome_refs.length > 0);
+  assert.ok(evalSum.provenance.coverage_assertion_refs.length > 0);
+  model.validation_status = "validated";
+  model.artifact_hash = computePortableModelHash(model);
+  manifest.validation_status = "validated";
+  manifest.artifact_hash = model.artifact_hash;
+  evalSum.validation_status = "validated";
+  evalSum.model.artifact_hash = model.artifact_hash;
+  evalSum.metrics.evaluated_windows = 500;
+  evalSum.metrics.evaluated_events = 10;
+  evalSum.gate.passed = true;
+  cal.artifact_hash = model.artifact_hash;
+  await writeJson(path.join(valDir, "manifest.json"), manifest);
+  await writeJson(path.join(valDir, "model.json"), model);
+  await writeJson(path.join(valDir, "evaluation-summary.json"), evalSum);
+  await writeJson(path.join(valDir, "calibration-profiles.json"), cal);
+
+  // Initially publishes cleanly and online collector sees compatible evaluation
+  const initialPub = await publishModelBundle(store, config, { bundleDir: valDir, now });
+  assert.equal(initialPub.published, true);
+  await collectAndProject(store, config, { now, collect: false, process: false });
+  const snapBefore = await createPublishedReader(dir).readServingSnapshot();
+  assert.equal(snapBefore.evaluation_result.compatibility.compatible, true);
+
+  // Supersede one referenced reset_outcome with a retraction revision (rev 2)
+  const outcomes = await store.all("reset_outcome");
+  const targetOutcomeRef = evalSum.provenance.outcome_refs[0];
+  const targetOutcome = outcomes.find((o) => o.record_id === targetOutcomeRef.record_id);
+  assert.ok(targetOutcome);
+  const retracted = {
+    ...structuredClone(targetOutcome),
+    revision: targetOutcome.revision + 1,
+    supersedes: recordRef(targetOutcome),
+    created_at: addHours(now, 0.5).toISOString(),
+    producer: producer("test-adjudicator", "1.0.0"),
+    data: {
+      ...structuredClone(targetOutcome.data),
+      status: "rejected",
+      known_at: addHours(now, 0.5).toISOString(),
+    },
+  };
+  await store.append(retracted);
+
+  // Online collector immediately marks the active offline evaluation incompatible!
+  await collectAndProject(store, config, {
+    now: addHours(now, 0.5),
+    collect: false,
+    process: false,
+  });
+  const snapAfterOutcome = await createPublishedReader(dir).readServingSnapshot();
+  assert.equal(snapAfterOutcome.evaluation_result.evaluation, null);
+  assert.ok(
+    snapAfterOutcome.evaluation_result.invalidated[0].reasons.includes(
+      "referenced_outcome_superseded",
+    ),
+  );
+
+  // Re-publishing the stale validated bundle without --force is rejected
+  const blockedByOutcome = await publishModelBundle(store, config, {
+    bundleDir: valDir,
+    now: addHours(now, 0.6),
+  });
+  assert.equal(blockedByOutcome.published, false);
+  assert.equal(blockedByOutcome.reason, "evaluation_lineage_stale");
+  assert.ok(blockedByOutcome.reasons.includes("referenced_outcome_superseded"));
+
+  // Also test revoking a referenced coverage assertion -> detected by assessOfflineEvaluationCompatibility
+  const assertions = await verifiedCoverageAssertionRevisions(
+    store,
+    config.model.outcome_coverage_providers,
+    { config },
+  );
+  const targetCovRef = evalSum.provenance.coverage_assertion_refs[0];
+  const targetCov = assertions.find((a) => a.assertion_id === targetCovRef.assertion_id);
+  assert.ok(targetCov);
+  const revokedAssertions = assertions.map((a) =>
+    a.assertion_id === targetCov.assertion_id
+      ? { ...a, revision: a.revision + 1, revoked: true }
+      : a
+  );
+  const covCompat = assessOfflineEvaluationCompatibility(evalSum, config, model, {
+    currentOutcomes: outcomes, // original un-retracted outcomes
+    currentCoverageAssertions: revokedAssertions,
+  });
+  assert.equal(covCompat.compatible, false);
+  assert.ok(covCompat.reasons.includes("referenced_coverage_assertion_superseded"));
+
+  // --force overrides staleness check when operator explicitly requests it
+  const forcedPub = await publishModelBundle(store, config, {
+    bundleDir: valDir,
+    now: addHours(now, 0.7),
+    force: true,
+  });
+  assert.equal(forcedPub.published, true);
+});
+
+// ---------------------------------------------------------------------------
+// Round-2 Item 7: Shared-fold paired comparison across rolling weeks (4 folds vs 5 folds & disjoint)
+// ---------------------------------------------------------------------------
+test("Round-2 Item 7: replacing a validated model compares Brier/ECE on shared overlapping folds across weeks and rejects disjoint folds without --force", async (t) => {
+  const { dir, store, config, now, bundleDir } = await seedTrainedStore(t, { days: 84 });
+
+  const makeFold = (weekIndex, brier, ece) => {
+    const start = new Date(Date.UTC(2026, 4, 1 + weekIndex * 7, 0, 0, 0));
+    const end = addHours(start, 168);
+    // Build a 10-bucket calibration matching the target ECE cleanly (all 168 windows in bucket 1)
+    const calibration = Array.from({ length: 10 }, (_, idx) => ({
+      lower: idx / 10,
+      upper: (idx + 1) / 10,
+      count: idx === 1 ? 168 : 0,
+      mean_prediction: idx === 1 ? 0.15 : null,
+      observed_rate: idx === 1 ? 0.15 - ece : null,
+    }));
+    return {
+      origin: start.toISOString(),
+      end: end.toISOString(),
+      training_event_count: 5,
+      training_exposure_hours: 500,
+      evaluated_windows: 168,
+      event_count: 1,
+      top_window_count: 36,
+      selected_alert_count: 36,
+      required_anchor_count: 168,
+      covered_anchor_count: 168,
+      coverage_fraction: 1,
+      brier_score: brier,
+      expected_calibration_error: ece,
+      calibration,
+      evaluated_window_hash: `sha256:${String(weekIndex).padStart(64, "0")}`,
+    };
+  };
+
+  async function buildValidatedWithFolds(suffix, versionTag, folds, overallBrier, overallEce) {
+    const dest = path.join(dir, `r2-folds-${suffix}`);
+    await fs.cp(bundleDir, dest, { recursive: true });
+    const manifest = JSON.parse(await fs.readFile(path.join(dest, "manifest.json"), "utf8"));
+    const model = JSON.parse(await fs.readFile(path.join(dest, "model.json"), "utf8"));
+    const evalSum = JSON.parse(await fs.readFile(path.join(dest, "evaluation-summary.json"), "utf8"));
+    const cal = JSON.parse(await fs.readFile(path.join(dest, "calibration-profiles.json"), "utf8"));
+    model.validation_status = "validated";
+    model.model_version = `reset-model/0.3.2-${versionTag}`;
+    model.artifact_hash = computePortableModelHash(model);
+    manifest.validation_status = "validated";
+    manifest.model_version = model.model_version;
+    manifest.artifact_hash = model.artifact_hash;
+    evalSum.validation_status = "validated";
+    evalSum.model.model_version = model.model_version;
+    evalSum.model.artifact_hash = model.artifact_hash;
+    evalSum.folds = folds;
+    evalSum.metrics.evaluated_windows = folds.reduce((s, f) => s + f.evaluated_windows, 0);
+    evalSum.metrics.evaluated_events = Math.max(2, folds.length);
+    evalSum.metrics.brier_score = overallBrier;
+    evalSum.metrics.expected_calibration_error = overallEce;
+    evalSum.gate.passed = true;
+    cal.model_version = model.model_version;
+    cal.artifact_hash = model.artifact_hash;
+    await writeJson(path.join(dest, "manifest.json"), manifest);
+    await writeJson(path.join(dest, "model.json"), model);
+    await writeJson(path.join(dest, "evaluation-summary.json"), evalSum);
+    await writeJson(path.join(dest, "calibration-profiles.json"), cal);
+    return dest;
+  }
+
+  // Publish baseline 4-fold validated model (weeks 0..3, Brier=0.06, ECE=0.03)
+  const baseline4 = await buildValidatedWithFolds(
+    "base4",
+    "foldsBase0001",
+    [0, 1, 2, 3].map((w) => makeFold(w, 0.06, 0.03)),
+    0.06,
+    0.03,
+  );
+  assert.equal((await publishModelBundle(store, config, { bundleDir: baseline4, now })).published, true);
+
+  // Candidate with 5 folds (weeks 0..4) whose OVERALL 5-fold Brier is lower (0.055) ONLY because of week 4 (0.005),
+  // while SHARED weeks 0..3 regressed from 0.06 -> 0.07 -> MUST BE REJECTED!
+  const regressedBrier5 = await buildValidatedWithFolds(
+    "reg-brier-5",
+    "foldsRegB0002",
+    [...[0, 1, 2, 3].map((w) => makeFold(w, 0.07, 0.025)), makeFold(4, 0.005, 0.01)],
+    0.055,
+    0.022,
+  );
+  const resRegBrier = await publishModelBundle(store, config, { bundleDir: regressedBrier5, now });
+  assert.equal(resRegBrier.published, false);
+  assert.equal(resRegBrier.reason, "challenger_regressed_brier");
+  assert.equal(resRegBrier.shared_fold_count, 4);
+
+  // Candidate with 5 folds whose SHARED weeks 0..3 regressed on ECE (0.03 -> 0.045) -> MUST BE REJECTED!
+  const regressedEce5 = await buildValidatedWithFolds(
+    "reg-ece-5",
+    "foldsRegE0003",
+    [...[0, 1, 2, 3].map((w) => makeFold(w, 0.055, 0.045)), makeFold(4, 0.01, 0.005)],
+    0.046,
+    0.037,
+  );
+  const resRegEce = await publishModelBundle(store, config, { bundleDir: regressedEce5, now });
+  assert.equal(resRegEce.published, false);
+  assert.equal(resRegEce.reason, "challenger_regressed_calibration");
+  assert.equal(resRegEce.shared_fold_count, 4);
+
+  // Candidate with completely disjoint folds (weeks 10..11, 0 shared folds) -> REJECTED without --force
+  const disjoint = await buildValidatedWithFolds(
+    "disjoint",
+    "foldsDisj0004",
+    [10, 11].map((w) => makeFold(w, 0.02, 0.01)),
+    0.02,
+    0.01,
+  );
+  const resDisjoint = await publishModelBundle(store, config, { bundleDir: disjoint, now });
+  assert.equal(resDisjoint.published, false);
+  assert.equal(resDisjoint.reason, "no_shared_walk_forward_folds_for_validated_comparison");
+
+  // Candidate with 5 folds (weeks 0..4) improving BOTH Brier & ECE on shared weeks 0..3 -> ACCEPTED!
+  const improved5 = await buildValidatedWithFolds(
+    "improved-5",
+    "foldsGood0005",
+    [...[0, 1, 2, 3].map((w) => makeFold(w, 0.05, 0.02)), makeFold(4, 0.055, 0.025)],
+    0.051,
+    0.021,
+  );
+  const resImproved = await publishModelBundle(store, config, { bundleDir: improved5, now });
+  assert.equal(resImproved.published, true);
+
+  // Disjoint folds succeed only when --force is explicitly set
+  const resForcedDisjoint = await publishModelBundle(store, config, {
+    bundleDir: disjoint,
+    now,
+    force: true,
+  });
+  assert.equal(resForcedDisjoint.published, true);
 });

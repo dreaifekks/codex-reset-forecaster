@@ -111,18 +111,28 @@ async function readActiveModelAndBundle(store) {
   const pointer = typeof store.readActiveBundlePointer === "function"
     ? await store.readActiveBundlePointer().catch(() => null)
     : null;
-  if (pointer?.artifact_hash && typeof store.readVersionedBundleFile === "function") {
-    const model = await store.readActiveModel();
-    const evaluationSummary = await store.readVersionedBundleFile(
-      pointer.artifact_hash,
-      "evaluation-summary.json",
-      null,
-    );
-    return {
-      model,
-      evaluationSummary,
-      fromBundle: true,
-    };
+  if (
+    pointer?.artifact_hash &&
+    typeof store.readVersionedBundleFile === "function"
+  ) {
+    const pinnedHash = pointer.artifact_hash;
+    const [model, evaluationSummary] = await Promise.all([
+      typeof store.readVersionedBundleModel === "function"
+        ? store.readVersionedBundleModel(pinnedHash)
+        : store.readVersionedBundleFile(pinnedHash, "model.json", null),
+      store.readVersionedBundleFile(
+        pinnedHash,
+        "evaluation-summary.json",
+        null,
+      ),
+    ]);
+    if (model) {
+      return {
+        model,
+        evaluationSummary,
+        fromBundle: true,
+      };
+    }
   }
   const model = await store.readActiveModel();
   return {
@@ -694,7 +704,12 @@ export async function buildRecentEvidenceProjection(
   };
 }
 
-export function buildEvaluationResultView(evaluationSummary, config, activeModel) {
+export function buildEvaluationResultView(
+  evaluationSummary,
+  config,
+  activeModel,
+  lineageContext = {},
+) {
   if (!evaluationSummary) {
     return {
       evaluation: null,
@@ -710,6 +725,7 @@ export function buildEvaluationResultView(evaluationSummary, config, activeModel
     evaluationSummary,
     config,
     activeModel,
+    lineageContext,
   );
   if (!compatibility.compatible) {
     return {
@@ -1038,6 +1054,10 @@ export async function collectAndProject(store, config, {
       evaluationSummary,
       config,
       activeModel,
+      {
+        currentOutcomes: outcomes,
+        currentCoverageAssertions: latestAssertions,
+      },
     );
     const evaluationEventViews = buildEvaluationEventViewsFromRecords({
       outcomes,

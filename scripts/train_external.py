@@ -1908,18 +1908,38 @@ def main() -> int:
                 "model_version": f"walk-forward/{args.arch}",
             })
 
+        fold_n = len(fold_rows)
+        fold_brier = None if fold_n == 0 else sum((r["probability"] - r["label"]) ** 2 for r in fold_rows) / fold_n
+        fold_cal = []
+        for i in range(10):
+            lo, hi = i / 10.0, (i + 1) / 10.0
+            sub = [r for r in fold_rows if min(9, int(math.floor(r["probability"] * 10.0))) == i]
+            fold_cal.append({
+                "lower": lo,
+                "upper": hi,
+                "count": len(sub),
+                "mean_prediction": None if not sub else sum(r["probability"] for r in sub) / len(sub),
+                "observed_rate": None if not sub else sum(r["label"] for r in sub) / len(sub),
+            })
+        fold_ece = None if fold_n == 0 else sum(
+            0.0 if b["count"] == 0 else (b["count"] / fold_n) * abs(b["mean_prediction"] - b["observed_rate"])
+            for b in fold_cal
+        )
         ev_fold = {
             "origin": fold["origin"],
             "end": fold["end"],
             "training_event_count": fold["training_event_count"],
             "training_exposure_hours": fold["training_exposure_hours"],
-            "evaluated_windows": len(fold_rows),
+            "evaluated_windows": fold_n,
             "event_count": len(fold.get("events", [])),
             "top_window_count": top_count,
             "selected_alert_count": len(alerts),
             "required_anchor_count": fold["required_anchor_count"],
             "covered_anchor_count": fold["covered_anchor_count"],
             "coverage_fraction": fold["coverage_fraction"],
+            "brier_score": fold_brier,
+            "expected_calibration_error": fold_ece,
+            "calibration": fold_cal,
             "evaluated_window_hash": hash_label(fold_rows),
         }
         evaluated_folds.append(ev_fold)
@@ -2092,6 +2112,14 @@ def main() -> int:
             "fold_signature": hash_label(evaluated_folds),
             "fold_disposition_hash": hash_label(fold_dispositions),
             "evaluation_sample_hash": hash_label(all_rows),
+            "outcome_refs": manifest.get("lineage", {}).get(
+                "evaluation_outcome_refs",
+                manifest.get("lineage", {}).get("training_outcome_snapshot_refs", []),
+            ),
+            "coverage_assertion_refs": manifest.get("lineage", {}).get(
+                "evaluation_coverage_assertion_refs",
+                manifest.get("lineage", {}).get("training_coverage_assertion_refs", []),
+            ),
         },
         "metrics": {
             "evaluated_windows": n_rows,

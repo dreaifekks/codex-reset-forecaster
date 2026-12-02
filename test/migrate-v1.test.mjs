@@ -109,27 +109,40 @@ function makeForecastInput(sequence, emittedAt) {
   };
 }
 
-function makeV1CalibrationSnapshot(now, modelRelease) {
+function makeV1CalibrationSnapshot(
+  now,
+  modelRelease,
+  { corruptGenerationHorizon = null } = {},
+) {
   return {
     schema_version: "probability-profile-snapshot/1",
     generated_at: now.toISOString(),
-    profiles: UI_NOTIFICATION_HORIZON_HOURS.map((horizonHours) => ({
-      horizon_hours: horizonHours,
-      context_generation_hash: `sha256:${"e".repeat(64)}`,
-      cached_at: now.toISOString(),
-      expires_at: addHours(now, 1).toISOString(),
-      profile: {
-        schema_version: "notification-threshold-calibration/1",
-        status: "available",
+    profiles: UI_NOTIFICATION_HORIZON_HOURS.map((horizonHours) => {
+      const genHash = `sha256:${"e".repeat(64)}`;
+      const horizonCutoff = addHours(now, -(horizonHours % 5)).toISOString();
+      return {
         horizon_hours: horizonHours,
-        model_release: modelRelease,
-        evaluation_cutoff: now.toISOString(),
-        sample_count: 100,
-        event_count: 4,
-        distribution_summary: { mean_probability: 0.12 },
-        points: [{ probability: 0.5, sample_count_above: 20, confidence_above: 0.2 }],
-      },
-    })),
+        context_generation_hash: genHash,
+        cached_at: now.toISOString(),
+        expires_at: addHours(now, 1).toISOString(),
+        profile: {
+          schema_version: "notification-threshold-calibration/1",
+          status: "available",
+          horizon_hours: horizonHours,
+          model_release: modelRelease,
+          evaluation_cutoff: horizonCutoff,
+          sample_count: 100,
+          event_count: 4,
+          distribution_summary: { mean_probability: 0.12 },
+          points: [{ probability: 0.5, sample_count_above: 20, confidence_above: 0.2 }],
+          lineage: {
+            context_generation_hash: corruptGenerationHorizon === horizonHours
+              ? `sha256:${"f".repeat(64)}`
+              : genHash,
+          },
+        },
+      };
+    }),
   };
 }
 
@@ -472,6 +485,13 @@ test("migrate-v1 handles real production v1 layout (records/, nested blob://, ba
   assert.equal(calProfiles.schema_version, CALIBRATION_PROFILES_SCHEMA_VERSION);
   assert.equal(calProfiles.model_release, modelRelease);
   assert.equal(Object.keys(calProfiles.horizons).length, 28);
+  // Each horizon preserves its own evaluation_cutoff (not overwritten by last array element)
+  for (const h of UI_NOTIFICATION_HORIZON_HOURS) {
+    const expectedCutoff = addHours(now, -(h % 5)).toISOString();
+    assert.equal(calProfiles.horizons[String(h)].evaluation_cutoff, expectedCutoff);
+    assert.equal(calProfiles.evaluation_cutoffs_by_horizon[String(h)], expectedCutoff);
+  }
+  assert.equal(calProfiles.evaluation_cutoff, now.toISOString());
 
   // 5. Delivery files migrated
   const deliveryTraffic = JSON.parse(
@@ -676,4 +696,24 @@ test("migrate-v1 rejects mid-file corrupt JSON, missing required coverage blobs,
   assert.equal(caughtUp.resetRequired, false);
   assert.deepEqual(caughtUp.inputs, []);
   assert.equal(caughtUp.cursor, "499");
+
+  // E. Mismatched per-horizon lineage.context_generation_hash skips calibration migration
+  const badHashDst = path.join(workDir, "bad-gen-hash-dst");
+  const modelRelease =
+    modelReleaseFromVersion(trained.model.model_version) ?? MODEL_VERSION_PREFIX;
+  await writeJson(
+    path.join(legacySrc, "state", "probability-profile-snapshot.json"),
+    makeV1CalibrationSnapshot(now, modelRelease, { corruptGenerationHorizon: 4 }),
+  );
+  const badHashReport = await migrateV1ToV2({
+    sourceDir: legacySrc,
+    targetDir: badHashDst,
+    config,
+    now,
+  });
+  assert.equal(badHashReport.calibration_profiles_migrated, false);
+  assert.match(
+    badHashReport.calibration_profiles_skipped_reason,
+    /calibration_context_generation_hash_mismatch:4/,
+  );
 });

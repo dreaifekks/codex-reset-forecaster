@@ -234,6 +234,16 @@ function resetError(reason, cursor) {
   return error;
 }
 
+function contiguousSuffixStart(inputs, tail) {
+  if (inputs.length === 0) return tail + 1;
+  if (inputs.at(-1).sequence !== tail) return tail + 1;
+  let index = inputs.length - 1;
+  while (index > 0 && inputs[index - 1].sequence === inputs[index].sequence - 1) {
+    index -= 1;
+  }
+  return inputs[index].sequence;
+}
+
 async function writeTextAtomic(filePath, content) {
   await fs.mkdir(path.dirname(filePath), { recursive: true });
   const tempPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
@@ -304,15 +314,8 @@ export function createForecastInputStream(store, {
       const hasTrailingNewline = raw.endsWith("\n");
       const lines = raw.split("\n");
       if (!hasTrailingNewline && lines.length > 0) {
-        const tailFragment = lines.pop();
-        if (tailFragment && tailFragment.trim().length > 0) {
-          try {
-            JSON.parse(tailFragment);
-            lines.push(tailFragment);
-          } catch {
-            // Incomplete trailing line without newline; ignore in memory.
-          }
-        }
+        // Treat '\n' as the atomic JSONL line commit boundary (matches repairJsonlTail).
+        lines.pop();
       }
       inputs = lines
         .filter((line) => line.trim().length > 0)
@@ -455,10 +458,24 @@ export function createForecastInputStream(store, {
       const outcomeRevisionGate = await resolveCurrentOutcomeRevisionGate(state);
       const tailSeq = state.next_sequence - 1;
       const floor = state.inputs[0]?.sequence ?? state.next_sequence;
+      const suffixStart = contiguousSuffixStart(state.inputs, tailSeq);
       if (numericCursor > tailSeq) throw resetError("ahead_of_tail", tailSeq);
-      if (numericCursor < floor - 1) throw resetError("retention_gap", floor - 1);
+      if (suffixStart > floor) {
+        if (numericCursor < suffixStart - 1) {
+          throw resetError("retention_gap", tailSeq);
+        }
+      } else if (numericCursor < floor - 1) {
+        throw resetError("retention_gap", floor - 1);
+      }
       const remaining = state.inputs.filter((input) => input.sequence > numericCursor);
       const inputs = remaining.slice(0, limit);
+      let expectedSeq = numericCursor + 1;
+      for (const input of inputs) {
+        if (input.sequence !== expectedSeq) {
+          throw resetError("retention_gap", tailSeq);
+        }
+        expectedSeq += 1;
+      }
       const nextCursor = inputs.at(-1)?.sequence ?? numericCursor;
       return {
         inputs: structuredClone(inputs),

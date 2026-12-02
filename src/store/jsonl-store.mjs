@@ -793,22 +793,32 @@ export class JsonlStore {
     }
   }
 
+  async readVersionedBundleModel(artifactHash, options = {}) {
+    try {
+      const bundled = await this.readVersionedBundleFile(
+        artifactHash,
+        "model.json",
+        null,
+      );
+      if (!bundled) return null;
+      return assertStoredModelArtifact(bundled);
+    } catch (error) {
+      if (options?.invalidAsNull && error.code === "INVALID_MODEL_ARTIFACT") {
+        return null;
+      }
+      throw error;
+    }
+  }
+
   async readActiveModel(options = {}) {
     const pointer = await this.readActiveBundlePointer().catch(() => null);
     if (pointer?.artifact_hash) {
-      try {
-        const bundled = await this.readVersionedBundleFile(
-          pointer.artifact_hash,
-          "model.json",
-          null,
-        );
-        if (bundled) return assertStoredModelArtifact(bundled);
-      } catch (error) {
-        if (!(options?.invalidAsNull && error.code === "INVALID_MODEL_ARTIFACT")) {
-          throw error;
-        }
-        return null;
-      }
+      const bundled = await this.readVersionedBundleModel(
+        pointer.artifact_hash,
+        options,
+      );
+      if (bundled) return bundled;
+      if (options?.invalidAsNull) return null;
     }
     return this.readModel("active-model", options);
   }

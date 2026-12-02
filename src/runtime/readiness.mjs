@@ -1,3 +1,4 @@
+import { hashLabel } from "../core/hash.mjs";
 import {
   coverageAssertions,
   normalizeCoverageIntervals,
@@ -122,10 +123,132 @@ export function assessActiveModelCompatibility(model, config) {
   }
 }
 
+export function assessEvaluationLineageFreshness({
+  evaluationSummary = null,
+  model = null,
+  currentOutcomes = null,
+  currentCoverageAssertions = null,
+} = {}) {
+  const reasons = [];
+
+  if (Array.isArray(currentOutcomes)) {
+    const latestOutcomeById = new Map();
+    for (const outcome of latestRevisions(currentOutcomes)) {
+      latestOutcomeById.set(outcome.record_id, outcome);
+    }
+    const outcomeRefs = new Map();
+    const registerOutcomeRef = (ref) => {
+      if (
+        !ref ||
+        typeof ref.record_id !== "string" ||
+        ref.record_id.length === 0 ||
+        !Number.isInteger(ref.revision) ||
+        ref.revision < 1
+      ) {
+        return;
+      }
+      const key = `${ref.record_id}@${ref.revision}`;
+      const existing = outcomeRefs.get(key);
+      if (!existing || (!existing.data_hash && ref.data_hash)) {
+        outcomeRefs.set(key, {
+          record_id: ref.record_id,
+          revision: ref.revision,
+          data_hash: ref.data_hash ?? null,
+        });
+      }
+    };
+    for (const ref of evaluationSummary?.provenance?.outcome_refs ?? []) {
+      registerOutcomeRef(ref);
+    }
+    for (const event of evaluationSummary?.events ?? []) {
+      registerOutcomeRef(event?.outcome_ref);
+    }
+    for (const ref of model?.training_outcome_snapshot_refs ?? []) {
+      registerOutcomeRef(ref);
+    }
+    for (const ref of outcomeRefs.values()) {
+      const latest = latestOutcomeById.get(ref.record_id);
+      if (!latest) {
+        reasons.push("referenced_outcome_missing");
+      } else if (latest.revision !== ref.revision) {
+        reasons.push("referenced_outcome_superseded");
+      } else if (latest.data?.status !== "confirmed") {
+        reasons.push("referenced_outcome_retracted");
+      } else if (ref.data_hash && hashLabel(latest.data) !== ref.data_hash) {
+        reasons.push("referenced_outcome_hash_mismatch");
+      }
+    }
+  }
+
+  if (Array.isArray(currentCoverageAssertions)) {
+    const latestAssertionById = new Map();
+    for (
+      const assertion of latestRevisions(
+        currentCoverageAssertions,
+        (entry) => entry.assertion_id,
+      )
+    ) {
+      latestAssertionById.set(assertion.assertion_id, assertion);
+    }
+    const coverageRefs = new Map();
+    const registerCoverageRef = (ref) => {
+      if (
+        !ref ||
+        typeof ref.assertion_id !== "string" ||
+        ref.assertion_id.length === 0 ||
+        !Number.isInteger(ref.revision) ||
+        ref.revision < 1
+      ) {
+        return;
+      }
+      const key = `${ref.assertion_id}@${ref.revision}`;
+      const existing = coverageRefs.get(key);
+      if (!existing || (!existing.data_hash && ref.data_hash)) {
+        coverageRefs.set(key, {
+          assertion_id: ref.assertion_id,
+          revision: ref.revision,
+          data_hash: ref.data_hash ?? null,
+        });
+      }
+    };
+    for (const ref of evaluationSummary?.provenance?.coverage_assertion_refs ?? []) {
+      registerCoverageRef(ref);
+    }
+    for (const ref of model?.training_coverage_assertion_refs ?? []) {
+      registerCoverageRef(ref);
+    }
+    for (const ref of coverageRefs.values()) {
+      const latest = latestAssertionById.get(ref.assertion_id);
+      if (!latest) {
+        reasons.push("referenced_coverage_assertion_missing");
+      } else if (latest.revision !== ref.revision) {
+        reasons.push("referenced_coverage_assertion_superseded");
+      } else if (
+        latest.revoked === true ||
+        latest.adequacy !== "negative_label_eligible"
+      ) {
+        reasons.push("referenced_coverage_assertion_revoked");
+      } else if (ref.data_hash && hashLabel(latest) !== ref.data_hash) {
+        reasons.push("referenced_coverage_assertion_hash_mismatch");
+      }
+    }
+  }
+
+  const uniqueReasons = [...new Set(reasons)];
+  return {
+    fresh: uniqueReasons.length === 0,
+    reasons: uniqueReasons,
+  };
+}
+
 export function assessOfflineEvaluationCompatibility(
   evaluationSummary,
   config,
   activeModel = null,
+  {
+    currentOutcomes = null,
+    currentCoverageAssertions = null,
+  } = {},
 ) {
   if (!evaluationSummary) {
     return {
@@ -166,6 +289,18 @@ export function assessOfflineEvaluationCompatibility(
     evaluationSummary.model?.artifact_hash !== activeModel.artifact_hash
   ) {
     reasons.push("active_model_artifact_mismatch");
+  }
+  if (
+    Array.isArray(currentOutcomes) ||
+    Array.isArray(currentCoverageAssertions)
+  ) {
+    const lineageFreshness = assessEvaluationLineageFreshness({
+      evaluationSummary,
+      model: activeModel,
+      currentOutcomes,
+      currentCoverageAssertions,
+    });
+    reasons.push(...lineageFreshness.reasons);
   }
   return {
     compatible: reasons.length === 0,
@@ -305,6 +440,10 @@ export async function buildCollectorReadiness(store, config, {
     resolvedEvaluation,
     config,
     activeModel,
+    {
+      currentOutcomes,
+      currentCoverageAssertions: verifiedLatestAssertions,
+    },
   );
   const walkForwardSampleGate = assessEvaluationSampleGate(
     resolvedEvaluation?.metrics ?? { evaluated_windows: 0, evaluated_events: 0 },

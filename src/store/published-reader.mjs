@@ -65,15 +65,8 @@ function parseJsonlSafe(raw) {
   const hasTrailingNewline = raw.endsWith("\n");
   const lines = raw.split("\n");
   if (!hasTrailingNewline && lines.length > 0) {
-    const tail = lines.pop();
-    if (tail && tail.trim().length > 0 && !tail.includes("\0")) {
-      try {
-        JSON.parse(tail);
-        lines.push(tail);
-      } catch {
-        // Ignore incomplete trailing line without newline until collector repairs disk.
-      }
-    }
+    // Treat '\n' as the atomic JSONL line commit boundary (matches repairJsonlTail).
+    lines.pop();
   }
   const records = [];
   for (const line of lines) {
@@ -82,6 +75,31 @@ function parseJsonlSafe(raw) {
     records.push(JSON.parse(trimmed));
   }
   return records;
+}
+
+function contiguousSuffixStart(inputs, tail) {
+  if (inputs.length === 0) return tail + 1;
+  if (inputs.at(-1).sequence !== tail) return tail + 1;
+  let index = inputs.length - 1;
+  while (index > 0 && inputs[index - 1].sequence === inputs[index].sequence - 1) {
+    index -= 1;
+  }
+  return inputs[index].sequence;
+}
+
+function calibrationMatchesSnapshot(raw, snapshot) {
+  if (!raw || typeof raw !== "object") return false;
+  if (!snapshot) return true;
+  const expectedHash = snapshot.active_model_artifact_hash ??
+    snapshot.prediction?.data?.model?.artifact_hash ??
+    null;
+  const expectedVersion = snapshot.prediction?.data?.model?.version ??
+    snapshot.evaluation_result?.evaluation?.model?.model_version ??
+    null;
+  if (!expectedHash && !expectedVersion) return false;
+  if (expectedHash && raw.artifact_hash !== expectedHash) return false;
+  if (expectedVersion && raw.model_version !== expectedVersion) return false;
+  return true;
 }
 
 function emptyOutcomeGate() {
@@ -171,9 +189,15 @@ export function createPublishedReader(dataDir) {
       null;
     if (expectedHash && /^[a-f0-9]{64}$/.test(expectedHash)) {
       const bundled = await getBundleCalibrationCache(expectedHash).read().catch(() => null);
-      if (bundled) return bundled;
+      if (bundled && calibrationMatchesSnapshot(bundled.raw, snapshot)) {
+        return bundled;
+      }
     }
-    return calibrationProfilesCache.read();
+    const fallback = await calibrationProfilesCache.read();
+    if (!fallback || !calibrationMatchesSnapshot(fallback.raw, snapshot)) {
+      return null;
+    }
+    return fallback;
   }
 
   const evaluationSummaryCache = createStatCachedFile(
@@ -348,14 +372,26 @@ export function createPublishedReader(dataDir) {
         throw new TypeError("Forecast input page limit must be from 1 through 500");
       }
       const { inputs, tail, floor, outcomeRevisionGate } = await readForecastInputState();
+      const suffixStart = contiguousSuffixStart(inputs, tail);
       if (numericCursor > tail) {
         throw forecastInputResetError("ahead_of_tail", tail);
       }
-      if (numericCursor < floor - 1) {
+      if (suffixStart > floor) {
+        if (numericCursor < suffixStart - 1) {
+          throw forecastInputResetError("retention_gap", tail);
+        }
+      } else if (numericCursor < floor - 1) {
         throw forecastInputResetError("retention_gap", floor - 1);
       }
       const remaining = inputs.filter((input) => input.sequence > numericCursor);
       const pageInputs = remaining.slice(0, limit);
+      let expectedSeq = numericCursor + 1;
+      for (const input of pageInputs) {
+        if (input.sequence !== expectedSeq) {
+          throw forecastInputResetError("retention_gap", tail);
+        }
+        expectedSeq += 1;
+      }
       const nextCursor = pageInputs.at(-1)?.sequence ?? numericCursor;
       return {
         inputs: structuredClone(pageInputs),

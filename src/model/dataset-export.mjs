@@ -690,6 +690,50 @@ export async function exportTrainingBundle(store, config, {
       left.revision - right.revision,
     );
 
+  const evaluationOutcomeRefMap = new Map(
+    trainingOutcomeSnapshotRefs.map((entry) => [
+      `${entry.record_id}@${entry.revision}`,
+      { ...entry },
+    ]),
+  );
+  for (const outcome of outcomeCandidates) {
+    const key = `${outcome.record_id}@${outcome.revision}`;
+    if (!evaluationOutcomeRefMap.has(key)) {
+      evaluationOutcomeRefMap.set(key, {
+        record_id: outcome.record_id,
+        revision: outcome.revision,
+        data_hash: hashLabel(outcome.data),
+      });
+    }
+  }
+  const evaluationOutcomeRefs = [...evaluationOutcomeRefMap.values()].sort(
+    (left, right) =>
+      left.record_id.localeCompare(right.record_id) ||
+      left.revision - right.revision,
+  );
+
+  const evaluationCoverageRefMap = new Map(
+    trainingCoverageAssertionRefs.map((entry) => [
+      `${entry.assertion_id}@${entry.revision}`,
+      { ...entry },
+    ]),
+  );
+  for (const assertion of evaluationCoverageAssertions) {
+    const key = `${assertion.assertion_id}@${assertion.revision}`;
+    if (!evaluationCoverageRefMap.has(key)) {
+      evaluationCoverageRefMap.set(key, {
+        assertion_id: assertion.assertion_id,
+        revision: assertion.revision,
+        data_hash: hashLabel(assertion),
+      });
+    }
+  }
+  const evaluationCoverageAssertionRefs = [...evaluationCoverageRefMap.values()].sort(
+    (left, right) =>
+      left.assertion_id.localeCompare(right.assertion_id) ||
+      left.revision - right.revision,
+  );
+
   const trainDatasetDoc = {
     schema_version: TRAINING_DATASET_SCHEMA_VERSION,
     training_cutoff: toUtcIso(trainingCutoff),
@@ -791,6 +835,11 @@ export async function exportTrainingBundle(store, config, {
       training_coverage_assertion_refs: trainingCoverageAssertionRefs,
       training_coverage_assertion_snapshot_hash:
         hashLabel(trainingCoverageAssertionRefs),
+      evaluation_outcome_refs: evaluationOutcomeRefs,
+      evaluation_outcome_refs_hash: hashLabel(evaluationOutcomeRefs),
+      evaluation_coverage_assertion_refs: evaluationCoverageAssertionRefs,
+      evaluation_coverage_assertion_refs_hash:
+        hashLabel(evaluationCoverageAssertionRefs),
     },
     counts: {
       negative_examples: negativeExamples.length,
