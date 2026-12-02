@@ -128,6 +128,9 @@ export function startScheduler({
         if (currentS3Sync === task) {
           currentS3Sync = null;
         }
+        if (!running) {
+          store.clearRecordCaches?.();
+        }
       }
     })();
     currentS3Sync = task;
@@ -285,6 +288,9 @@ export function startScheduler({
       await writeHeartbeat();
       if (localSucceeded) {
         triggerBackgroundS3Sync();
+      }
+      if (!currentS3Sync) {
+        store.clearRecordCaches?.();
       }
     }
   }

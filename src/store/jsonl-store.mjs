@@ -59,6 +59,8 @@ export class JsonlStore {
   #appendChain = Promise.resolve();
   #recordsCache = new Map();
   #recordLoadPromises = new Map();
+  #latestRecordsCache = new Map();
+  #latestRecordLoadPromises = new Map();
   #targetedRecordsCache = new Map();
   #latestTargetedRecordsCache = new Map();
   #negativeRefScanSizes = new Map();
@@ -313,6 +315,67 @@ export class JsonlStore {
     }
   }
 
+  async #loadLatestRecordsMap(type) {
+    let latest = this.#latestRecordsCache.get(type);
+    if (latest) return latest;
+    const fullyLoaded = this.#recordsCache.get(type);
+    if (fullyLoaded) {
+      latest = new Map();
+      for (const record of fullyLoaded) {
+        const previous = latest.get(record.record_id);
+        if (!previous || record.revision > previous.revision) {
+          latest.set(record.record_id, record);
+        }
+      }
+      this.#latestRecordsCache.set(type, latest);
+      return latest;
+    }
+    let loading = this.#latestRecordLoadPromises.get(type);
+    if (!loading) {
+      loading = (async () => {
+        const filePath = this.recordPath(type);
+        const opened = await this.#openReadStreamRange(filePath);
+        const map = new Map();
+        if (!opened || opened.empty) {
+          this.#latestRecordsCache.set(type, map);
+          return map;
+        }
+        const input = opened.stream;
+        const lines = createInterface({ input, crlfDelay: Infinity });
+        let lineNumber = 0;
+        try {
+          for await (const line of lines) {
+            lineNumber += 1;
+            if (!line) continue;
+            let record;
+            try {
+              record = JSON.parse(line);
+            } catch (error) {
+              throw new Error(`${type}.jsonl:${lineNumber}: ${error.message}`);
+            }
+            const previous = map.get(record.record_id);
+            if (!previous || record.revision > previous.revision) {
+              map.set(record.record_id, record);
+            }
+          }
+        } finally {
+          lines.close();
+          input.destroy();
+        }
+        this.#latestRecordsCache.set(type, map);
+        return map;
+      })();
+      this.#latestRecordLoadPromises.set(type, loading);
+    }
+    try {
+      return await loading;
+    } finally {
+      if (this.#latestRecordLoadPromises.get(type) === loading) {
+        this.#latestRecordLoadPromises.delete(type);
+      }
+    }
+  }
+
   async #loadRecords(type) {
     let records = this.#recordsCache.get(type);
     if (records) return records;
@@ -324,9 +387,13 @@ export class JsonlStore {
         if (!opened || opened.empty) {
           const empty = [];
           this.#recordsCache.set(type, empty);
+          if (!this.#latestRecordsCache.has(type)) {
+            this.#latestRecordsCache.set(type, new Map());
+          }
           return empty;
         }
         const loaded = [];
+        const latest = new Map();
         const input = opened.stream;
         const lines = createInterface({ input, crlfDelay: Infinity });
         let lineNumber = 0;
@@ -334,10 +401,16 @@ export class JsonlStore {
           for await (const line of lines) {
             lineNumber += 1;
             if (!line) continue;
+            let record;
             try {
-              loaded.push(JSON.parse(line));
+              record = JSON.parse(line);
             } catch (error) {
               throw new Error(`${type}.jsonl:${lineNumber}: ${error.message}`);
+            }
+            loaded.push(record);
+            const previous = latest.get(record.record_id);
+            if (!previous || record.revision > previous.revision) {
+              latest.set(record.record_id, record);
             }
           }
         } finally {
@@ -345,6 +418,7 @@ export class JsonlStore {
           input.destroy();
         }
         this.#recordsCache.set(type, loaded);
+        this.#latestRecordsCache.set(type, latest);
         return loaded;
       })();
       this.#recordLoadPromises.set(type, loading);
@@ -359,17 +433,29 @@ export class JsonlStore {
     }
   }
 
-  async all(type, { latestOnly = true } = {}) {
-    const records = await this.#loadRecords(type);
-    if (!latestOnly) return [...records];
-    const latest = new Map();
-    for (const record of records) {
-      const previous = latest.get(record.record_id);
-      if (!previous || record.revision > previous.revision) {
-        latest.set(record.record_id, record);
-      }
+  clearRecordCaches() {
+    if (
+      this.#recordLoadPromises.size > 0 ||
+      this.#latestRecordLoadPromises.size > 0 ||
+      this.#scanChains.size > 0
+    ) {
+      return false;
     }
-    return [...latest.values()];
+    this.#recordsCache.clear();
+    this.#latestRecordsCache.clear();
+    this.#targetedRecordsCache.clear();
+    this.#latestTargetedRecordsCache.clear();
+    this.#negativeRefScanSizes.clear();
+    return true;
+  }
+
+  async all(type, { latestOnly = true } = {}) {
+    if (latestOnly) {
+      const latest = await this.#loadLatestRecordsMap(type);
+      return [...latest.values()];
+    }
+    const records = await this.#loadRecords(type);
+    return [...records];
   }
 
   async allByRefs(type, refs) {
@@ -448,8 +534,14 @@ export class JsonlStore {
     }
     const operation = async () => this.#withTypeScan(type, async () => {
       const existingLatest = new Map();
+      const latestLoaded = this.#latestRecordsCache.get(type);
       const fullyLoaded = this.#recordsCache.get(type);
-      if (fullyLoaded) {
+      if (latestLoaded) {
+        for (const id of ids) {
+          const record = latestLoaded.get(id);
+          if (record) existingLatest.set(id, record);
+        }
+      } else if (fullyLoaded) {
         for (const record of fullyLoaded) {
           if (!ids.has(record.record_id)) continue;
           const previous = existingLatest.get(record.record_id);
@@ -491,6 +583,9 @@ export class JsonlStore {
           "utf8",
         );
         if (fullyLoaded) fullyLoaded.push(...additions);
+        if (latestLoaded) {
+          for (const record of additions) latestLoaded.set(record.record_id, record);
+        }
         for (const record of additions) this.#cacheTargetedRecord(type, record);
       }
       if (!fullyLoaded) {
@@ -519,41 +614,63 @@ export class JsonlStore {
     this.#assertWritable("append");
     const operation = async () => {
       assertCanonicalRecord(record);
-      if (!CANONICAL_RECORD_TYPES.includes(record.record_type)) {
-        throw new TypeError(`Unsupported canonical record type: ${record.record_type}`);
+      const type = record.record_type;
+      if (!CANONICAL_RECORD_TYPES.includes(type)) {
+        throw new TypeError(`Unsupported canonical record type: ${type}`);
       }
-      const existing = await this.#loadRecords(record.record_type);
-      const exact = existing.find(
-        (item) => item.record_id === record.record_id && item.revision === record.revision,
-      );
-      if (exact) {
-        if (JSON.stringify(exact) !== JSON.stringify(record)) {
-          throw new Error(`Conflicting immutable revision ${record.record_id}@${record.revision}`);
+      const latestMap = await this.#loadLatestRecordsMap(type);
+      const currentLatest = latestMap.get(record.record_id) ?? null;
+      if (currentLatest) {
+        if (record.revision <= currentLatest.revision) {
+          let exact = null;
+          if (record.revision === currentLatest.revision) {
+            exact = currentLatest;
+          } else {
+            const fullyLoaded = this.#recordsCache.get(type);
+            if (fullyLoaded) {
+              exact = fullyLoaded.find(
+                (item) => item.record_id === record.record_id && item.revision === record.revision,
+              ) ?? null;
+            } else {
+              await this.#withTypeScan(type, async () => {
+                await this.#scanFile(type, (item) => {
+                  if (item.record_id === record.record_id && item.revision === record.revision) {
+                    exact = item;
+                  }
+                });
+              });
+            }
+          }
+          if (exact) {
+            if (JSON.stringify(exact) !== JSON.stringify(record)) {
+              throw new Error(`Conflicting immutable revision ${record.record_id}@${record.revision}`);
+            }
+            return { inserted: false, record: exact };
+          }
+          if (record.revision === 1) {
+            throw new Error(`Record ${record.record_id} already exists`);
+          }
+          throw new Error(`Revision ${record.record_id}@${record.revision} is not consecutive`);
         }
-        return { inserted: false, record: exact };
-      }
-      const revisions = existing
-        .filter((item) => item.record_id === record.record_id)
-        .sort((a, b) => a.revision - b.revision);
-      if (record.revision === 1 && revisions.length > 0) {
-        throw new Error(`Record ${record.record_id} already exists`);
-      }
-      if (record.revision > 1) {
-        const previous = revisions.at(-1);
-        if (!previous || previous.revision !== record.revision - 1) {
+        if (record.revision !== currentLatest.revision + 1) {
           throw new Error(`Revision ${record.record_id}@${record.revision} is not consecutive`);
         }
         const supersedes = record.supersedes;
         if (
-          supersedes?.record_id !== previous.record_id ||
-          supersedes?.revision !== previous.revision
+          supersedes?.record_id !== currentLatest.record_id ||
+          supersedes?.revision !== currentLatest.revision
         ) {
           throw new Error(`Revision ${record.record_id}@${record.revision} must supersede the exact prior revision`);
         }
+      } else if (record.revision > 1) {
+        throw new Error(`Revision ${record.record_id}@${record.revision} is not consecutive`);
       }
       await fs.mkdir(this.recordsDir, { recursive: true });
-      await fs.appendFile(this.recordPath(record.record_type), `${JSON.stringify(record)}\n`, "utf8");
-      existing.push(record);
+      await fs.appendFile(this.recordPath(type), `${JSON.stringify(record)}\n`, "utf8");
+      latestMap.set(record.record_id, record);
+      const fullyLoaded = this.#recordsCache.get(type);
+      if (fullyLoaded) fullyLoaded.push(record);
+      this.#cacheTargetedRecord(type, record);
       return { inserted: true, record };
     };
     this.#appendChain = this.#appendChain.then(operation, operation);

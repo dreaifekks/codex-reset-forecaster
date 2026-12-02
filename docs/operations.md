@@ -1476,18 +1476,20 @@ starts immediately at HTTP `200`.
 
 ```bash
 # 1. Stop the old v1 stack cleanly so source files are quiescent
-# 2. Create the new v2 Docker volume
+# 2. Create the new v2 Docker volume and initialize ownership for UID/GID 1000
 docker volume create codex-reset-forecaster-data-v2
+docker run --rm -u 0:0 -v codex-reset-forecaster-data-v2:/v2 node:22-alpine chown 1000:1000 /v2
 
-# 3. Run the lossless migration (source mounted read-only!)
-docker compose run --rm --no-deps \
+# 3. Run the lossless migration (source mounted read-only; 2g limit for large v1 logs)
+RESET_COLLECTOR_MEMORY_LIMIT=2g docker compose run --rm --no-deps \
+  -e NODE_OPTIONS=--max-old-space-size=1536 \
   -v codex-reset-forecaster-data-v1:/v1:ro \
   -v codex-reset-forecaster-data-v2:/v2 \
-  forecaster-web \
+  forecaster-collector \
   node src/cli.mjs migrate-v1 --source /v1 --target /v2
 
 # 4. Update .env RESET_DATA_VOLUME=codex-reset-forecaster-data-v2 and start v2
-docker compose -f compose.yaml -f compose.cloudflare.yaml up --build -d
+docker compose -f compose.yaml -f compose.cloudflare.yaml up --build -d --remove-orphans
 ```
 
 Because `publication-events.jsonl`, `state/publication-projection.json`, and
