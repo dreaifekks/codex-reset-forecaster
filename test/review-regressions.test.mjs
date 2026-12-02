@@ -2026,3 +2026,232 @@ test("tzdata cross-environment stability: default/system resolves to utc, RESET_
   const res = await fetch(`http://127.0.0.1:${server.address().port}/api/forecast/current`);
   assert.equal(res.status, 200);
 });
+
+// ---------------------------------------------------------------------------
+// Walk-forward fold label_fingerprint parity (Node <-> Python) & label-revision publishing
+// ---------------------------------------------------------------------------
+test("walk-forward fold label_fingerprint matches across Node and Python and handles same-week label revisions cleanly", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "reset-fold-label-fp-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const now = new Date("2026-07-22T18:00:00.000Z");
+  const config = await loadConfig({
+    overrides: {
+      runtime: {
+        data_dir: dir,
+        provisional_bootstrap: { enabled: true, minimum_outcomes: 3 },
+      },
+      model: {
+        max_iterations: 450,
+        minimum_outcomes: 3,
+        minimum_live_evaluation_windows: 168,
+        minimum_live_evaluation_events: 1,
+        outcome_coverage_providers: ["demo"],
+      },
+    },
+  });
+  const store = await new JsonlStore(dir).init();
+  await new FixtureProvider({
+    items: generateDemoHistory({ now, days: 42 }),
+    name: "demo",
+    now: () => now,
+  }).collect(store);
+  await processRecords(store, config, { now });
+
+  const dsDir = path.join(dir, "ds");
+  const nodeOut = path.join(dir, "node-bundle");
+  const pyOut = path.join(dir, "py-bundle");
+  await exportTrainingBundle(store, config, { outputDir: dsDir, now });
+  await trainModelBundleFromDataset({ datasetDir: dsDir, outputDir: nodeOut, now });
+  await execFileAsync("python3", [
+    path.join(projectRoot, "scripts", "train_external.py"),
+    "--dataset",
+    dsDir,
+    "--output",
+    pyOut,
+    "--arch",
+    "linear",
+    "--backend",
+    "stdlib",
+  ]);
+
+  const wfDoc = JSON.parse(await fs.readFile(path.join(dsDir, "walk_forward_folds.json"), "utf8"));
+  const nodeEval = JSON.parse(await fs.readFile(path.join(nodeOut, "evaluation-summary.json"), "utf8"));
+  const pyEval = JSON.parse(await fs.readFile(path.join(pyOut, "evaluation-summary.json"), "utf8"));
+  assert.ok(nodeEval.folds.length >= 2);
+  assert.equal(nodeEval.folds.length, pyEval.folds.length);
+  for (let i = 0; i < nodeEval.folds.length; i += 1) {
+    assert.match(nodeEval.folds[i].label_fingerprint, /^sha256:[a-f0-9]{64}$/);
+    assert.equal(nodeEval.folds[i].label_fingerprint, wfDoc.folds[i].label_fingerprint);
+    assert.equal(
+      nodeEval.folds[i].label_fingerprint,
+      pyEval.folds[i].label_fingerprint,
+      `Node and Python must emit identical label_fingerprint for fold ${i}`,
+    );
+  }
+
+  const baseManifest = JSON.parse(await fs.readFile(path.join(nodeOut, "manifest.json"), "utf8"));
+  const baseModel = JSON.parse(await fs.readFile(path.join(nodeOut, "model.json"), "utf8"));
+  const baseEval = JSON.parse(await fs.readFile(path.join(nodeOut, "evaluation-summary.json"), "utf8"));
+  const baseCal = JSON.parse(await fs.readFile(path.join(nodeOut, "calibration-profiles.json"), "utf8"));
+
+  function makeFoldWithFp(weekIdx, brier, ece, fpSuffix = "v1") {
+    const startMs = Date.parse("2026-06-01T00:00:00.000Z") + weekIdx * 168 * 3_600_000;
+    const endMs = startMs + 168 * 3_600_000;
+    const buckets = Array.from({ length: 10 }, (_, idx) => ({
+      lower: idx / 10,
+      upper: (idx + 1) / 10,
+      count: idx === 0 ? 168 : 0,
+      mean_prediction: idx === 0 ? ece : null,
+      observed_rate: idx === 0 ? 0 : null,
+    }));
+    return {
+      origin: new Date(startMs).toISOString(),
+      end: new Date(endMs).toISOString(),
+      label_fingerprint: hashLabel({ weekIdx, fpSuffix }),
+      evaluated_windows: 168,
+      event_count: 1,
+      brier_score: brier,
+      expected_calibration_error: ece,
+      calibration: buckets,
+    };
+  }
+
+  async function buildValidated(tag, versionSuffix, folds, overallBrier, overallEce, outcomeRefsOverride = null) {
+    const dest = path.join(dir, `bundle-${tag}`);
+    await fs.mkdir(dest, { recursive: true });
+    const model = structuredClone(baseModel);
+    const manifest = structuredClone(baseManifest);
+    const evalSum = structuredClone(baseEval);
+    const cal = structuredClone(baseCal);
+    model.model_version = `reset-model/0.3.2-${versionSuffix}`;
+    model.validation_status = "validated";
+    if (outcomeRefsOverride !== null) {
+      model.training_outcome_snapshot_refs = outcomeRefsOverride;
+      model.training_outcome_snapshot_hash = hashLabel(outcomeRefsOverride);
+    }
+    model.artifact_hash = computePortableModelHash(model);
+    manifest.model_version = model.model_version;
+    manifest.artifact_hash = model.artifact_hash;
+    manifest.validation_status = "validated";
+    evalSum.validation_status = "validated";
+    evalSum.model.model_version = model.model_version;
+    evalSum.model.artifact_hash = model.artifact_hash;
+    evalSum.folds = folds;
+    evalSum.metrics.evaluated_windows = folds.length * 168;
+    evalSum.metrics.evaluated_events = folds.length;
+    evalSum.metrics.brier_score = overallBrier;
+    evalSum.metrics.expected_calibration_error = overallEce;
+    evalSum.gate.passed = true;
+    if (outcomeRefsOverride !== null) {
+      evalSum.provenance.outcome_refs = outcomeRefsOverride;
+      const byId = new Map(outcomeRefsOverride.map((ref) => [ref.record_id, ref]));
+      for (const ev of evalSum.events ?? []) {
+        if (ev?.outcome_ref && byId.has(ev.outcome_ref.record_id)) {
+          ev.outcome_ref = { ...byId.get(ev.outcome_ref.record_id) };
+        }
+      }
+    }
+    cal.model_version = model.model_version;
+    cal.artifact_hash = model.artifact_hash;
+    await writeJson(path.join(dest, "manifest.json"), manifest);
+    await writeJson(path.join(dest, "model.json"), model);
+    await writeJson(path.join(dest, "evaluation-summary.json"), evalSum);
+    await writeJson(path.join(dest, "calibration-profiles.json"), cal);
+    return dest;
+  }
+
+  const activeBundle = await buildValidated(
+    "active",
+    "fpBase0001",
+    [0, 1, 2, 3].map((w) => makeFoldWithFp(w, 0.06, 0.03, "v1")),
+    0.06,
+    0.03,
+  );
+  assert.equal((await publishModelBundle(store, config, { bundleDir: activeBundle, now })).published, true);
+
+  // Case A: Week 2 has a revised label_fingerprint (and higher Brier 0.25 on that revised week),
+  // while unchanged weeks 0, 1, 3 improve (0.055 / 0.025) -> MUST BE ACCEPTED!
+  const partialRevised = await buildValidated(
+    "partial-rev",
+    "fpPart0002",
+    [
+      makeFoldWithFp(0, 0.055, 0.025, "v1"),
+      makeFoldWithFp(1, 0.055, 0.025, "v1"),
+      makeFoldWithFp(2, 0.25, 0.08, "v2-revised-outcome"),
+      makeFoldWithFp(3, 0.055, 0.025, "v1"),
+    ],
+    0.10375,
+    0.03875,
+  );
+  const resPartial = await publishModelBundle(store, config, { bundleDir: partialRevised, now });
+  assert.equal(resPartial.published, true);
+
+  // Case B: Week 2 revised again, but unchanged weeks 0, 1, 3 REGRESS (0.055 -> 0.08) -> MUST BE REJECTED!
+  const regressedUnchanged = await buildValidated(
+    "reg-unchanged",
+    "fpReg00003",
+    [
+      makeFoldWithFp(0, 0.08, 0.02, "v1"),
+      makeFoldWithFp(1, 0.08, 0.02, "v1"),
+      makeFoldWithFp(2, 0.01, 0.005, "v3-revised"),
+      makeFoldWithFp(3, 0.08, 0.02, "v1"),
+    ],
+    0.0625,
+    0.01625,
+  );
+  const resRegUnchanged = await publishModelBundle(store, config, {
+    bundleDir: regressedUnchanged,
+    now,
+  });
+  assert.equal(resRegUnchanged.published, false);
+  assert.equal(resRegUnchanged.reason, "challenger_regressed_brier");
+  assert.equal(resRegUnchanged.shared_fold_count, 3);
+
+  // Case C: ALL overlapping weeks have changed label_fingerprint WITHOUT any outcome revision -> REJECTED!
+  const allChangedNoOutcomeRev = await buildValidated(
+    "all-changed-no-rev",
+    "fpNoRev004",
+    [0, 1, 2, 3].map((w) => makeFoldWithFp(w, 0.05, 0.02, "bogus-v99")),
+    0.05,
+    0.02,
+  );
+  const resNoRev = await publishModelBundle(store, config, {
+    bundleDir: allChangedNoOutcomeRev,
+    now,
+  });
+  assert.equal(resNoRev.published, false);
+  assert.equal(resNoRev.reason, "overlapping_fold_label_mismatch_without_outcome_revision");
+
+  // Case D: After a real canonical reset_outcome revision, ALL overlapping weeks have revised label_fingerprint
+  // and candidate references the new outcome revision -> ACCEPTED without --force!
+  const currentOutcomes = await store.all("reset_outcome");
+  const targetOutcome = currentOutcomes[0];
+  const revisedOutcome = {
+    ...structuredClone(targetOutcome),
+    revision: targetOutcome.revision + 1,
+    supersedes: { record_id: targetOutcome.record_id, revision: targetOutcome.revision },
+    data: {
+      ...structuredClone(targetOutcome.data),
+      known_at: addHours(new Date(targetOutcome.data.known_at), 0.1).toISOString(),
+    },
+  };
+  await store.append(revisedOutcome);
+  const updatedOutcomeRefs = (await store.all("reset_outcome")).map((o) => ({
+    record_id: o.record_id,
+    revision: o.revision,
+    data_hash: hashLabel(o.data),
+  }));
+  const allRevisedAfterOutcome = await buildValidated(
+    "all-rev-after-outcome",
+    "fpOutRev05",
+    [0, 1, 2, 3].map((w) => makeFoldWithFp(w, 0.07, 0.035, "after-outcome-rev2")),
+    0.07,
+    0.035,
+    updatedOutcomeRefs,
+  );
+  const resAllRevised = await publishModelBundle(store, config, {
+    bundleDir: allRevisedAfterOutcome,
+    now,
+  });
+  assert.equal(resAllRevised.published, true);
+});

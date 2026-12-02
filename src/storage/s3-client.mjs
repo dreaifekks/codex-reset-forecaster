@@ -34,6 +34,32 @@ export function encodeRfc3986(value) {
   );
 }
 
+export function normalizeAndValidateS3Prefix(prefix) {
+  if (prefix === null || prefix === undefined) return "";
+  if (typeof prefix !== "string") {
+    throw new S3Error("S3 prefix must be a string", { code: "S3_PREFIX_INVALID" });
+  }
+  const trimmed = prefix.trim();
+  if (!trimmed) return "";
+  if (trimmed.includes("\\") || trimmed.includes("\0")) {
+    throw new S3Error(`Invalid S3 prefix (contains '\\' or NUL): ${prefix}`, {
+      code: "S3_PREFIX_INVALID",
+    });
+  }
+  const stripped = trimmed.replace(/^\/+/, "").replace(/\/+$/, "");
+  if (!stripped) return "";
+  const segments = stripped.split("/");
+  for (const seg of segments) {
+    if (seg === "" || seg === "." || seg === "..") {
+      throw new S3Error(
+        `Invalid S3 prefix (disallowed path segment '${seg}'): ${prefix}`,
+        { code: "S3_PREFIX_INVALID" },
+      );
+    }
+  }
+  return `${segments.join("/")}/`;
+}
+
 export function canonicalUriPath(pathname) {
   const raw = String(pathname || "/");
   const prefixed = raw.startsWith("/") ? raw : `/${raw}`;
@@ -278,9 +304,21 @@ export function buildS3ObjectUrl({
       code: "S3_CONFIG_INVALID",
     });
   }
-  const cleanKey = String(key ?? "").replace(/^\/+/, "");
+  const rawKey = String(key ?? "");
+  if (rawKey.includes("\\") || rawKey.includes("\0")) {
+    throw new S3Error(`S3 object key contains disallowed character: ${rawKey}`, {
+      code: "S3_KEY_INVALID",
+    });
+  }
+  const cleanKey = rawKey.replace(/^\/+/, "");
   if (!cleanKey) {
     throw new S3Error("S3 object key must be non-empty", {
+      code: "S3_KEY_INVALID",
+    });
+  }
+  const keySegments = cleanKey.split("/");
+  if (keySegments.some((segment) => segment === "" || segment === "." || segment === "..")) {
+    throw new S3Error(`S3 object key contains disallowed path segment: ${rawKey}`, {
       code: "S3_KEY_INVALID",
     });
   }

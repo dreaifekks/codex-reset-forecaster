@@ -657,6 +657,16 @@ export class TelegramBotRuntime {
       await this.stateStore.baselineEvents(result.cursor);
       return { baseline: true, events: result.events.length, jobs: 0 };
     }
+    if (result.resetRequired === true) {
+      await this.stateStore.baselineEvents(result.cursor);
+      return {
+        baseline: true,
+        reset: true,
+        resetReason: result.resetReason ?? "ahead_of_tail",
+        events: 0,
+        jobs: 0,
+      };
+    }
     const jobCount = await this.stateStore.commitEvents({
       cursor: result.cursor,
       buildJobs: (currentState) => {

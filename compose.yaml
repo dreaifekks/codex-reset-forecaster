@@ -101,10 +101,14 @@ services:
       S3_ALLOW_PROVISIONAL_PROMOTION: "${S3_ALLOW_PROVISIONAL_PROMOTION:-true}"
       S3_DATASET_PUSH_INTERVAL_MINUTES: "${S3_DATASET_PUSH_INTERVAL_MINUTES:-360}"
       S3_SNAPSHOT_PUSH_INTERVAL_MINUTES: "${S3_SNAPSHOT_PUSH_INTERVAL_MINUTES:-720}"
+      S3_BOT_ZH_DATA_DIR: "${S3_BOT_ZH_DATA_DIR:-/bot-data-zh}"
+      S3_BOT_EN_DATA_DIR: "${S3_BOT_EN_DATA_DIR:-/bot-data-en}"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
       - reset-forecaster-data:/data
+      - reset-forecaster-bot-data:/bot-data-zh:ro
+      - reset-forecaster-bot-en-data:/bot-data-en:ro
       - ./config:/app/config:ro
       - "${X_BEARER_TOKEN_FILE_HOST:-/dev/null}:/run/secrets/x-bearer-token:ro"
       - "${X_SEARCH_GATEWAY_TOKEN_FILE_HOST:-/dev/null}:/run/secrets/x-search-gateway-token:ro"

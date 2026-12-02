@@ -10,8 +10,15 @@ import {
   MODEL_BUNDLE_SCHEMA_VERSION,
 } from "../model/portable-model.mjs";
 import { JsonlStore } from "../store/jsonl-store.mjs";
-import { createS3Client, S3Error } from "./s3-client.mjs";
 import {
+  createS3Client,
+  normalizeAndValidateS3Prefix,
+  S3Error,
+} from "./s3-client.mjs";
+import {
+  createTarGzPacker,
+  DEFAULT_MAX_FILES,
+  DEFAULT_MAX_TOTAL_BYTES,
   extractTarGzToDirectory,
   packDirectoryToTarGz,
   sanitizeArchiveEntryPath,
@@ -20,22 +27,49 @@ import {
 export const S3_SYNC_STATE_NAME = "s3-sync";
 export const S3_SYNC_STATE_SCHEMA_VERSION = "s3-sync-state/1";
 
+/**
+ * Fixed top-level read order during hot backups:
+ * 1. state/ (cursors and projection metadata) FIRST
+ * 2. delivery/, models/, canonical/, blobs/
+ * 3. (optional bots/zh-CN/, bots/en/ read before published/)
+ * 4. published/ (append-only publication-events.jsonl & forecast-inputs.jsonl) LAST
+ *
+ * This guarantees archived log sequences are always >= archived cursor metadata
+ * even if the collector appends new events mid-backup.
+ */
 export const SNAPSHOT_ROOT_DIRS = Object.freeze([
+  "state",
+  "delivery",
+  "models",
   "canonical",
   "blobs",
-  "models",
   "published",
-  "delivery",
-  "state",
 ]);
 
 const SNAPSHOT_ROOT_SET = new Set(SNAPSHOT_ROOT_DIRS);
 const SNAPSHOT_REQUIRED_ANY_DIRS = ["canonical", "published", "state"];
+const BOT_ARCHIVE_ROOT = "bots";
+
+const TRANSIENT_MODEL_REJECTION_REASONS = new Set([
+  "live_forecast_promotion_guard_blocked",
+]);
+
+const LOCAL_TRANSIENT_FS_ERROR_CODES = new Set([
+  "ENOSPC",
+  "EDQUOT",
+  "EACCES",
+  "EPERM",
+  "EROFS",
+  "EMFILE",
+  "ENFILE",
+  "EBUSY",
+  "EAGAIN",
+  "EIO",
+  "ENOMEM",
+]);
 
 export function normalizeS3Prefix(prefix) {
-  if (typeof prefix !== "string") return "";
-  const cleaned = prefix.trim().replace(/^\/+/, "").replace(/\/+$/, "");
-  return cleaned ? `${cleaned}/` : "";
+  return normalizeAndValidateS3Prefix(prefix);
 }
 
 export function s3ObjectKeys(prefix = "") {
@@ -53,6 +87,14 @@ export function isTempFileName(name) {
     name.includes(".tmp.") ||
     name.endsWith(".tmp") ||
     name.startsWith(".s3-restore-")
+  );
+}
+
+function isLocalTransientFsError(error) {
+  return Boolean(
+    error &&
+    typeof error.code === "string" &&
+    LOCAL_TRANSIENT_FS_ERROR_CODES.has(error.code),
   );
 }
 
@@ -164,6 +206,42 @@ function snapshotFilter(relPath, entry) {
   return SNAPSHOT_ROOT_SET.has(topSegment);
 }
 
+function snapshotBeforePublishedFilter(relPath, entry) {
+  if (!snapshotFilter(relPath, entry)) return false;
+  const topSegment = relPath.split("/")[0];
+  return topSegment !== "published";
+}
+
+function snapshotPublishedOnlyFilter(relPath, entry) {
+  if (!snapshotFilter(relPath, entry)) return false;
+  const topSegment = relPath.split("/")[0];
+  return topSegment === "published";
+}
+
+function nonTempFilter(_relPath, entry) {
+  return !isTempFileName(entry.name);
+}
+
+async function directoryHasRegularFiles(dirPath) {
+  let entries;
+  try {
+    entries = await fs.readdir(dirPath, { withFileTypes: true });
+  } catch (error) {
+    if (error.code === "ENOENT" || error.code === "ENOTDIR") return false;
+    throw error;
+  }
+  for (const entry of entries) {
+    if (isTempFileName(entry.name)) continue;
+    if (entry.isFile()) return true;
+    if (entry.isDirectory()) {
+      if (await directoryHasRegularFiles(path.join(dirPath, entry.name))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 export async function validateLocalModelBundleBasic(bundleDir) {
   if (!bundleDir || typeof bundleDir !== "string") {
     throw new TypeError("validateLocalModelBundleBasic requires bundleDir");
@@ -269,7 +347,7 @@ export async function pushDatasetToS3(
       ...(minimumTrainingDays !== undefined ? { minimumTrainingDays } : {}),
     });
     const archive = await packDirectoryToTarGz(workDir, {
-      filter: (_rel, entry) => !isTempFileName(entry.name),
+      filter: nonTempFilter,
     });
     const putResult = await s3.putObject(keys.dataset, archive, {
       contentType: "application/gzip",
@@ -361,7 +439,7 @@ export async function pushModelBundleToS3(
   const s3 = client ?? createS3ClientFromConfig(config, clientOptions);
   const keys = s3ObjectKeys(config?.runtime?.s3_sync?.prefix ?? "");
   const archive = await packDirectoryToTarGz(validated.bundleDir, {
-    filter: (_rel, entry) => !isTempFileName(entry.name),
+    filter: nonTempFilter,
   });
   const putResult = await s3.putObject(keys.model, archive, {
     contentType: "application/gzip",
@@ -442,11 +520,34 @@ async function extractAndPublishDownloadedModel(
     skipLiveGuard = false,
     respectProvisionalSetting = false,
     now = new Date(),
+    extractFn = extractTarGzToDirectory,
+    publishFn = publishModelBundle,
+    assessPromotionGuard = undefined,
+    mkdtempFn = fs.mkdtemp,
   },
 ) {
-  const workDir = await fs.mkdtemp(path.join(os.tmpdir(), "reset-s3-model-pull-"));
+  let workDir;
   try {
-    await extractTarGzToDirectory(downloaded.body, workDir);
+    workDir = await mkdtempFn(path.join(os.tmpdir(), "reset-s3-model-pull-"));
+  } catch (error) {
+    const wrapped = new Error(`Failed to create temp dir for model pull: ${error.message}`, {
+      cause: error,
+    });
+    wrapped.code = error.code ?? "LOCAL_TMP_ERROR";
+    wrapped.localTransient = true;
+    throw wrapped;
+  }
+
+  try {
+    try {
+      await extractFn(downloaded.body, workDir);
+    } catch (error) {
+      if (isLocalTransientFsError(error)) {
+        error.localTransient = true;
+      }
+      throw error;
+    }
+
     let effectiveConfig = config;
     let effectiveForceProvisional = forceProvisional;
     if (respectProvisionalSetting) {
@@ -468,13 +569,24 @@ async function extractAndPublishDownloadedModel(
         };
       }
     }
-    const publishResult = await publishModelBundle(store, effectiveConfig, {
-      bundleDir: workDir,
-      force,
-      forceProvisional: effectiveForceProvisional,
-      skipLiveGuard,
-      now,
-    });
+
+    let publishResult;
+    try {
+      publishResult = await publishFn(store, effectiveConfig, {
+        bundleDir: workDir,
+        force,
+        forceProvisional: effectiveForceProvisional,
+        skipLiveGuard,
+        now,
+        ...(assessPromotionGuard ? { assessPromotionGuard } : {}),
+      });
+    } catch (error) {
+      if (isLocalTransientFsError(error)) {
+        error.localTransient = true;
+      }
+      throw error;
+    }
+
     return {
       key,
       etag: downloaded.etag,
@@ -482,7 +594,7 @@ async function extractAndPublishDownloadedModel(
       ...publishResult,
     };
   } finally {
-    await fs.rm(workDir, { recursive: true, force: true });
+    await fs.rm(workDir, { recursive: true, force: true }).catch(() => {});
   }
 }
 
@@ -491,6 +603,10 @@ export async function backupSnapshotToS3(
   config,
   {
     now = new Date(),
+    botZhDir = config?.runtime?.s3_sync?.bot_zh_data_dir ?? null,
+    botEnDir = config?.runtime?.s3_sync?.bot_en_data_dir ?? null,
+    maxFiles = DEFAULT_MAX_FILES,
+    maxTotalBytes = DEFAULT_MAX_TOTAL_BYTES,
     client = null,
     clientOptions = {},
   } = {},
@@ -500,15 +616,90 @@ export async function backupSnapshotToS3(
     throw new TypeError("Invalid backup timestamp");
   }
   const absDataDir = path.resolve(dataDir);
+
+  // Pre-backup recoverability check: source must exist and contain at least one
+  // required core runtime directory so an empty/wrong path can never overwrite
+  // the last good snapshot in S3.
+  let topEntries;
+  try {
+    const stats = await fs.stat(absDataDir);
+    if (!stats.isDirectory()) {
+      throw new Error(`Backup source is not a directory: ${absDataDir}`);
+    }
+    topEntries = await fs.readdir(absDataDir, { withFileTypes: true });
+  } catch (error) {
+    throw new Error(
+      `Refusing to back up unreadable or missing data directory (${absDataDir}): ${error.message}`,
+      { cause: error },
+    );
+  }
+  const presentCoreDirs = new Set(
+    topEntries
+      .filter((entry) => entry.isDirectory() && SNAPSHOT_ROOT_SET.has(entry.name))
+      .map((entry) => entry.name),
+  );
+  if (!SNAPSHOT_REQUIRED_ANY_DIRS.some((dir) => presentCoreDirs.has(dir))) {
+    throw new Error(
+      `Refusing to upload unrecoverable snapshot from ${absDataDir}: ` +
+      `missing required core directories (expected at least one of ${SNAPSHOT_REQUIRED_ANY_DIRS.join(", ")})`,
+    );
+  }
+
   const s3 = client ?? createS3ClientFromConfig(config, clientOptions);
   const keys = s3ObjectKeys(config?.runtime?.s3_sync?.prefix ?? "");
-  const archive = await packDirectoryToTarGz(absDataDir, {
-    filter: snapshotFilter,
+
+  // Stream into gzip in fixed hot-backup order:
+  //   1. state/, delivery/, models/, canonical/, blobs/
+  //   2. optional bots/zh-CN/ and bots/en/ (before published/ so published logs >= bot cursors)
+  //   3. published/ LAST (append-only logs >= state/ & bots/ cursors)
+  const packer = createTarGzPacker({
+    maxFiles,
+    maxTotalBytes,
   });
-  const putResult = await s3.putObject(keys.snapshot, archive, {
+  const botsBackedUp = [];
+  let packed;
+  try {
+    await packer.addDirectory(absDataDir, {
+      filter: snapshotBeforePublishedFilter,
+      topLevelOrder: SNAPSHOT_ROOT_DIRS,
+    });
+
+    for (const [localeKey, rawBotDir] of [
+      ["zh-CN", botZhDir],
+      ["en", botEnDir],
+    ]) {
+      if (typeof rawBotDir !== "string" || rawBotDir.trim().length === 0) continue;
+      const absBotDir = path.resolve(rawBotDir.trim());
+      if (!(await directoryHasRegularFiles(absBotDir))) continue;
+      await packer.addDirectory(absBotDir, {
+        archivePrefix: `${BOT_ARCHIVE_ROOT}/${localeKey}`,
+        filter: nonTempFilter,
+      });
+      botsBackedUp.push(localeKey);
+    }
+
+    await packer.addDirectory(absDataDir, {
+      filter: snapshotPublishedOnlyFilter,
+      topLevelOrder: SNAPSHOT_ROOT_DIRS,
+    });
+
+    packed = await packer.finish();
+  } catch (error) {
+    packer.abort();
+    throw error;
+  }
+
+  if (packed.files === 0) {
+    throw new Error(
+      `Refusing to upload empty snapshot from ${absDataDir}: zero packable runtime files found`,
+    );
+  }
+
+  const putResult = await s3.putObject(keys.snapshot, packed.buffer, {
     contentType: "application/gzip",
     metadata: {
       "backed-up-at": backupTime.toISOString(),
+      "file-count": String(packed.files),
     },
   });
   return {
@@ -516,6 +707,9 @@ export async function backupSnapshotToS3(
     key: keys.snapshot,
     etag: putResult.etag,
     size: putResult.size,
+    files: packed.files,
+    uncompressed_bytes: packed.uncompressedBytes,
+    bots_backed_up: botsBackedUp,
     data_dir: absDataDir,
     backed_up_at: backupTime.toISOString(),
   };
@@ -531,26 +725,27 @@ async function copyDirectoryContents(srcDir, dstDir) {
       await copyDirectoryContents(srcPath, dstPath);
     } else if (entry.isFile()) {
       const stats = await fs.stat(srcPath);
-      await fs.copyFile(srcPath, dstPath);
-      await fs.chmod(dstPath, (stats.mode & 0o666) | 0o600).catch(() => {});
+      const tmpDst = `${dstPath}.${process.pid}.${Date.now()}.tmp`;
+      const mode = (stats.mode & 0o666) | 0o600;
+      await fs.copyFile(srcPath, tmpDst);
+      await fs.chmod(tmpDst, mode).catch(() => {});
+      await fs.rename(tmpDst, dstPath);
     }
   }
 }
 
-async function createSameFsStagingDir(absTarget) {
-  const parentDir = path.dirname(absTarget);
-  try {
-    await fs.mkdir(parentDir, { recursive: true });
-    const dir = await fs.mkdtemp(path.join(parentDir, ".s3-restore-staging-"));
-    return { stagingDir: dir, insideTarget: false };
-  } catch (error) {
-    if (!["EACCES", "EROFS", "EPERM"].includes(error.code)) {
-      throw error;
-    }
-    await fs.mkdir(absTarget, { recursive: true });
+async function createSameFsStagingDir(absTarget, targetExisted) {
+  // When the target directory already exists (e.g. a Docker volume mountpoint
+  // like /data), ALWAYS stage inside absTarget so staging and target are
+  // guaranteed to share st_dev and rename() can never fail with EXDEV.
+  if (targetExisted) {
     const dir = await fs.mkdtemp(path.join(absTarget, ".s3-restore-staging-"));
     return { stagingDir: dir, insideTarget: true };
   }
+  const parentDir = path.dirname(absTarget);
+  await fs.mkdir(parentDir, { recursive: true });
+  const dir = await fs.mkdtemp(path.join(parentDir, ".s3-restore-staging-"));
+  return { stagingDir: dir, insideTarget: false };
 }
 
 async function moveStagedIntoTarget({
@@ -558,25 +753,22 @@ async function moveStagedIntoTarget({
   insideTarget,
   absTarget,
   targetExisted,
-  targetWasEmpty,
 }) {
+  // Strip bots/ from stagingDir before moving core runtime dirs into absTarget
+  // so /data stays clean (bot dirs are restored to their dedicated volumes).
+  await fs.rm(path.join(stagingDir, BOT_ARCHIVE_ROOT), { recursive: true, force: true });
+
   if (!targetExisted && !insideTarget) {
     await fs.rename(stagingDir, absTarget);
     return { renamedRoot: true };
   }
-  if (targetExisted && targetWasEmpty && !insideTarget) {
-    try {
-      await fs.rmdir(absTarget);
-      await fs.rename(stagingDir, absTarget);
-      return { renamedRoot: true };
-    } catch {
-      // Mountpoint or non-removable empty dir; fall through to entry-level swap.
-    }
-  }
 
   await fs.mkdir(absTarget, { recursive: true });
+  // Always create rollback dir inside absTarget when insideTarget is true so
+  // every rename stays on the exact same mountpoint (zero EXDEV).
+  const rollbackParent = insideTarget ? absTarget : path.dirname(absTarget);
   const rollbackDir = await fs.mkdtemp(
-    path.join(insideTarget ? absTarget : path.dirname(absTarget), ".s3-restore-rollback-"),
+    path.join(rollbackParent, ".s3-restore-rollback-"),
   );
   const stagingBase = path.basename(stagingDir);
   const rollbackBase = path.basename(rollbackDir);
@@ -597,7 +789,6 @@ async function moveStagedIntoTarget({
     await fs.rm(rollbackDir, { recursive: true, force: true });
     return { renamedRoot: false };
   } catch (error) {
-    // Roll back partially moved files so the target directory is never left half-written.
     for (const name of movedStaged) {
       await fs.rm(path.join(absTarget, name), { recursive: true, force: true }).catch(() => {});
     }
@@ -617,12 +808,36 @@ async function readJsonSafe(filePath, fallback = null) {
   }
 }
 
+async function assertBotTargetWritable(rawBotDir, localeKey, force) {
+  if (typeof rawBotDir !== "string" || rawBotDir.trim().length === 0) return null;
+  const absBotDir = path.resolve(rawBotDir.trim());
+  try {
+    const stats = await fs.stat(absBotDir);
+    if (!stats.isDirectory()) {
+      throw new Error(`Bot (${localeKey}) restore target is not a directory: ${absBotDir}`);
+    }
+    const entries = (await fs.readdir(absBotDir)).filter((name) => !isTempFileName(name));
+    if (entries.length > 0 && !force) {
+      throw new Error(
+        `Bot (${localeKey}) restore target directory is not empty: ${absBotDir}. Pass --force to overwrite.`,
+      );
+    }
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
+  return absBotDir;
+}
+
 export async function restoreSnapshotFromS3(
   config,
   {
     targetDir = null,
+    botZhDir = config?.runtime?.s3_sync?.bot_zh_data_dir ?? null,
+    botEnDir = config?.runtime?.s3_sync?.bot_en_data_dir ?? null,
     force = false,
     now = new Date(),
+    maxFiles = DEFAULT_MAX_FILES,
+    maxTotalBytes = DEFAULT_MAX_TOTAL_BYTES,
     client = null,
     clientOptions = {},
     logger = console,
@@ -635,7 +850,6 @@ export async function restoreSnapshotFromS3(
   const absTarget = path.resolve(targetDir ?? config.runtime.data_dir);
 
   let targetExisted = false;
-  let targetWasEmpty = true;
   try {
     const stats = await fs.stat(absTarget);
     if (!stats.isDirectory()) {
@@ -643,8 +857,7 @@ export async function restoreSnapshotFromS3(
     }
     targetExisted = true;
     const entries = await fs.readdir(absTarget);
-    targetWasEmpty = entries.length === 0;
-    if (!targetWasEmpty && !force) {
+    if (entries.length > 0 && !force) {
       throw new Error(
         `Restore target directory is not empty: ${absTarget}. Pass --force to overwrite.`,
       );
@@ -653,18 +866,32 @@ export async function restoreSnapshotFromS3(
     if (error.code !== "ENOENT") throw error;
   }
 
+  const resolvedBotTargets = new Map();
+  for (const [localeKey, rawBotDir] of [
+    ["zh-CN", botZhDir],
+    ["en", botEnDir],
+  ]) {
+    const checked = await assertBotTargetWritable(rawBotDir, localeKey, force);
+    if (checked) resolvedBotTargets.set(localeKey, checked);
+  }
+
   const s3 = client ?? createS3ClientFromConfig(config, clientOptions);
   const keys = s3ObjectKeys(config?.runtime?.s3_sync?.prefix ?? "");
   const downloaded = await s3.getObject(keys.snapshot);
 
   const { stagingDir: createdStaging, insideTarget } =
-    await createSameFsStagingDir(absTarget);
+    await createSameFsStagingDir(absTarget, targetExisted);
   let stagingDir = createdStaging;
   try {
-    const extracted = await extractTarGzToDirectory(downloaded.body, stagingDir);
+    const extracted = await extractTarGzToDirectory(downloaded.body, stagingDir, {
+      maxFiles,
+      maxTotalBytes,
+    });
     const topEntries = await fs.readdir(stagingDir, { withFileTypes: true });
     const presentDirs = new Set(
-      topEntries.filter((entry) => entry.isDirectory()).map((entry) => entry.name),
+      topEntries
+        .filter((entry) => entry.isDirectory() && SNAPSHOT_ROOT_SET.has(entry.name))
+        .map((entry) => entry.name),
     );
     const hasCoreDir = SNAPSHOT_REQUIRED_ANY_DIRS.some((dir) => presentDirs.has(dir));
     if (!hasCoreDir) {
@@ -673,12 +900,22 @@ export async function restoreSnapshotFromS3(
       );
     }
 
+    // Restore optional Bot state directories atomically onto their target volumes
+    // (copy+atomic rename avoids cross-volume EXDEV between /data and /bot-data*).
+    const botsRestored = [];
+    for (const [localeKey, absBotTarget] of resolvedBotTargets.entries()) {
+      const stagedBotDir = path.join(stagingDir, BOT_ARCHIVE_ROOT, localeKey);
+      if (!(await directoryHasRegularFiles(stagedBotDir))) continue;
+      await fs.mkdir(absBotTarget, { recursive: true, mode: 0o700 });
+      await copyDirectoryContents(stagedBotDir, absBotTarget);
+      botsRestored.push(localeKey);
+    }
+
     const { renamedRoot } = await moveStagedIntoTarget({
       stagingDir,
       insideTarget,
       absTarget,
       targetExisted,
-      targetWasEmpty,
     });
     if (renamedRoot) {
       stagingDir = null;
@@ -715,6 +952,7 @@ export async function restoreSnapshotFromS3(
       target_dir: absTarget,
       extracted_files: extracted.files,
       restored_directories: [...presentDirs].sort(),
+      bots_restored: botsRestored,
       offline_projected: offlineProjected,
       serving_snapshot_present: Boolean(finalSnapshot),
       serving_ready: finalSnapshot?.readiness?.serving_ready ?? false,
@@ -730,12 +968,16 @@ export async function restoreSnapshotFromS3(
 }
 
 /**
- * Collector pre-inference hook: checks HEAD <prefix>models/latest.tar.gz.
- * Never throws; transient errors leave ETag unprocessed for next retry, while
- * non-transient bad bundles or gate rejections record the ETag to prevent
- * re-download loops every 10 minutes.
+ * Collector S3 model pull hook: checks HEAD <prefix>models/latest.tar.gz.
+ * Never throws:
+ * - Network/5xx/truncation download errors leave ETag unprocessed for retry.
+ * - Local transient FS errors (ENOSPC/EACCES/etc.) and live-window-dependent
+ *   live_forecast_promotion_guard rejections leave ETag unprocessed for retry.
+ * - Permanent candidate-content errors (corrupt archive, missing/invalid JSON,
+ *   schema/hash/contract mismatch, static gate rejections) record
+ *   last_processed_model_etag so the collector does not re-download in a loop.
  */
-export async function syncS3ModelBeforeInference(
+export async function syncS3ModelPull(
   store,
   config,
   {
@@ -743,6 +985,10 @@ export async function syncS3ModelBeforeInference(
     client = null,
     clientOptions = {},
     logger = console,
+    extractFn = extractTarGzToDirectory,
+    publishFn = publishModelBundle,
+    assessPromotionGuard = undefined,
+    mkdtempFn = fs.mkdtemp,
   } = {},
 ) {
   const s3Config = config?.runtime?.s3_sync;
@@ -784,7 +1030,10 @@ export async function syncS3ModelBeforeInference(
   }
 
   if (head.etag && head.etag === state.last_processed_model_etag) {
-    if (state.last_error?.stage === "model_pull" && state.last_model_pull_status === "published") {
+    if (
+      state.last_error?.stage === "model_pull" &&
+      state.last_model_pull_status === "published"
+    ) {
       state.last_error = null;
     }
     await writeSyncState(store, state, nowIso).catch(() => {});
@@ -796,8 +1045,6 @@ export async function syncS3ModelBeforeInference(
     };
   }
 
-  // Step 2: Download full object body. Transient network / HTTP / truncation
-  // failures MUST NOT mark last_processed_model_etag so the next round retries.
   let downloaded;
   try {
     downloaded = await s3.getObject(keys.model);
@@ -817,9 +1064,6 @@ export async function syncS3ModelBeforeInference(
   const effectiveEtag = downloaded.etag ?? head.etag ?? null;
   state.last_model_pull_at = nowIso;
 
-  // Step 3: Complete object received. Extract, validate, and publish.
-  // Any corrupt archive, schema violation, or gate rejection marks the ETag
-  // processed so we never re-download the same rejected artifact in a loop.
   try {
     const result = await extractAndPublishDownloadedModel(store, config, downloaded, {
       key: keys.model,
@@ -828,11 +1072,15 @@ export async function syncS3ModelBeforeInference(
       skipLiveGuard: false,
       respectProvisionalSetting: true,
       now: at,
+      extractFn,
+      publishFn,
+      assessPromotionGuard,
+      mkdtempFn,
     });
-    if (effectiveEtag) {
-      state.last_processed_model_etag = effectiveEtag;
-    }
     if (result.published) {
+      if (effectiveEtag) {
+        state.last_processed_model_etag = effectiveEtag;
+      }
       state.last_model_pull_status = "published";
       state.last_model_pull_reason = result.reason ?? "published";
       state.last_published_model_version = result.model?.model_version ?? null;
@@ -856,46 +1104,57 @@ export async function syncS3ModelBeforeInference(
       };
     }
 
-    state.last_model_pull_status = "rejected";
-    state.last_model_pull_reason = result.reason ?? "promotion_gate_rejected";
+    const rejectReason = result.reason ?? "promotion_gate_rejected";
+    const isTransientRejection = TRANSIENT_MODEL_REJECTION_REASONS.has(rejectReason);
+    if (!isTransientRejection && effectiveEtag) {
+      state.last_processed_model_etag = effectiveEtag;
+    }
+    state.last_model_pull_status = isTransientRejection ? "deferred" : "rejected";
+    state.last_model_pull_reason = rejectReason;
     state.last_error = {
       at: nowIso,
       stage: "model_pull",
-      code: "MODEL_REJECTED",
+      code: isTransientRejection ? "MODEL_DEFERRED" : "MODEL_REJECTED",
       status: null,
-      message: `Model bundle rejected by publishModelBundle: ${state.last_model_pull_reason}`,
+      message: `Model bundle ${isTransientRejection ? "temporarily blocked" : "rejected"} by publishModelBundle: ${rejectReason}`,
     };
     logger?.warn?.(
-      `[s3-sync] Rejected model from ${keys.model} (etag=${effectiveEtag}): ${state.last_model_pull_reason}`,
+      `[s3-sync] ${isTransientRejection ? "Temporarily deferred" : "Rejected"} model from ` +
+      `${keys.model} (etag=${effectiveEtag}): ${rejectReason}`,
     );
     await writeSyncState(store, state, nowIso).catch(() => {});
     return {
       enabled: true,
-      status: "rejected",
+      status: isTransientRejection ? "deferred" : "rejected",
       key: keys.model,
       etag: effectiveEtag,
-      reason: state.last_model_pull_reason,
+      reason: rejectReason,
     };
   } catch (error) {
-    if (effectiveEtag) {
+    const isLocalTransient =
+      error?.localTransient === true || isLocalTransientFsError(error);
+    if (!isLocalTransient && effectiveEtag) {
       state.last_processed_model_etag = effectiveEtag;
     }
-    state.last_model_pull_status = "invalid_bundle";
+    state.last_model_pull_status = isLocalTransient ? "local_error" : "invalid_bundle";
     state.last_model_pull_reason = error.message;
     state.last_error = errorSummary("model_pull", error, nowIso);
     logger?.warn?.(
-      `[s3-sync] Invalid model archive at ${keys.model} (etag=${effectiveEtag}): ${error.message}`,
+      `[s3-sync] ${isLocalTransient ? "Local I/O failure while staging" : "Invalid model archive at"} ` +
+      `${keys.model} (etag=${effectiveEtag}): ${error.message}`,
     );
     await writeSyncState(store, state, nowIso).catch(() => {});
     return {
       enabled: true,
-      status: "invalid_bundle",
+      status: isLocalTransient ? "local_error" : "invalid_bundle",
       key: keys.model,
       etag: effectiveEtag,
       error: error.message,
     };
   }
 }
+
+export { syncS3ModelPull as syncS3ModelBeforeInference };
 
 function intervalElapsed(lastIso, intervalMinutes, nowMs) {
   if (!Number.isFinite(intervalMinutes) || intervalMinutes <= 0) return false;
@@ -910,7 +1169,7 @@ function intervalElapsed(lastIso, intervalMinutes, nowMs) {
  * 1. Pushes <prefix>datasets/latest.tar.gz if interval elapsed OR confirmed reset_outcome
  *    revision set changed (when dataset_push_interval_minutes > 0).
  * 2. Pushes <prefix>snapshots/state-latest.tar.gz if interval elapsed
- *    (when snapshot_push_interval_minutes > 0).
+ *    (when snapshot_push_interval_minutes > 0), including optional dual bot state dirs.
  * Never throws; errors are captured into state/s3-sync.json and logged.
  */
 export async function syncS3AfterCollectorRound(
@@ -996,7 +1255,6 @@ export async function syncS3AfterCollectorRound(
   if (snapshotInterval > 0) {
     try {
       if (intervalElapsed(state.last_snapshot_push_at, snapshotInterval, nowMs)) {
-        // Pack before writing updated state to avoid any file mutation during tar read.
         const pushed = await backupSnapshotToS3(store.root, config, {
           now: at,
           client: getClient(),
@@ -1012,6 +1270,7 @@ export async function syncS3AfterCollectorRound(
           key: pushed.key,
           etag: pushed.etag,
           size: pushed.size,
+          bots_backed_up: pushed.bots_backed_up,
         };
       }
     } catch (error) {

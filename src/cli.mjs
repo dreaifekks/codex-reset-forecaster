@@ -79,11 +79,11 @@ Commands:
   batch s3-pull-model [--force] [--force-provisional] [--skip-live-guard] [--now ISO]
       Download <prefix>models/latest.tar.gz and activate locally via publishModelBundle.
 
-  batch s3-backup [--now ISO]
-      Pack current data directory (read-only) and upload <prefix>snapshots/state-latest.tar.gz.
+  batch s3-backup [--bot-zh-dir DIR] [--bot-en-dir DIR] [--now ISO]
+      Pack current data directory (and optional Bot state dirs) read-only and upload <prefix>snapshots/state-latest.tar.gz.
 
-  batch s3-restore [--target DIR] [--force] [--now ISO]
-      Restore <prefix>snapshots/state-latest.tar.gz safely into DIR with exact cursor continuity.
+  batch s3-restore [--target DIR] [--bot-zh-dir DIR] [--bot-en-dir DIR] [--force] [--now ISO]
+      Restore <prefix>snapshots/state-latest.tar.gz safely into DIR (and optional Bot dirs) with exact cursor continuity.
 
   migrate-v1 --source DIR --target DIR [--now ISO]
       Losslessly migrate a v1 data directory into slim v2 layout (strictly read-only on source).
@@ -391,10 +391,20 @@ try {
         });
       }
     } else if (subcommand === "s3-backup") {
-      output(await backupSnapshotToS3(config.runtime.data_dir, config, { now }));
+      const botZhDir = argument("--bot-zh-dir") ?? config.runtime.s3_sync.bot_zh_data_dir;
+      const botEnDir = argument("--bot-en-dir") ?? config.runtime.s3_sync.bot_en_data_dir;
+      output(await backupSnapshotToS3(config.runtime.data_dir, config, {
+        now,
+        botZhDir,
+        botEnDir,
+      }));
     } else if (subcommand === "s3-restore") {
+      const botZhDir = argument("--bot-zh-dir") ?? config.runtime.s3_sync.bot_zh_data_dir;
+      const botEnDir = argument("--bot-en-dir") ?? config.runtime.s3_sync.bot_en_data_dir;
       output(await restoreSnapshotFromS3(config, {
         targetDir: argument("--target") ?? config.runtime.data_dir,
+        botZhDir,
+        botEnDir,
         force: process.argv.includes("--force"),
         now,
       }));

@@ -281,7 +281,11 @@ export function createPublicationLedger(store) {
       const events = await loadEvents();
       const latestCursor = events.at(-1)?.sequence ?? 0;
       if (numericCursor > latestCursor) {
-        throw new RangeError("Publication cursor is ahead of the ledger");
+        const error = new RangeError("Publication cursor is ahead of the ledger");
+        error.code = "publication_cursor_reset_required";
+        error.reason = "ahead_of_tail";
+        error.cursor = latestCursor;
+        throw error;
       }
       const remaining = events.filter((event) => event.sequence > numericCursor);
       const scanned = remaining.slice(0, limit);

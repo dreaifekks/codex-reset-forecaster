@@ -1329,9 +1329,19 @@ export async function evaluateWalkForward(store, config, {
         model_version: foldModelVersion,
       });
     }
+    const foldLabelFingerprint = hashLabel(
+      [...foldRows]
+        .sort((left, right) => left.anchor.localeCompare(right.anchor))
+        .map((row) => ({
+          anchor: row.anchor,
+          window_end: row.window_end,
+          label: row.label,
+        })),
+    );
     const fold = {
       origin: toUtcIso(origin),
       end: toUtcIso(testEnd),
+      label_fingerprint: foldLabelFingerprint,
       training_event_count: training.eventCount,
       training_exposure_hours: trainingExposureHours,
       training_data_hash: model.training_data_hash,

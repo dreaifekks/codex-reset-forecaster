@@ -321,7 +321,9 @@
       "model_pull_enabled": true,
       "allow_provisional_promotion": true,
       "dataset_push_interval_minutes": 360,
-      "snapshot_push_interval_minutes": 720
+      "snapshot_push_interval_minutes": 720,
+      "bot_zh_data_dir": null,
+      "bot_en_data_dir": null
     }
   }
 }

@@ -794,6 +794,19 @@ export function createRequestHandler({
           const page = await notifications.listAfter(after, { limit });
           sendJson(response, 200, page);
         } catch (error) {
+          if (error?.code === "publication_cursor_reset_required") {
+            sendJson(response, 409, {
+              error: "publication_cursor_reset_required",
+              reason: error.reason ?? "ahead_of_tail",
+              message: error.message,
+              events: [],
+              cursor: error.cursor,
+              tail_sequence: error.cursor,
+              next_cursor: String(error.cursor),
+              has_more: false,
+            });
+            return;
+          }
           sendJson(response, 400, {
             error: "invalid_notification_cursor",
             message: error.message,

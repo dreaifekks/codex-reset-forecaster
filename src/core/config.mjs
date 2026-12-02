@@ -462,7 +462,13 @@ function validateS3SyncRuntime(config) {
   if (!s3 || typeof s3 !== "object" || Array.isArray(s3)) {
     throw new TypeError("runtime.s3_sync must be an object");
   }
-  for (const key of ["endpoint", "bucket", "credentials_file"]) {
+  for (const key of [
+    "endpoint",
+    "bucket",
+    "credentials_file",
+    "bot_zh_data_dir",
+    "bot_en_data_dir",
+  ]) {
     if (typeof s3[key] === "string") {
       const trimmed = s3[key].trim();
       s3[key] = trimmed.length > 0 ? trimmed : null;
@@ -489,6 +495,12 @@ function validateS3SyncRuntime(config) {
     ![null, "string"].includes(
       s3.credentials_file === null ? null : typeof s3.credentials_file,
     ) ||
+    ![null, "string"].includes(
+      s3.bot_zh_data_dir === null ? null : typeof s3.bot_zh_data_dir,
+    ) ||
+    ![null, "string"].includes(
+      s3.bot_en_data_dir === null ? null : typeof s3.bot_en_data_dir,
+    ) ||
     !Number.isInteger(s3.request_timeout_ms) ||
     s3.request_timeout_ms < 100 ||
     s3.request_timeout_ms > 600_000 ||
@@ -502,6 +514,24 @@ function validateS3SyncRuntime(config) {
     s3.snapshot_push_interval_minutes > 43_200
   ) {
     throw new TypeError("runtime.s3_sync must declare bounded runtime-only S3 settings");
+  }
+
+  if (s3.prefix.length > 0) {
+    if (s3.prefix.includes("\\") || s3.prefix.includes("\0")) {
+      throw new TypeError("runtime.s3_sync.prefix must not contain backslashes or NUL bytes");
+    }
+    const stripped = s3.prefix.replace(/^\/+/, "").replace(/\/+$/, "");
+    if (stripped.length === 0) {
+      s3.prefix = "";
+    } else {
+      const segments = stripped.split("/");
+      if (segments.some((seg) => seg === "" || seg === "." || seg === "..")) {
+        throw new TypeError(
+          `runtime.s3_sync.prefix must not contain empty, '.', or '..' path segments: ${s3.prefix}`,
+        );
+      }
+      s3.prefix = `${segments.join("/")}/`;
+    }
   }
 
   if (s3.endpoint !== null) {
@@ -671,6 +701,12 @@ export async function loadConfig({ configPath = process.env.RESET_CONFIG, overri
     s3Sync.snapshot_push_interval_minutes = Number(
       process.env.S3_SNAPSHOT_PUSH_INTERVAL_MINUTES.trim(),
     );
+  }
+  if (process.env.S3_BOT_ZH_DATA_DIR?.trim()) {
+    s3Sync.bot_zh_data_dir = process.env.S3_BOT_ZH_DATA_DIR.trim();
+  }
+  if (process.env.S3_BOT_EN_DATA_DIR?.trim()) {
+    s3Sync.bot_en_data_dir = process.env.S3_BOT_EN_DATA_DIR.trim();
   }
   if (process.env.X_SEARCH_GATEWAY_ENABLED !== undefined) {
     config.providers.x_search_gateway.enabled = process.env.X_SEARCH_GATEWAY_ENABLED === "true";

@@ -506,7 +506,42 @@ export class ForecasterClient {
     if (afterCursor !== null) {
       target.searchParams.set("after", String(afterCursor));
     }
-    const payload = (await this.#get(target, options)).payload;
+    const response = await this.#get(target, {
+      ...options,
+      acceptedStatuses: [200, 409],
+    });
+    const payload = response.payload;
+    if (response.status === 409) {
+      try {
+        const cursor = notificationCursor(
+          payload?.tail_sequence ?? payload?.cursor,
+          "Forecaster event reset cursor",
+        );
+        if (
+          payload?.error !== "publication_cursor_reset_required" ||
+          payload?.reason !== "ahead_of_tail" ||
+          typeof payload.cursor !== "number" ||
+          payload.cursor !== cursor ||
+          payload.next_cursor !== String(cursor) ||
+          payload.has_more !== false
+        ) {
+          throw new Error("invalid publication cursor reset response");
+        }
+        return {
+          events: [],
+          cursor: String(cursor),
+          hasMore: false,
+          resetRequired: true,
+          resetReason: payload.reason,
+        };
+      } catch (error) {
+        if (error instanceof ForecasterApiError) throw error;
+        throw new ForecasterApiError(
+          "Forecaster event reset response is invalid",
+          { code: "INVALID_RESPONSE" },
+        );
+      }
+    }
     if (!Array.isArray(payload?.events)) {
       throw new ForecasterApiError("Forecaster event response is invalid", {
         code: "INVALID_RESPONSE",

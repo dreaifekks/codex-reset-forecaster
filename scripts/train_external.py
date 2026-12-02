@@ -1672,8 +1672,19 @@ S3_EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b
 def s3_normalize_prefix(prefix: str | None) -> str:
     if not prefix:
         return ""
-    cleaned = prefix.strip().strip("/")
-    return f"{cleaned}/" if cleaned else ""
+    trimmed = prefix.strip()
+    if not trimmed:
+        return ""
+    if "\\" in trimmed or "\x00" in trimmed:
+        raise ValueError(f"Invalid S3 prefix (contains backslash or NUL): {prefix!r}")
+    stripped = trimmed.strip("/")
+    if not stripped:
+        return ""
+    segments = stripped.split("/")
+    for seg in segments:
+        if seg in ("", ".", ".."):
+            raise ValueError(f"Invalid S3 prefix (disallowed path segment {seg!r}): {prefix!r}")
+    return "/".join(segments) + "/"
 
 
 def s3_encode_rfc3986(value: str) -> str:
@@ -1815,8 +1826,15 @@ def s3_build_object_url(
     clean_bucket = bucket.strip()
     if not clean_bucket or "/" in clean_bucket:
         raise RuntimeError(f"Invalid S3 bucket: {bucket}")
+    if "\\" in key or "\x00" in key:
+        raise RuntimeError(f"Invalid S3 object key: {key!r}")
     clean_key = key.lstrip("/")
-    encoded_key = "/".join(s3_encode_rfc3986(seg) for seg in clean_key.split("/"))
+    if not clean_key:
+        raise RuntimeError("S3 object key must be non-empty")
+    key_segments = clean_key.split("/")
+    if any(seg in ("", ".", "..") for seg in key_segments):
+        raise RuntimeError(f"S3 object key contains disallowed path segment: {key!r}")
+    encoded_key = "/".join(s3_encode_rfc3986(seg) for seg in key_segments)
     base_path = parsed.path.rstrip("/")
 
     port = parsed.port
@@ -2404,9 +2422,18 @@ def _run_training(
             0.0 if b["count"] == 0 else (b["count"] / fold_n) * abs(b["mean_prediction"] - b["observed_rate"])
             for b in fold_cal
         )
+        fold_label_fingerprint = hash_label([
+            {
+                "anchor": r["anchor"],
+                "window_end": r["window_end"],
+                "label": r["label"],
+            }
+            for r in sorted(fold_rows, key=lambda item: item["anchor"])
+        ])
         ev_fold = {
             "origin": fold["origin"],
             "end": fold["end"],
+            "label_fingerprint": fold_label_fingerprint,
             "training_event_count": fold["training_event_count"],
             "training_exposure_hours": fold["training_exposure_hours"],
             "evaluated_windows": fold_n,

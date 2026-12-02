@@ -32,6 +32,7 @@ import {
   createS3Client,
   encodeRfc3986,
   loadS3Credentials,
+  normalizeAndValidateS3Prefix,
 } from "../src/storage/s3-client.mjs";
 import {
   extractTarGzToDirectory,
@@ -40,7 +41,15 @@ import {
 import {
   backupSnapshotToS3,
   restoreSnapshotFromS3,
+  syncS3ModelPull,
 } from "../src/storage/s3-sync.mjs";
+import {
+  createPublicationLedger,
+  publicationDeliveryKey,
+} from "../src/notifications/ledger.mjs";
+import { TelegramStateStore } from "../src/telegram/state-store.mjs";
+import { ForecasterClient } from "../src/telegram/client.mjs";
+import { TelegramBotRuntime } from "../src/telegram/runtime.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -1228,4 +1237,519 @@ test("End-to-end S3 loop: VPS A auto-push -> Python MLP trainer --s3 -> VPS A ho
   );
   const strictState = await strictStore.readState("s3-sync", null);
   assert.equal(strictState.last_processed_model_etag, strictEtag);
+});
+
+test("S3 hardening: streaming tar order, non-empty backup guard, S3_PREFIX validation, mountpoint staging, dual Bot backup/restore, local transient/live-guard retry, and publication 105->100->101 cursor self-healing", async (t) => {
+  const rootTmp = await fs.mkdtemp(path.join(os.tmpdir(), "reset-s3-hardening-"));
+  const roParent = path.join(rootTmp, "ro-parent");
+  t.after(async () => {
+    await fs.chmod(roParent, 0o755).catch(() => {});
+    await fs.rm(rootTmp, { recursive: true, force: true });
+  });
+
+  const accessKeyId = "AKIA_HARDEN";
+  const secretAccessKey = "HARDEN_SECRET_9876543210";
+  const bucket = "reset-hardening";
+  const credsFile = path.join(rootTmp, "creds.json");
+  await fs.writeFile(
+    credsFile,
+    JSON.stringify({ access_key_id: accessKeyId, secret_access_key: secretAccessKey }),
+    { mode: 0o600 },
+  );
+
+  const mock = await startMockS3Server({
+    accessKeyId,
+    secretAccessKey,
+    expectedRegion: "auto",
+  });
+  t.after(() => mock.close());
+
+  // 1. Strict S3_PREFIX validation in Node (config & s3-client) AND Python trainer
+  for (const badPrefix of ["./crf", "crf/../other", "crf\\sub", "a//b", "..", "."]) {
+    assert.throws(
+      () => normalizeAndValidateS3Prefix(badPrefix),
+      /Invalid S3 prefix/,
+      `normalizeAndValidateS3Prefix must reject ${badPrefix}`,
+    );
+    await assert.rejects(
+      () =>
+        loadConfig({
+          overrides: {
+            runtime: {
+              s3_sync: {
+                enabled: true,
+                endpoint: mock.endpoint,
+                bucket,
+                prefix: badPrefix,
+              },
+            },
+          },
+        }),
+      /runtime\.s3_sync\.prefix/,
+      `loadConfig must reject bad S3 prefix ${badPrefix}`,
+    );
+  }
+  await assert.rejects(
+    () =>
+      execFileAsync(
+        "python3",
+        [
+          path.join(projectRoot, "scripts", "train_external.py"),
+          "--s3",
+          "--s3-prefix",
+          "./crf",
+          "--s3-endpoint",
+          mock.endpoint,
+          "--s3-bucket",
+          bucket,
+          "--s3-credentials-file",
+          credsFile,
+        ],
+      ),
+    /Invalid S3 prefix/,
+  );
+
+  // 2. Pre-backup recoverability check: empty or core-missing source must fail BEFORE calling PUT
+  const emptyDir = path.join(rootTmp, "empty-data");
+  await fs.mkdir(emptyDir, { recursive: true });
+  const emptyCoreDir = path.join(rootTmp, "empty-core-data");
+  await fs.mkdir(path.join(emptyCoreDir, "state"), { recursive: true });
+
+  const baseConfig = await loadConfig({
+    overrides: {
+      runtime: {
+        data_dir: emptyDir,
+        provisional_bootstrap: { enabled: true, minimum_outcomes: 3 },
+        publication: { enabled: true },
+        s3_sync: {
+          enabled: true,
+          endpoint: mock.endpoint,
+          region: "auto",
+          bucket,
+          prefix: "prod/",
+          credentials_file: credsFile,
+          dataset_push_interval_minutes: 0,
+          snapshot_push_interval_minutes: 0,
+        },
+      },
+      model: {
+        max_iterations: 450,
+        minimum_outcomes: 3,
+        outcome_coverage_providers: ["demo"],
+      },
+    },
+  });
+  const reqBeforeEmpty = mock.requests.length;
+  await assert.rejects(
+    () => backupSnapshotToS3(emptyDir, baseConfig),
+    /Refusing to upload unrecoverable snapshot/,
+  );
+  await assert.rejects(
+    () => backupSnapshotToS3(emptyCoreDir, baseConfig),
+    /Refusing to upload empty snapshot/,
+  );
+  assert.equal(
+    mock.requests.length,
+    reqBeforeEmpty,
+    "Invalid/empty backup must abort BEFORE issuing any S3 PUT",
+  );
+
+  // 3. Seed VPS A with multi-chunk file (> 256 KiB), dual Bot states (zh-CN + en), and verify
+  //    hot-backup entry order (state/ -> ... -> bots/ -> published/ LAST)
+  const now = new Date("2026-07-22T18:00:00.000Z");
+  const vpsADir = path.join(rootTmp, "vps-a");
+  const botZhSrc = path.join(rootTmp, "bot-zh-src");
+  const botEnSrc = path.join(rootTmp, "bot-en-src");
+  const vpsAConfig = await loadConfig({
+    overrides: {
+      runtime: {
+        data_dir: vpsADir,
+        provisional_bootstrap: { enabled: true, minimum_outcomes: 3 },
+        publication: { enabled: true },
+        s3_sync: {
+          enabled: true,
+          endpoint: mock.endpoint,
+          region: "auto",
+          bucket,
+          prefix: "prod/",
+          credentials_file: credsFile,
+          dataset_push_interval_minutes: 0,
+          snapshot_push_interval_minutes: 0,
+          bot_zh_data_dir: botZhSrc,
+          bot_en_data_dir: botEnSrc,
+        },
+      },
+      model: {
+        max_iterations: 450,
+        minimum_outcomes: 3,
+        outcome_coverage_providers: ["demo"],
+        live_forecast_promotion_guard: { enabled: true },
+      },
+    },
+  });
+
+  const storeA = await new JsonlStore(vpsADir).init();
+  await new FixtureProvider({
+    items: generateDemoHistory({ now, days: 42 }),
+    name: "demo",
+    now: () => now,
+  }).collect(storeA);
+  await processRecords(storeA, vpsAConfig, { now });
+  const seedWork = path.join(rootTmp, "seed-work");
+  await exportTrainingBundle(storeA, vpsAConfig, { outputDir: path.join(seedWork, "ds"), now });
+  await trainModelBundleFromDataset({
+    datasetDir: path.join(seedWork, "ds"),
+    outputDir: path.join(seedWork, "bundle"),
+    now,
+  });
+  assert.equal(
+    (await publishModelBundle(storeA, vpsAConfig, {
+      bundleDir: path.join(seedWork, "bundle"),
+      forceProvisional: true,
+      skipLiveGuard: true,
+      now,
+    })).published,
+    true,
+  );
+  await collectAndProject(storeA, vpsAConfig, {
+    now,
+    collect: false,
+    process: false,
+    projectNotifications: true,
+    s3Sync: false,
+    logger: silentLogger(),
+  });
+  // Add a > 256 KiB blob to exercise multi-chunk streaming gzip pack + unpack
+  const bigBlobPayload = { blob: "x".repeat(300 * 1024) };
+  await storeA.writeBlob("streaming_check", "large-entry", bigBlobPayload);
+
+  // Seed both zh-CN and en Telegram bot state dirs with dynamic /watch subscribers
+  const botZhStore = await new TelegramStateStore({ directory: botZhSrc, now: () => now }).init();
+  await botZhStore.bindBotIdentity("10001", "zh-CN");
+  await botZhStore.baselineEvents("42");
+  await botZhStore.commitUpdateBatch({
+    nextUpdateId: 7,
+    subscriptionChanges: [
+      {
+        chatId: "90001",
+        value: {
+          probability_preferences: {
+            schema_version: "notification-preferences/1",
+            horizon_hours: 24,
+            probability_threshold: 0.55,
+          },
+        },
+      },
+    ],
+  });
+  const botEnStore = await new TelegramStateStore({ directory: botEnSrc, now: () => now }).init();
+  await botEnStore.bindBotIdentity("10002", "en");
+  await botEnStore.baselineEvents("42");
+  await botEnStore.commitUpdateBatch({
+    nextUpdateId: 3,
+    subscriptionChanges: [{ chatId: "90002", value: {} }],
+  });
+
+  const backupRes = await backupSnapshotToS3(vpsADir, vpsAConfig, { now });
+  assert.equal(backupRes.ok, true);
+  assert.deepEqual(backupRes.bots_backed_up, ["zh-CN", "en"]);
+  assert.ok(backupRes.uncompressed_bytes > 300 * 1024);
+
+  // Verify exact hot-backup order inside the streamed archive: state/ first, bots/ before published/, published/ LAST
+  const snapObj = mock.objects.get(`${bucket}/prod/snapshots/state-latest.tar.gz`);
+  const inspectDir = path.join(rootTmp, "order-inspect");
+  const extractedOrder = await extractTarGzToDirectory(snapObj.body, inspectDir);
+  const firstStateIdx = extractedOrder.paths.findIndex((p) => p.startsWith("state/"));
+  const lastStateIdx = extractedOrder.paths.findLastIndex((p) => p.startsWith("state/"));
+  const firstBotIdx = extractedOrder.paths.findIndex((p) => p.startsWith("bots/"));
+  const firstPubIdx = extractedOrder.paths.findIndex((p) => p.startsWith("published/"));
+  assert.ok(firstStateIdx >= 0 && firstBotIdx > lastStateIdx && firstPubIdx > firstBotIdx,
+    `Expected state/ (${firstStateIdx}..${lastStateIdx}) -> bots/ (${firstBotIdx}) -> published/ (${firstPubIdx})`,
+  );
+
+  // 4. Mountpoint staging inside existing target dir (read-only parent simulates container / with mounted /data)
+  const mountTarget = path.join(roParent, "data-mount");
+  const botZhDst = path.join(rootTmp, "bot-zh-dst");
+  const botEnDst = path.join(rootTmp, "bot-en-dst");
+  await fs.mkdir(mountTarget, { recursive: true });
+  await fs.chmod(roParent, 0o555); // Parent is NOT writable -> staging MUST happen inside mountTarget
+
+  const restoreRes = await restoreSnapshotFromS3(vpsAConfig, {
+    targetDir: mountTarget,
+    botZhDir: botZhDst,
+    botEnDir: botEnDst,
+    now,
+    logger: silentLogger(),
+  });
+  assert.equal(restoreRes.ok, true);
+  assert.deepEqual(restoreRes.bots_restored, ["zh-CN", "en"]);
+  // No leftover staging dirs and no stray bots/ folder inside /data
+  const mountEntries = await fs.readdir(mountTarget);
+  assert.equal(mountEntries.some((name) => name.startsWith(".s3-restore-")), false);
+  assert.equal(mountEntries.includes("bots"), false);
+  // Both Bot states restored with original subscribers intact
+  const restoredZh = await new TelegramStateStore({ directory: botZhDst, now: () => now }).init();
+  const restoredEn = await new TelegramStateStore({ directory: botEnDst, now: () => now }).init();
+  assert.equal((await restoredZh.read()).event_cursor, "42");
+  assert.equal((await restoredZh.read()).dynamic_subscriptions["90001"].probability_preferences.horizon_hours, 24);
+  assert.equal((await restoredEn.read()).event_cursor, "42");
+  assert.ok((await restoredEn.read()).dynamic_subscriptions["90002"]);
+
+  // Non-empty bot target without --force must refuse overwrite
+  const secondTarget = path.join(rootTmp, "vps-c-data");
+  await assert.rejects(
+    () =>
+      restoreSnapshotFromS3(vpsAConfig, {
+        targetDir: secondTarget,
+        botZhDir: botZhDst,
+        botEnDir: botEnDst,
+        force: false,
+        now,
+        logger: silentLogger(),
+      }),
+    /Bot \(zh-CN\) restore target directory is not empty/,
+  );
+
+  // 5. Slow S3 must NOT shift local forecast cutoff/ceilHour, AND local ENOSPC / live_forecast_promotion_guard_blocked
+  //    must NOT permanently lock last_processed_model_etag
+  const validBundleTar = await packDirectoryToTarGz(path.join(seedWork, "bundle"));
+  const candidateEtag = mock.putRaw(bucket, "prod/models/latest.tar.gz", validBundleTar);
+
+  // 5a. Simulate ENOSPC on mkdtempFn -> returns local_error, does NOT lock ETag
+  const enospcRes = await syncS3ModelPull(storeA, vpsAConfig, {
+    now: addHours(now, 0.1),
+    logger: silentLogger(),
+    mkdtempFn: async () => {
+      const err = new Error("ENOSPC: no space left on device");
+      err.code = "ENOSPC";
+      throw err;
+    },
+  });
+  assert.equal(enospcRes.status, "local_error");
+  assert.notEqual(
+    (await storeA.readState("s3-sync", null))?.last_processed_model_etag,
+    candidateEtag,
+    "Local ENOSPC must NOT permanently lock candidate ETag",
+  );
+
+  // 5b. Simulate live_forecast_promotion_guard_blocked -> returns deferred, does NOT lock ETag
+  const guardedConfig = await loadConfig({
+    overrides: {
+      runtime: {
+        data_dir: vpsADir,
+        provisional_bootstrap: { enabled: true, minimum_outcomes: 3 },
+        s3_sync: {
+          enabled: true,
+          endpoint: mock.endpoint,
+          region: "auto",
+          bucket,
+          prefix: "prod/",
+          credentials_file: credsFile,
+          dataset_push_interval_minutes: 0,
+          snapshot_push_interval_minutes: 0,
+        },
+      },
+      model: {
+        max_iterations: 450,
+        minimum_outcomes: 3,
+        outcome_coverage_providers: ["demo"],
+        live_forecast_promotion_guard: { enabled: true },
+      },
+    },
+  });
+  const blockedRes = await syncS3ModelPull(storeA, guardedConfig, {
+    now: addHours(now, 0.15),
+    logger: silentLogger(),
+    assessPromotionGuard: () => ({
+      passed: false,
+      blockers: ["temporary_live_window_spike"],
+    }),
+  });
+  assert.equal(blockedRes.status, "deferred");
+  assert.equal(blockedRes.reason, "live_forecast_promotion_guard_blocked");
+  assert.notEqual(
+    (await storeA.readState("s3-sync", null))?.last_processed_model_etag,
+    candidateEtag,
+    "live_forecast_promotion_guard_blocked must NOT permanently lock candidate ETag",
+  );
+
+  // Next cycle when live guard passes -> retries the exact same ETag and publishes!
+  // Also prove S3 runs AFTER local forecast using a monotonic clock that jumps across an hour boundary during S3!
+  let tickClock = new Date("2026-07-22T18:59:50.000Z"); // 10s before 19:00 UTC boundary!
+  let snapshotCutoffWhenS3Called = null;
+  const timingClient = createS3Client({
+    endpoint: mock.endpoint,
+    region: "auto",
+    bucket,
+    credentialsFile: credsFile,
+    fetchFn: async (url, init) => {
+      // Capture serving-snapshot.json BEFORE S3 responds: local forecast must ALREADY be on disk at 18:59:50!
+      if (!snapshotCutoffWhenS3Called) {
+        const currentSnap = await storeA.readPublishedJson("serving-snapshot", null);
+        snapshotCutoffWhenS3Called = currentSnap?.prediction?.data?.knowledge_cutoff ?? null;
+        // Simulate 45s slow S3 pushing wall clock across 19:00 UTC boundary
+        tickClock = new Date("2026-07-22T19:00:35.000Z");
+      }
+      return fetch(url, init);
+    },
+  });
+  const postOrderRound = await collectAndProject(storeA, guardedConfig, {
+    clock: () => new Date(tickClock),
+    collect: false,
+    process: false,
+    projectNotifications: false,
+    s3Client: timingClient,
+    assessPromotionGuard: () => ({ passed: true, blockers: [] }),
+    logger: silentLogger(),
+  });
+  assert.equal(
+    snapshotCutoffWhenS3Called,
+    "2026-07-22T18:59:50.000Z",
+    "Local forecast MUST be written on time BEFORE S3 is contacted",
+  );
+  assert.equal(postOrderRound.s3_sync.model_pull.status, "published");
+  assert.equal(
+    (await storeA.readState("s3-sync", null))?.last_processed_model_etag,
+    candidateEtag,
+  );
+
+  // 6. Publication stream 105 -> 100 -> new event 101 cursor rollback self-healing
+  const pubDir = path.join(rootTmp, "pub-rollback-data");
+  const pubBotDir = path.join(rootTmp, "pub-rollback-bot");
+  const pubStore = await new JsonlStore(pubDir).init();
+  const ledger = createPublicationLedger(pubStore);
+
+  const makePubCandidate = (idx) => {
+    const emittedAt = new Date(Date.UTC(2026, 6, 22, 18, 0, idx)).toISOString();
+    const expiresAt = new Date(Date.UTC(2026, 6, 23, 18, 0, idx)).toISOString();
+    const idHex = crypto.createHash("sha256").update(`rollback-ev-${idx}`).digest("hex");
+    const candidate = {
+      schema_version: "publication-event/1",
+      event_id: `pub_${idHex}`,
+      event_type: "outcome.reset_confirmed.v1",
+      entity_key: `outcome:rollback-${idx}`,
+      topic: "outcome",
+      experimental: false,
+      emitted_at: emittedAt,
+      expires_at: expiresAt,
+      supersedes_event_id: null,
+      policy: {
+        version: "publication-policy/2",
+        hash: `sha256:${"a".repeat(64)}`,
+      },
+      source: {
+        prediction_ref: null,
+        signal_ref: null,
+        outcome_ref: { record_id: `out_${idx}`, revision: 1 },
+        verification_ref: { record_id: `obs_${idx}`, revision: 1 },
+      },
+      report: {
+        default_delivery: true,
+        serving_stage: "provisional",
+        summary: `Reset #${idx} confirmed`,
+      },
+      title: `Codex reset confirmed #${idx}`,
+      summary: `Confirmed platform reset #${idx}`,
+      url: "https://codexreset.example/accuracy",
+      notification: {
+        title: `Codex reset confirmed #${idx}`,
+        body: `Confirmed platform reset #${idx}`,
+        url: "https://codexreset.example/accuracy",
+        tag: `outcome-rollback-${idx}`,
+      },
+    };
+    candidate.delivery_key = publicationDeliveryKey(candidate);
+    return candidate;
+  };
+
+  for (let i = 1; i <= 100; i += 1) {
+    await ledger.append(makePubCandidate(i));
+  }
+  assert.equal(await ledger.getCursor(), 100);
+
+  const pubWebConfig = await loadConfig({
+    overrides: { runtime: { data_dir: pubDir, public_base_url: "https://codexreset.example" } },
+  });
+  const pubServer = http.createServer(
+    createRequestHandler({
+      publishedReader: createPublishedReader(pubDir),
+      config: pubWebConfig,
+      now: () => new Date("2026-07-22T18:30:00.000Z"),
+    }),
+  );
+  await new Promise((resolve) => pubServer.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => pubServer.close(resolve)));
+  const pubBase = `http://127.0.0.1:${pubServer.address().port}`;
+
+  // Invalid syntax still returns 400
+  assert.equal((await fetch(`${pubBase}/api/notifications/events?after=-1`)).status, 400);
+  assert.equal((await fetch(`${pubBase}/api/notifications/events?after=abc`)).status, 400);
+
+  // Ahead-of-tail (105 > 100) returns explicit 409 with tail_sequence=100
+  const aheadRes = await fetch(`${pubBase}/api/notifications/events?after=105`);
+  assert.equal(aheadRes.status, 409);
+  const aheadBody = await aheadRes.json();
+  assert.equal(aheadBody.error, "publication_cursor_reset_required");
+  assert.equal(aheadBody.reason, "ahead_of_tail");
+  assert.equal(aheadBody.cursor, 100);
+  assert.equal(aheadBody.tail_sequence, 100);
+  assert.equal(aheadBody.next_cursor, "100");
+  assert.equal(aheadBody.has_more, false);
+
+  // Bot retained cursor 105 + dynamic subscriber 77777 (subscribed at 17:00Z) after /data rolled back to 100
+  let botClock = new Date("2026-07-22T17:00:00.000Z");
+  const pubBotState = await new TelegramStateStore({
+    directory: pubBotDir,
+    now: () => botClock,
+  }).init();
+  await pubBotState.bindBotIdentity("20001", "en");
+  await pubBotState.baselineEvents("105");
+  await pubBotState.commitUpdateBatch({
+    nextUpdateId: 1,
+    subscriptionChanges: [{ chatId: "77777", value: {} }],
+  });
+  botClock = new Date("2026-07-22T18:30:00.000Z");
+
+  const botRuntime = new TelegramBotRuntime({
+    config: {
+      locale: "en",
+      displayTimeZone: "UTC",
+      forecasterPublicBaseUrl: "https://codexreset.example/en",
+      adminUserIds: new Set(["1"]),
+      blockedUserIds: new Set(),
+      allowedGroupChatIds: new Set(),
+      staticNotificationChatIds: new Set(),
+      staticExperimentalChatIds: new Set(),
+      commandRateLimit: 12,
+      commandRateWindowSeconds: 60,
+      operationsAlertsEnabled: false,
+    },
+    telegram: {
+      async sendMessage() {
+        return { message_id: 1 };
+      },
+    },
+    forecaster: new ForecasterClient({ apiBase: pubBase }),
+    stateStore: pubBotState,
+    now: () => botClock,
+  });
+
+  // First poll sees 409 -> resets cursor silently to 100 while preserving subscriber 77777
+  const resetPoll = await botRuntime.pollEventsOnce();
+  assert.equal(resetPoll.reset, true);
+  assert.equal(resetPoll.jobs, 0);
+  const stateAfterReset = await pubBotState.read();
+  assert.equal(stateAfterReset.event_cursor, "100");
+  assert.ok(stateAfterReset.dynamic_subscriptions["77777"], "Dynamic subscribers must be preserved");
+
+  // New event 101 arrives -> next poll delivers to subscriber 77777 and advances cursor to 101!
+  await ledger.append(makePubCandidate(101));
+  const nextPoll = await botRuntime.pollEventsOnce();
+  assert.equal(nextPoll.baseline, false);
+  assert.equal(nextPoll.events, 1);
+  assert.equal(nextPoll.jobs, 1);
+  const stateAfter101 = await pubBotState.read();
+  assert.equal(stateAfter101.event_cursor, "101");
+  assert.equal(stateAfter101.outbox.length, 1);
+  assert.equal(stateAfter101.outbox[0].chat_id, "77777");
 });

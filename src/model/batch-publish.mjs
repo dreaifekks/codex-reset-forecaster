@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { hashLabel } from "../core/hash.mjs";
 import { ceilHour } from "../core/time.mjs";
 import {
   CALIBRATION_PROFILES_SCHEMA_VERSION,
@@ -33,7 +34,7 @@ function isPlainObject(value) {
   return Boolean(value && typeof value === "object" && !Array.isArray(value));
 }
 
-function foldKey(fold) {
+function foldWindowKey(fold) {
   if (
     !isPlainObject(fold) ||
     typeof fold.origin !== "string" ||
@@ -43,7 +44,22 @@ function foldKey(fold) {
   ) {
     return null;
   }
-  return `${fold.origin}|${fold.end}|${fold.evaluated_windows}`;
+  return `${fold.origin}|${fold.end}`;
+}
+
+function foldsShareIdenticalLabels(prevFold, nextFold) {
+  const prevFp =
+    typeof prevFold.label_fingerprint === "string" && prevFold.label_fingerprint.length > 0
+      ? prevFold.label_fingerprint
+      : null;
+  const nextFp =
+    typeof nextFold.label_fingerprint === "string" && nextFold.label_fingerprint.length > 0
+      ? nextFold.label_fingerprint
+      : null;
+  if (prevFp && nextFp) {
+    return prevFp === nextFp && prevFold.evaluated_windows === nextFold.evaluated_windows;
+  }
+  return prevFold.evaluated_windows === nextFold.evaluated_windows;
 }
 
 function aggregateSharedFoldMetrics(folds) {
@@ -111,7 +127,11 @@ function aggregateSharedFoldMetrics(folds) {
   };
 }
 
-function compareValidatedEvaluationsOnSharedFolds(previousEval, candidateEval) {
+function compareValidatedEvaluationsOnSharedFolds(
+  previousEval,
+  candidateEval,
+  { previousLineageStale = false } = {},
+) {
   if (!isPlainObject(previousEval) || !Array.isArray(previousEval.folds)) {
     return {
       allowed: false,
@@ -121,16 +141,16 @@ function compareValidatedEvaluationsOnSharedFolds(previousEval, candidateEval) {
   }
   const prevMap = new Map();
   for (const fold of previousEval.folds) {
-    const key = foldKey(fold);
+    const key = foldWindowKey(fold);
     if (key) prevMap.set(key, fold);
   }
   const nextMap = new Map();
   for (const fold of candidateEval?.folds ?? []) {
-    const key = foldKey(fold);
+    const key = foldWindowKey(fold);
     if (key) nextMap.set(key, fold);
   }
-  const sharedKeys = [...prevMap.keys()].filter((key) => nextMap.has(key));
-  if (sharedKeys.length === 0) {
+  const overlappingKeys = [...prevMap.keys()].filter((key) => nextMap.has(key));
+  if (overlappingKeys.length === 0) {
     return {
       allowed: false,
       reason: "no_shared_walk_forward_folds_for_validated_comparison",
@@ -138,8 +158,43 @@ function compareValidatedEvaluationsOnSharedFolds(previousEval, candidateEval) {
     };
   }
 
+  const matchedKeys = [];
+  const labelRevisedKeys = [];
+  for (const key of overlappingKeys) {
+    if (foldsShareIdenticalLabels(prevMap.get(key), nextMap.get(key))) {
+      matchedKeys.push(key);
+    } else {
+      labelRevisedKeys.push(key);
+    }
+  }
+
+  if (matchedKeys.length === 0) {
+    const outcomeRefsChanged =
+      hashLabel(previousEval?.provenance?.outcome_refs ?? null) !==
+      hashLabel(candidateEval?.provenance?.outcome_refs ?? null);
+    const coverageRefsChanged =
+      hashLabel(previousEval?.provenance?.coverage_assertion_refs ?? null) !==
+      hashLabel(candidateEval?.provenance?.coverage_assertion_refs ?? null);
+    if (previousLineageStale || outcomeRefsChanged || coverageRefsChanged) {
+      return {
+        allowed: true,
+        shared_fold_count: 0,
+        label_revised_fold_count: labelRevisedKeys.length,
+        comparison_mode: "label_revised_after_outcome_update",
+      };
+    }
+    return {
+      allowed: false,
+      reason: "overlapping_fold_label_mismatch_without_outcome_revision",
+      shared_fold_count: 0,
+      label_revised_fold_count: labelRevisedKeys.length,
+    };
+  }
+
   const identicalFoldSet =
-    sharedKeys.length === prevMap.size && sharedKeys.length === nextMap.size;
+    matchedKeys.length === prevMap.size &&
+    matchedKeys.length === nextMap.size &&
+    labelRevisedKeys.length === 0;
   let prevMetrics;
   let nextMetrics;
   if (identicalFoldSet) {
@@ -155,16 +210,17 @@ function compareValidatedEvaluationsOnSharedFolds(previousEval, candidateEval) {
     };
   } else {
     prevMetrics = aggregateSharedFoldMetrics(
-      sharedKeys.map((key) => prevMap.get(key)),
+      matchedKeys.map((key) => prevMap.get(key)),
     );
     nextMetrics = aggregateSharedFoldMetrics(
-      sharedKeys.map((key) => nextMap.get(key)),
+      matchedKeys.map((key) => nextMap.get(key)),
     );
     if (!prevMetrics || !nextMetrics) {
       return {
         allowed: false,
         reason: "shared_fold_metrics_unavailable",
-        shared_fold_count: sharedKeys.length,
+        shared_fold_count: matchedKeys.length,
+        label_revised_fold_count: labelRevisedKeys.length,
       };
     }
   }
@@ -178,7 +234,8 @@ function compareValidatedEvaluationsOnSharedFolds(previousEval, candidateEval) {
     return {
       allowed: false,
       reason: "challenger_regressed_brier",
-      shared_fold_count: sharedKeys.length,
+      shared_fold_count: matchedKeys.length,
+      label_revised_fold_count: labelRevisedKeys.length,
       previous_brier_score: prevMetrics.brier_score,
       candidate_brier_score: nextMetrics.brier_score,
     };
@@ -192,7 +249,8 @@ function compareValidatedEvaluationsOnSharedFolds(previousEval, candidateEval) {
     return {
       allowed: false,
       reason: "challenger_regressed_calibration",
-      shared_fold_count: sharedKeys.length,
+      shared_fold_count: matchedKeys.length,
+      label_revised_fold_count: labelRevisedKeys.length,
       previous_expected_calibration_error:
         prevMetrics.expected_calibration_error,
       candidate_expected_calibration_error:
@@ -201,7 +259,8 @@ function compareValidatedEvaluationsOnSharedFolds(previousEval, candidateEval) {
   }
   return {
     allowed: true,
-    shared_fold_count: sharedKeys.length,
+    shared_fold_count: matchedKeys.length,
+    label_revised_fold_count: labelRevisedKeys.length,
   };
 }
 
@@ -427,8 +486,10 @@ export async function publishModelBundle(store, config, {
 
   // Verify referenced outcome & coverage assertion revisions have not been
   // superseded or retracted in canonical storage before publishing as validated.
+  let currentOutcomes = null;
+  let currentCoverageAssertions = null;
   if (force !== true && model.validation_status === "validated") {
-    const [currentOutcomes, currentCoverageAssertions] = await Promise.all([
+    [currentOutcomes, currentCoverageAssertions] = await Promise.all([
       store.all("reset_outcome"),
       verifiedCoverageAssertionRevisions(
         store,
@@ -522,9 +583,19 @@ export async function publishModelBundle(store, config, {
       store,
       compatiblePrevious,
     );
+    const previousLineageFreshness =
+      currentOutcomes && currentCoverageAssertions && previousEval
+        ? assessEvaluationLineageFreshness({
+            evaluationSummary: previousEval,
+            model: compatiblePrevious,
+            currentOutcomes,
+            currentCoverageAssertions,
+          })
+        : null;
     const comparison = compareValidatedEvaluationsOnSharedFolds(
       previousEval,
       evaluationSummary,
+      { previousLineageStale: previousLineageFreshness?.fresh === false },
     );
     if (!comparison.allowed) {
       return {

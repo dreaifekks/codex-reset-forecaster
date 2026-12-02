@@ -1288,8 +1288,12 @@ three fixed object keys:
 - `<prefix>datasets/latest.tar.gz` — exported `training-bundle/1` directory.
 - `<prefix>models/latest.tar.gz` — trained `model-bundle/1` directory.
 - `<prefix>snapshots/state-latest.tar.gz` — full runtime backup covering
-  `canonical/`, `blobs/`, `models/`, `published/`, `delivery/`, and `state/`
-  (excluding `.tmp*` files while preserving exact notification cursors).
+  `canonical/`, `blobs/`, `models/`, `published/`, `delivery/`, `state/`, plus
+  optional `bots/zh-CN/` and `bots/en/` Telegram bot state directories
+  (streamed directly through gzip in fixed order `state/` → `delivery/` /
+  `models/` / `canonical/` / `blobs/` / `bots/` → `published/` last, excluding
+  `.tmp*` files while preserving exact notification cursors and `/watch`
+  subscribers).
 
 ### Credentials and collector configuration
 
@@ -1305,7 +1309,8 @@ host file (either JSON or `KEY=VALUE`):
 
 Set the non-secret variables in `.env` (read only by `forecaster-collector`,
 never mounted into `forecaster-web`; `runtime.s3_sync` is excluded from
-`config_hash` and `serving_config_hash`):
+`config_hash` and `serving_config_hash`). `S3_PREFIX` must not contain `.`,
+`..`, empty middle segments, or `\`.
 
 ```dotenv
 S3_SYNC_ENABLED=true
@@ -1320,24 +1325,37 @@ S3_MODEL_PULL_ENABLED=true
 S3_ALLOW_PROVISIONAL_PROMOTION=true
 S3_DATASET_PUSH_INTERVAL_MINUTES=360
 S3_SNAPSHOT_PUSH_INTERVAL_MINUTES=720
+S3_BOT_ZH_DATA_DIR=/bot-data-zh
+S3_BOT_EN_DATA_DIR=/bot-data-en
 ```
+
+In `compose.yaml`, `forecaster-collector` mounts `reset-forecaster-bot-data`
+(`/bot-data-zh:ro`) and `reset-forecaster-bot-en-data` (`/bot-data-en:ro`)
+read-only so periodic and manual backups include both bots' `state.json` files
+whenever those volumes contain bot state.
 
 During each `forecaster-collector` round:
 
-1. **Before inference:** sends `HEAD <prefix>models/latest.tar.gz`. When the
-   `ETag` differs from `state/s3-sync.json`, downloads, extracts safely (rejecting
-   `..`, absolute paths, and non-regular entries), and calls `publishModelBundle`.
-   When activated, the same round immediately forecasts with the new model.
-   If the archive is corrupt or rejected by promotion gates (including refusing
-   to downgrade an active `validated` model to `provisional`), that `ETag` is
-   recorded so the collector does not re-download it every 10 minutes; transient
-   network/5xx/truncation download errors leave the `ETag` unprocessed for retry.
-2. **After projection:** exports and uploads `<prefix>datasets/latest.tar.gz`
+1. **Local critical path first:** runs normal collection, normalization,
+   in-memory inference, `serving-snapshot.json` publication, and notification
+   projection *before* touching S3 so slow or failing S3 calls never delay the
+   10-minute forecast window or shift `ceilHour` across an hour boundary.
+2. **Model hot-pull:** sends `HEAD <prefix>models/latest.tar.gz`. When the
+   `ETag` differs from `state/s3-sync.json`, downloads, extracts safely
+   (rejecting `..`, absolute paths, and non-regular entries), and calls
+   `publishModelBundle`. When activated, immediately runs a fast no-collect
+   in-memory re-projection so the new model serves on the same round. Permanent
+   candidate/content rejections record the `ETag` to prevent 10-minute
+   re-download loops; transient network/5xx/truncation errors, local FS errors
+   (such as `ENOSPC`/`EACCES`), and `live_forecast_promotion_guard_blocked`
+   leave the `ETag` unprocessed so later rounds retry.
+3. **Dataset & snapshot push:** exports and uploads `<prefix>datasets/latest.tar.gz`
    whenever `S3_DATASET_PUSH_INTERVAL_MINUTES` has elapsed or the set of
    confirmed `reset_outcome` revisions has changed (set `0` to disable), and
-   uploads `<prefix>snapshots/state-latest.tar.gz` whenever
-   `S3_SNAPSHOT_PUSH_INTERVAL_MINUTES` has elapsed (set `0` to disable).
-3. **Fault isolation:** any S3 timeout, 5xx, network failure, or corrupt bundle
+   streams `<prefix>snapshots/state-latest.tar.gz` whenever
+   `S3_SNAPSHOT_PUSH_INTERVAL_MINUTES` has elapsed (set `0` to disable, after
+   verifying the source directory contains valid non-empty runtime files).
+4. **Fault isolation:** any S3 timeout, 5xx, network failure, or corrupt bundle
    is logged and recorded in `state/s3-sync.json` (`last_error`) without ever
    blocking local collection, inference projection, or notification delivery.
 
@@ -1369,20 +1387,30 @@ node src/cli.mjs batch s3-pull-dataset --output /tmp/training-bundle
 node src/cli.mjs batch s3-push-model --bundle /tmp/model-bundle
 node src/cli.mjs batch s3-pull-model --force-provisional
 
-# Manual full snapshot backup (read-only on /data)
-node src/cli.mjs batch s3-backup
+# Manual full snapshot backup (read-only on /data and optional Bot state volumes)
+node src/cli.mjs batch s3-backup --bot-zh-dir /bot-data-zh --bot-en-dir /bot-data-en
 
-# One-command restore onto a new VPS (refuses non-empty target unless --force)
-node src/cli.mjs batch s3-restore --target /data
+# One-command restore onto a new VPS (refuses non-empty targets unless --force)
+node src/cli.mjs batch s3-restore \
+  --target /data \
+  --bot-zh-dir /bot-data-zh \
+  --bot-en-dir /bot-data-en
 ```
 
-`batch s3-restore` downloads and extracts into a same-filesystem staging
-directory, verifies core runtime directories before moving into the target
-directory, preserves exact `delivery/`, `state/publication-projection.json`,
-`published/publication-events-meta.json`, and `published/forecast-inputs-meta.json`
-cursors so Telegram bots and Web Push never replay historical alerts, and runs
-an offline no-collect projection only if `published/serving-snapshot.json` is
-missing or incompatible.
+`batch s3-restore` stages extraction inside an existing target directory (such
+as a Docker volume mountpoint `/data`) to guarantee same-filesystem renames
+without `EXDEV`, verifies core runtime directories before swapping, restores
+both Telegram bot `state.json` files when `--bot-zh-dir` / `--bot-en-dir` (or
+`S3_BOT_*_DATA_DIR`) are configured, preserves exact `delivery/`,
+`state/publication-projection.json`, `published/publication-events-meta.json`,
+and `published/forecast-inputs-meta.json` cursors so Telegram bots and Web Push
+never replay historical alerts, and runs an offline no-collect projection only
+if `published/serving-snapshot.json` is missing or incompatible. If `/data` is
+ever rolled back independently while a Telegram bot retains an ahead-of-tail
+publication cursor, `GET /api/notifications/events` returns HTTP `409`
+(`publication_cursor_reset_required`, `reason: "ahead_of_tail"`,
+`tail_sequence`), and the bot silently realigns its cursor to `tail_sequence`
+while keeping all subscribers intact.
 
 ## Migrating a v1 data volume to v2 (lossless, zero duplicate alerts)
 

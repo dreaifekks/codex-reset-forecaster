@@ -447,9 +447,19 @@ export async function trainModelBundleFromDataset({
             ? 0
             : (bucket.count / foldRows.length) *
               Math.abs(bucket.mean_prediction - bucket.observed_rate)), 0);
+    const foldLabelFingerprint = hashLabel(
+      [...foldRows]
+        .sort((left, right) => left.anchor.localeCompare(right.anchor))
+        .map((row) => ({
+          anchor: row.anchor,
+          window_end: row.window_end,
+          label: row.label,
+        })),
+    );
     const evaluatedFold = {
       origin: fold.origin,
       end: fold.end,
+      label_fingerprint: foldLabelFingerprint,
       training_event_count: fold.training_event_count,
       training_exposure_hours: fold.training_exposure_hours,
       training_data_hash: foldModel.training_data_hash,

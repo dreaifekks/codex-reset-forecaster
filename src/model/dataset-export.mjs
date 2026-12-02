@@ -641,9 +641,20 @@ export async function exportTrainingBundle(store, config, {
         );
       });
 
+      const foldLabelFingerprint = hashLabel(
+        [...scorableAnchors4h]
+          .sort((left, right) => left.anchor.localeCompare(right.anchor))
+          .map((a) => ({
+            anchor: a.anchor,
+            window_end: a.window_end_4h,
+            label: a.label_4h,
+          })),
+      );
+
       const foldRecord = {
         origin: toUtcIso(origin),
         end: toUtcIso(testEnd),
+        label_fingerprint: foldLabelFingerprint,
         training_event_count: training.eventCount,
         training_exposure_hours: trainingExposureHours,
         baseline_hourly: baselineHourly,
