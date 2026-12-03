@@ -661,3 +661,264 @@ test("migrate-v2 fails closed on invalid paths, existing target DB, corrupt JSON
     /already contains canonical\/canonical\.sqlite/,
   );
 });
+
+test("migrate-v2 preserves nested publication/projection signal refs, semantic-reset-reviews audit blobs, accurate normalization cursors, and enforces active model compatibility", async (t) => {
+  const fixture = await buildRealisticLegacyV2Dir(t);
+  const legacyDir = fixture.legacyDir;
+
+  // 1. Add retired signals referenced ONLY via:
+  //    (a) published/publication-events.jsonl report.forecast.authority_conditioning.signal_ref
+  //    (b) state/publication-projection.json seen_authority_signal_refs & active_authority_signal_ref
+  const sigLines = (
+    await fs.readFile(path.join(legacyDir, "canonical", "normalized_signal.jsonl"), "utf8")
+  )
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  const templateSig = sigLines[0];
+  const makeRetiredSig = (id) => ({
+    ...structuredClone(templateSig),
+    record_id: id,
+    revision: 1,
+    supersedes: null,
+    producer: { name: "rule-claim-extractor", version: "0.0.1-retired" },
+    data: {
+      ...structuredClone(templateSig.data),
+      extraction: {
+        ...structuredClone(templateSig.data.extraction),
+        model_version: "0.0.1-retired",
+        prompt_version: "rules-retired",
+        semantic_policy_hash: `sha256:${"8".repeat(64)}`,
+      },
+    },
+  });
+  const watchNestedSig = makeRetiredSig("sig_retired_watch_nested");
+  const projSeenSig = makeRetiredSig("sig_retired_proj_seen");
+  const projActiveSig = makeRetiredSig("sig_retired_proj_active");
+  await writeJsonl(path.join(legacyDir, "canonical", "normalized_signal.jsonl"), [
+    ...sigLines,
+    watchNestedSig,
+    projSeenSig,
+    projActiveSig,
+  ]);
+
+  const pubEventsPath = path.join(legacyDir, "published", "publication-events.jsonl");
+  const pubLines = (await fs.readFile(pubEventsPath, "utf8"))
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  pubLines[0].report = {
+    ...(pubLines[0].report ?? {}),
+    forecast: {
+      authority_conditioning: {
+        applied: true,
+        signal_ref: { record_id: watchNestedSig.record_id, revision: 1 },
+      },
+    },
+  };
+  await writeJsonl(pubEventsPath, pubLines);
+
+  const projPath = path.join(legacyDir, "state", "publication-projection.json");
+  const existingProj = JSON.parse(
+    await fs.readFile(projPath, "utf8").catch(() => "{}"),
+  );
+  await writeJson(projPath, {
+    ...existingProj,
+    seen_authority_signal_refs: [
+      ...(existingProj.seen_authority_signal_refs ?? []),
+      `${projSeenSig.record_id}@1`,
+    ],
+    active_authority_signal_ref: `${projActiveSig.record_id}@1`,
+  });
+
+  // 2. Add legacy unreferenced audit blob under canonical/blobs/semantic-reset-reviews/
+  const legacyAuditBlobName = `${sha256("legacy-reset-review-audit")}.json`;
+  await writeJson(
+    path.join(legacyDir, "canonical", "blobs", "semantic-reset-reviews", legacyAuditBlobName),
+    { bundle: { anchor_ref: { record_id: "obs_legacy", revision: 1 } }, response: null },
+  );
+
+  // 3. Add an UNEXTRACTED raw_observation (not in normalization.json, no signal)
+  //    AND an older-version-only raw_observation (only in old-gen-1 of normalization.json)
+  const rawLines = (
+    await fs.readFile(path.join(legacyDir, "canonical", "raw_observation.jsonl"), "utf8")
+  )
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  const unextractedObs = rawObservationFromItem(
+    {
+      provider_item_id: "2000000000000009901",
+      canonical_url: "https://x.com/thsottiaux/status/2000000000000009901",
+      published_at: "2026-07-22T17:30:00.000Z",
+      author: { identity_id: "person_tibo_sottiaux", display_handle: "@thsottiaux" },
+      content: {
+        media_type: "text/plain",
+        text: "Codex usage limits reset for all paid users right now.",
+      },
+    },
+    {
+      providerName: "rsshub_x_timeline",
+      providerVersion: "0.8.0",
+      config: { test: true },
+      firstSeenAt: "2026-07-22T17:31:00.000Z",
+      fetchedAt: "2026-07-22T17:31:00.000Z",
+    },
+  );
+  const oldGenOnlyObs = rawObservationFromItem(
+    {
+      provider_item_id: "2000000000000009902",
+      canonical_url: "https://x.com/thsottiaux/status/2000000000000009902",
+      published_at: "2026-07-21T10:00:00.000Z",
+      author: { identity_id: "person_tibo_sottiaux", display_handle: "@thsottiaux" },
+      content: {
+        media_type: "text/plain",
+        text: "Investigating a Codex outage affecting multiple users.",
+      },
+    },
+    {
+      providerName: "rsshub_x_timeline",
+      providerVersion: "0.8.0",
+      config: { test: true },
+      firstSeenAt: "2026-07-21T10:01:00.000Z",
+      fetchedAt: "2026-07-21T10:01:00.000Z",
+    },
+  );
+  await writeJsonl(path.join(legacyDir, "canonical", "raw_observation.jsonl"), [
+    ...rawLines,
+    unextractedObs,
+    oldGenOnlyObs,
+  ]);
+
+  const normPath = path.join(legacyDir, "state", "normalization.json");
+  const normState = JSON.parse(await fs.readFile(normPath, "utf8"));
+  normState.versions["old-gen-1"].processed[`${oldGenOnlyObs.record_id}@1`] = true;
+  await writeJson(normPath, normState);
+
+  const targetDir = path.join(fixture.workDir, "migrated-refs-cursors");
+  const targetConfig = await loadConfig({
+    overrides: {
+      runtime: {
+        data_dir: targetDir,
+        publication: { enabled: true },
+        provisional_bootstrap: { enabled: true, minimum_outcomes: 3 },
+      },
+      model: { outcome_coverage_providers: ["demo"] },
+    },
+  });
+
+  await migrateV2ToSqlite({
+    sourceDir: legacyDir,
+    targetDir,
+    config: targetConfig,
+    now: fixture.now,
+    logger: { info() {}, warn() {}, error() {} },
+  });
+
+  // Verify nested publication/projection retired signals + legacy semantic-reset-reviews blob retained!
+  const store = await new SqliteStore(targetDir).init();
+  t.after(() => store.close());
+  const migratedSignals = await store.all("normalized_signal", { latestOnly: false });
+  const signalIds = new Set(migratedSignals.map((s) => s.record_id));
+  assert.ok(signalIds.has(watchNestedSig.record_id), "Nested watch signal_ref must be preserved");
+  assert.ok(signalIds.has(projSeenSig.record_id), "seen_authority_signal_refs entry must be preserved");
+  assert.ok(signalIds.has(projActiveSig.record_id), "active_authority_signal_ref must be preserved");
+  assert.ok(
+    await fs.stat(
+      path.join(targetDir, "canonical", "blobs", "semantic-reset-reviews", legacyAuditBlobName),
+    ),
+    "Legacy semantic-reset-reviews audit blob must be preserved verbatim",
+  );
+
+  // Verify cursors were NOT forged for unextractedObs or oldGenOnlyObs!
+  const currentVersionKey = normalizationVersionKey(targetConfig);
+  const currentCursors = await store.getNormalizationCursors(currentVersionKey);
+  assert.equal(currentCursors.has(`${unextractedObs.record_id}@1`), false);
+  assert.equal(currentCursors.has(`${oldGenOnlyObs.record_id}@1`), false);
+  const allPriorRefs = await store.getAllPreviouslyProcessedRefs();
+  assert.equal(allPriorRefs.has(`${unextractedObs.record_id}@1`), false);
+  assert.equal(
+    allPriorRefs.has(`${oldGenOnlyObs.record_id}@1`),
+    true,
+    "Older-generation observation must preserve cross-version prior marker",
+  );
+
+  // First post-migration processRecords MUST extract BOTH observations, keeping
+  // original fetched_at for brand-new unextractedObs and anti-backdating available_at=now for oldGenOnlyObs!
+  const postTime = new Date("2026-07-22T18:10:00.000Z");
+  const proc = await processRecords(store, targetConfig, { now: postTime });
+  assert.equal(proc.short_circuited, false);
+  assert.equal(proc.normalized.normalized, 2);
+  const newObsSig = proc.normalized.records.find(
+    (s) => s.data.observation_refs[0].record_id === unextractedObs.record_id,
+  );
+  const oldGenSig = proc.normalized.records.find(
+    (s) => s.data.observation_refs[0].record_id === oldGenOnlyObs.record_id,
+  );
+  assert.ok(newObsSig);
+  assert.equal(newObsSig.data.available_at, "2026-07-22T17:31:00.000Z");
+  assert.ok(oldGenSig);
+  assert.equal(
+    oldGenSig.data.available_at,
+    postTime.toISOString(),
+    "Re-extracted older-generation observation must not backdate available_at",
+  );
+
+  // 4. Missing state/normalization.json must NOT forge cursors for unextracted observations
+  const noNormSrc = path.join(fixture.workDir, "legacy-no-norm");
+  await copyDir(legacyDir, noNormSrc);
+  await fs.rm(path.join(noNormSrc, "state", "normalization.json"));
+  const noNormTarget = path.join(fixture.workDir, "migrated-no-norm");
+  const noNormConfig = await loadConfig({
+    overrides: {
+      runtime: {
+        data_dir: noNormTarget,
+        publication: { enabled: true },
+        provisional_bootstrap: { enabled: true, minimum_outcomes: 3 },
+      },
+      model: { outcome_coverage_providers: ["demo"] },
+    },
+  });
+  await migrateV2ToSqlite({
+    sourceDir: noNormSrc,
+    targetDir: noNormTarget,
+    config: noNormConfig,
+    now: fixture.now,
+    logger: { info() {}, warn() {}, error() {} },
+  });
+  const noNormStore = await new SqliteStore(noNormTarget).init();
+  t.after(() => noNormStore.close());
+  const noNormCursors = await noNormStore.getNormalizationCursors(
+    normalizationVersionKey(noNormConfig),
+  );
+  assert.equal(
+    noNormCursors.has(`${unextractedObs.record_id}@1`),
+    false,
+    "Missing normalization.json must never forge current cursor for unextracted observation",
+  );
+
+  // 5. Incompatible active model contract MUST fail closed (no silent serving_ready: false)
+  const incompatibleTarget = path.join(fixture.workDir, "migrated-incompatible-model");
+  const mismatchedConfig = await loadConfig({
+    overrides: {
+      runtime: {
+        data_dir: incompatibleTarget,
+        publication: { enabled: true },
+        provisional_bootstrap: { enabled: true, minimum_outcomes: 3 },
+      },
+      // Different outcome_coverage_providers changes model_contract_hash!
+      model: { outcome_coverage_providers: ["x"] },
+    },
+  });
+  await assert.rejects(
+    () =>
+      migrateV2ToSqlite({
+        sourceDir: legacyDir,
+        targetDir: incompatibleTarget,
+        config: mismatchedConfig,
+        now: fixture.now,
+        logger: { info() {}, warn() {}, error() {} },
+      }),
+    /incompatible with target config contract/i,
+  );
+});

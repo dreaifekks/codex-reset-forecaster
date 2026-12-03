@@ -13,6 +13,9 @@ import {
 } from "../src/core/prediction-contract.mjs";
 import { assertCanonicalRecord } from "../src/core/validate-record.mjs";
 import { publicationDeliveryKey } from "../src/notifications/ledger.mjs";
+import { rawObservationFromItem } from "../src/providers/raw.mjs";
+import { extractSignal } from "../src/pipeline/extract.mjs";
+import { buildRecentEvidenceProjection } from "../src/pipeline/collect-and-project.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const schemaPath = path.join(root, "schemas", "reset-intel.schema.json");
@@ -395,7 +398,146 @@ for (const fileName of exampleFiles) {
   }
 }
 
+function assertExactObjectKeys(value, expectedKeys, label) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    fail(`${label} must be a JSON object`);
+  }
+  const actual = Object.keys(value).sort();
+  const expected = [...expectedKeys].sort();
+  if (
+    actual.length !== expected.length ||
+    actual.some((key, idx) => key !== expected[idx])
+  ) {
+    fail(
+      `${label} keys mismatch: expected [${expected.join(", ")}], got [${actual.join(", ")}]`,
+    );
+  }
+}
+
+function validateProjectedImpactEpisode(episode, impactSchema, impactClassSchema, label) {
+  assertExactObjectKeys(episode, impactSchema.required, label);
+  assertExactObjectKeys(
+    episode,
+    Object.keys(impactSchema.properties),
+    `${label} properties`,
+  );
+  validateRecordRef(episode.episode_ref, `${label}.episode_ref`);
+  if (!impactSchema.properties.state.enum.includes(episode.state)) {
+    fail(`${label}.state is invalid: ${episode.state}`);
+  }
+  if (!impactSchema.properties.trend.enum.includes(episode.trend)) {
+    fail(`${label}.trend is invalid: ${episode.trend}`);
+  }
+  if (!impactSchema.properties.category.enum.includes(episode.category)) {
+    fail(`${label}.category is invalid: ${episode.category}`);
+  }
+  if (!isUtc(episode.as_of)) fail(`${label}.as_of must be UTC`);
+  if (episode.policy_version !== impactSchema.properties.policy_version.const) {
+    fail(`${label}.policy_version mismatch`);
+  }
+  if (!/^sha256:[a-f0-9]{64}$/.test(episode.policy_config_hash ?? "")) {
+    fail(`${label}.policy_config_hash invalid`);
+  }
+  if (!impactSchema.properties.update_kind.enum.includes(episode.update_kind)) {
+    fail(`${label}.update_kind is invalid: ${episode.update_kind}`);
+  }
+  assertProbability(episode.current_pressure, `${label}.current_pressure`);
+  assertProbability(episode.peak_pressure, `${label}.peak_pressure`);
+  const pcSchema = impactSchema.properties.pressure_components;
+  assertExactObjectKeys(episode.pressure_components, pcSchema.required, `${label}.pressure_components`);
+  for (const field of [
+    "severity",
+    "affected_scope",
+    "lifecycle",
+    "persistence",
+    "corroboration",
+    "freshness",
+    "workaround",
+  ]) {
+    assertProbability(episode.pressure_components[field], `${label}.pressure_components.${field}`);
+  }
+  if (
+    !Number.isInteger(episode.pressure_components.independent_evidence_count) ||
+    episode.pressure_components.independent_evidence_count < 1 ||
+    typeof episode.pressure_components.active_duration_hours !== "number" ||
+    episode.pressure_components.active_duration_hours < 0 ||
+    typeof episode.pressure_components.hours_since_last_independent_update !== "number" ||
+    episode.pressure_components.hours_since_last_independent_update < 0
+  ) {
+    fail(`${label}.pressure_components numeric fields invalid`);
+  }
+  assertExactObjectKeys(
+    episode.current_impact,
+    impactClassSchema.required,
+    `${label}.current_impact`,
+  );
+  if (!isUtc(episode.first_observed_at) || !isUtc(episode.last_independent_update_at)) {
+    fail(`${label} timestamps must be UTC`);
+  }
+  if (!Array.isArray(episode.evidence) || episode.evidence.length < 1) {
+    fail(`${label}.evidence must be a non-empty array`);
+  }
+  const evItemSchema = impactSchema.properties.evidence.items;
+  for (const [idx, item] of episode.evidence.entries()) {
+    assertExactObjectKeys(item, evItemSchema.required, `${label}.evidence[${idx}]`);
+    validateRecordRef(item.signal_ref, `${label}.evidence[${idx}].signal_ref`);
+    if (typeof item.independence_group_id !== "string" || item.independence_group_id.length === 0) {
+      fail(`${label}.evidence[${idx}].independence_group_id invalid`);
+    }
+    if (!evItemSchema.properties.relation.enum.includes(item.relation)) {
+      fail(`${label}.evidence[${idx}].relation invalid`);
+    }
+  }
+}
+
+const impactSampleObs = rawObservationFromItem(
+  {
+    provider_item_id: "2099000000000000001",
+    canonical_url: "https://x.com/thsottiaux/status/2099000000000000001",
+    published_at: "2026-07-20T12:00:00.000Z",
+    author: {
+      identity_id: "person_tibo_sottiaux",
+      display_handle: "@thsottiaux",
+    },
+    content: {
+      media_type: "text/plain",
+      text: "We are investigating an elevated Codex outage affecting multiple users.",
+    },
+  },
+  {
+    providerName: "rsshub_x_timeline",
+    providerVersion: "0.8.0",
+    config: { validate: true },
+    firstSeenAt: "2026-07-20T12:02:00.000Z",
+    fetchedAt: "2026-07-20T12:02:00.000Z",
+  },
+);
+const impactSampleSignal = extractSignal(impactSampleObs, defaultConfig, {
+  createdAt: "2026-07-20T12:02:00.000Z",
+  availableAt: "2026-07-20T12:02:00.000Z",
+});
+if (!impactSampleSignal) {
+  fail("Failed to extract synthetic impact signal for impactEpisode projection contract check");
+}
+const projectedEvidence = await buildRecentEvidenceProjection(null, defaultConfig, {
+  at: new Date("2026-07-20T12:30:00.000Z"),
+  observations: [impactSampleObs],
+  signals: [impactSampleSignal],
+});
+if (!Array.isArray(projectedEvidence.impact_episodes) || projectedEvidence.impact_episodes.length === 0) {
+  fail("buildRecentEvidenceProjection produced zero impact_episodes for contract check");
+}
+for (const [idx, episode] of projectedEvidence.impact_episodes.entries()) {
+  validateProjectedImpactEpisode(
+    episode,
+    schema.$defs.impactEpisode,
+    schema.$defs.impactClassification,
+    `projectedEvidence.impact_episodes[${idx}]`,
+  );
+}
+
 console.log(
-  `Validated 5 JSON schemas, ${exampleFiles.length} canonical example records, and ` +
+  `Validated 5 JSON schemas, ${exampleFiles.length} canonical example records, ` +
+  `${projectedEvidence.impact_episodes.length} projected impact episode, and ` +
   "1 non-canonical publication event.",
 );

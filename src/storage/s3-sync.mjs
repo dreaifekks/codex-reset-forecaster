@@ -9,7 +9,11 @@ import {
   assertPortableModel,
   MODEL_BUNDLE_SCHEMA_VERSION,
 } from "../model/portable-model.mjs";
-import { backupSqliteFile, SqliteStore } from "../store/sqlite-store.mjs";
+import {
+  backupSqliteFile,
+  detectUnmigratedJsonlFiles,
+  SqliteStore,
+} from "../store/sqlite-store.mjs";
 import {
   createS3Client,
   normalizeAndValidateS3Prefix,
@@ -29,13 +33,15 @@ export const S3_SYNC_STATE_SCHEMA_VERSION = "s3-sync-state/1";
 
 /**
  * Fixed top-level read order during hot backups:
- * 1. state/ (cursors and projection metadata) FIRST
- * 2. delivery/, models/, canonical/, blobs/
- * 3. (optional bots/zh-CN/, bots/en/ read before published/)
- * 4. published/ (append-only publication-events.jsonl & forecast-inputs.jsonl) LAST
+ * 1. state/, delivery/, models/
+ * 2. atomic SQLite online snapshot -> canonical/canonical.sqlite (via node:sqlite backup())
+ * 3. canonical/blobs/ (append-only blobs scanned AFTER freezing SQLite so blobs >= DB refs)
+ * 4. optional bots/zh-CN/, bots/en/ (before published/ so published logs >= bot cursors)
+ * 5. published/ (append-only publication-events.jsonl & forecast-inputs.jsonl) LAST
  *
- * This guarantees archived log sequences are always >= archived cursor metadata
- * even if the collector appends new events mid-backup.
+ * This guarantees archived blobs are a superset of all references in the frozen
+ * SQLite DB and archived log sequences are always >= archived cursor metadata
+ * even if the collector writes concurrently mid-backup.
  */
 export const SNAPSHOT_ROOT_DIRS = Object.freeze([
   "state",
@@ -45,6 +51,8 @@ export const SNAPSHOT_ROOT_DIRS = Object.freeze([
   "blobs",
   "published",
 ]);
+
+const PRE_CANONICAL_SNAPSHOT_DIRS = new Set(["state", "delivery", "models"]);
 
 const SNAPSHOT_ROOT_SET = new Set(SNAPSHOT_ROOT_DIRS);
 const SNAPSHOT_REQUIRED_ANY_DIRS = ["canonical", "published", "state"];
@@ -211,13 +219,19 @@ function snapshotFilter(relPath, entry) {
   return SNAPSHOT_ROOT_SET.has(topSegment);
 }
 
-function snapshotBeforePublishedFilter(relPath, entry) {
+function snapshotPreCanonicalFilter(relPath, entry) {
+  if (!snapshotFilter(relPath, entry)) return false;
+  const topSegment = relPath.split("/")[0];
+  return PRE_CANONICAL_SNAPSHOT_DIRS.has(topSegment);
+}
+
+function snapshotCanonicalBlobsFilter(relPath, entry) {
   if (!snapshotFilter(relPath, entry)) return false;
   if (relPath === "canonical/canonical.sqlite" || isSqliteSidecarFileName(entry.name)) {
     return false;
   }
   const topSegment = relPath.split("/")[0];
-  return topSegment !== "published";
+  return topSegment === "canonical" || topSegment === "blobs";
 }
 
 function snapshotPublishedOnlyFilter(relPath, entry) {
@@ -617,6 +631,7 @@ export async function backupSnapshotToS3(
     maxTotalBytes = DEFAULT_MAX_TOTAL_BYTES,
     client = null,
     clientOptions = {},
+    beforeSqliteBackup = null,
   } = {},
 ) {
   const backupTime = new Date(now);
@@ -657,10 +672,12 @@ export async function backupSnapshotToS3(
   const keys = s3ObjectKeys(config?.runtime?.s3_sync?.prefix ?? "");
 
   // Stream into gzip in fixed hot-backup order:
-  //   1. state/, delivery/, models/, canonical/blobs/ (excluding live SQLite + WAL/SHM)
-  //   2. atomic SQLite online snapshot -> canonical/canonical.sqlite (consistent, zero -wal/-shm)
-  //   3. optional bots/zh-CN/ and bots/en/ (before published/ so published logs >= bot cursors)
-  //   4. published/ LAST (append-only logs >= state/, canonical/, & bots/ cursors)
+  //   1. state/, delivery/, models/
+  //   2. atomic SQLite online snapshot -> canonical/canonical.sqlite (consistent, zero -wal/-shm;
+  //      staged on the data volume itself rather than 64 MiB /tmp tmpfs)
+  //   3. append-only canonical/blobs/ AFTER SQLite freeze (guarantees blobs >= DB refs)
+  //   4. optional bots/zh-CN/ and bots/en/ (before published/ so published logs >= bot cursors)
+  //   5. published/ LAST (append-only logs >= state/, canonical/, & bots/ cursors)
   const packer = createTarGzPacker({
     maxFiles,
     maxTotalBytes,
@@ -671,11 +688,11 @@ export async function backupSnapshotToS3(
   let packed;
   let sqliteSnapshotDir = null;
   try {
-    const prePublished = await packer.addDirectory(absDataDir, {
-      filter: snapshotBeforePublishedFilter,
+    const preCanonical = await packer.addDirectory(absDataDir, {
+      filter: snapshotPreCanonicalFilter,
       topLevelOrder: SNAPSHOT_ROOT_DIRS,
     });
-    coreFiles += prePublished.files;
+    coreFiles += preCanonical.files;
 
     const sourceSqlitePath = path.join(absDataDir, "canonical", "canonical.sqlite");
     const hasSqliteDb = await fs.stat(sourceSqlitePath).then(
@@ -686,8 +703,11 @@ export async function backupSnapshotToS3(
       },
     );
     if (hasSqliteDb) {
+      if (typeof beforeSqliteBackup === "function") {
+        await beforeSqliteBackup();
+      }
       sqliteSnapshotDir = await fs.mkdtemp(
-        path.join(os.tmpdir(), "reset-s3-sqlite-backup-"),
+        path.join(absDataDir, ".tmp-s3-sqlite-backup-"),
       );
       const snapshotDbPath = path.join(sqliteSnapshotDir, "canonical.sqlite");
       await backupSqliteFile(sourceSqlitePath, snapshotDbPath);
@@ -696,7 +716,15 @@ export async function backupSnapshotToS3(
         "canonical/canonical.sqlite",
       );
       coreFiles += sqliteAdded.files;
+      await fs.rm(sqliteSnapshotDir, { recursive: true, force: true }).catch(() => {});
+      sqliteSnapshotDir = null;
     }
+
+    const canonicalBlobs = await packer.addDirectory(absDataDir, {
+      filter: snapshotCanonicalBlobsFilter,
+      topLevelOrder: SNAPSHOT_ROOT_DIRS,
+    });
+    coreFiles += canonicalBlobs.files;
 
     for (const [localeKey, rawBotDir] of [
       ["zh-CN", botZhDir],
@@ -822,10 +850,19 @@ async function swapStagedTarget(plan) {
   const rollbackBase = path.basename(rollbackDir);
   const movedExisting = [];
   const movedStaged = [];
+  let swapFinished = false;
 
   async function restoreRollback() {
-    for (const name of movedStaged) {
-      await fs.rm(path.join(absTarget, name), { recursive: true, force: true }).catch(() => {});
+    if (swapFinished) {
+      const currentEntries = await fs.readdir(absTarget).catch(() => []);
+      for (const name of currentEntries) {
+        if (insideTarget && (name === stagingBase || name === rollbackBase)) continue;
+        await fs.rm(path.join(absTarget, name), { recursive: true, force: true }).catch(() => {});
+      }
+    } else {
+      for (const name of movedStaged) {
+        await fs.rm(path.join(absTarget, name), { recursive: true, force: true }).catch(() => {});
+      }
     }
     for (const name of movedExisting) {
       await fs.rename(path.join(rollbackDir, name), path.join(absTarget, name)).catch(() => {});
@@ -845,6 +882,7 @@ async function swapStagedTarget(plan) {
       await fs.rename(path.join(stagingDir, name), path.join(absTarget, name));
       movedStaged.push(name);
     }
+    swapFinished = true;
     return {
       async commit() {
         await fs.rm(rollbackDir, { recursive: true, force: true });
@@ -866,6 +904,36 @@ async function readJsonSafe(filePath, fallback = null) {
     return JSON.parse(await fs.readFile(filePath, "utf8"));
   } catch {
     return fallback;
+  }
+}
+
+async function validatePublishedJsonFiles(publishedDir) {
+  let entries;
+  try {
+    entries = await fs.readdir(publishedDir, { withFileTypes: true });
+  } catch (error) {
+    if (error.code === "ENOENT") return;
+    throw error;
+  }
+  for (const entry of entries) {
+    if (!entry.isFile() || isTempFileName(entry.name) || !entry.name.endsWith(".json")) {
+      continue;
+    }
+    const filePath = path.join(publishedDir, entry.name);
+    let parsed;
+    try {
+      parsed = JSON.parse(await fs.readFile(filePath, "utf8"));
+    } catch (error) {
+      throw new Error(
+        `Corrupt JSON in restored published/${entry.name}: ${error.message}`,
+        { cause: error },
+      );
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error(
+        `Invalid JSON object in restored published/${entry.name}`,
+      );
+    }
   }
 }
 
@@ -905,6 +973,7 @@ export async function restoreSnapshotFromS3(
     clientOptions = {},
     logger = console,
     beforeSwap = null,
+    projectFn = null,
   } = {},
 ) {
   const restoreTime = new Date(now);
@@ -985,8 +1054,8 @@ export async function restoreSnapshotFromS3(
       );
     }
 
-    // Pre-swap SQLite integrity verification so a corrupt archive fails before
-    // mutating any live target directory.
+    // Pre-swap SQLite integrity and legacy JSONL rejection so an incompatible or
+    // corrupt archive fails before mutating any live target directory.
     const stagedSqlitePath = path.join(
       corePlan.stagingDir,
       "canonical",
@@ -999,7 +1068,20 @@ export async function restoreSnapshotFromS3(
         throw error;
       },
     );
-    if (hasStagedSqlite) {
+    if (!hasStagedSqlite) {
+      const { legacyV2Files, legacyV1Files } = detectUnmigratedJsonlFiles(
+        corePlan.stagingDir,
+      );
+      const legacyFiles = [...legacyV2Files, ...legacyV1Files];
+      if (legacyFiles.length > 0) {
+        const hint = legacyV2Files.length > 0 ? "migrate-v2" : "migrate-v1";
+        throw new Error(
+          `Snapshot archive contains legacy JSONL canonical files (${legacyFiles.slice(0, 5).join(", ")}) ` +
+          `without canonical/canonical.sqlite. Legacy JSONL snapshots cannot be restored directly into SQLite runtime; ` +
+          `extract the archive and run ${hint} first.`,
+        );
+      }
+    } else {
       const verifyStore = new SqliteStore(corePlan.stagingDir, {
         readOnly: true,
         logger,
@@ -1010,6 +1092,12 @@ export async function restoreSnapshotFromS3(
         if (!check.ok) {
           throw new Error(
             `Restored SQLite snapshot failed integrity check: ${(check.messages ?? []).join("; ")}`,
+          );
+        }
+        const missingTables = verifyStore.missingRequiredTables();
+        if (missingTables.length > 0) {
+          throw new Error(
+            `Restored SQLite snapshot is missing required schema table(s): ${missingTables.join(", ")}`,
           );
         }
         await verifyStore.all("raw_observation");
@@ -1048,9 +1136,12 @@ export async function restoreSnapshotFromS3(
       force: true,
     });
 
-    // Phase 3: Swap ALL targets; if any target swap throws, roll back every
-    // already-swapped sibling in reverse order before re-throwing.
+    // Phase 3: Swap ALL targets, validate restored SQLite & published/*.json,
+    // and run any required offline projection BEFORE committing (deleting
+    // rollback directories). Any failure rolls back every swapped target in
+    // reverse order before re-throwing.
     const swapped = [];
+    let offlineProjected = false;
     try {
       for (const plan of swapPlans) {
         if (typeof beforeSwap === "function") {
@@ -1059,6 +1150,47 @@ export async function restoreSnapshotFromS3(
         const handle = await swapStagedTarget(plan);
         swapped.push(handle);
       }
+
+      await validatePublishedJsonFiles(path.join(absTarget, "published"));
+
+      const restoredStore = await new SqliteStore(absTarget, { logger }).init();
+      try {
+        const check = restoredStore.quickCheck();
+        if (!check.ok) {
+          throw new Error(
+            `Restored SQLite store failed post-swap integrity check: ${(check.messages ?? []).join("; ")}`,
+          );
+        }
+        const missingTables = restoredStore.missingRequiredTables();
+        if (missingTables.length > 0) {
+          throw new Error(
+            `Restored SQLite store is missing required schema table(s): ${missingTables.join(", ")}`,
+          );
+        }
+        const existingSnapshot = await restoredStore.readPublishedJson(
+          "serving-snapshot",
+          null,
+        );
+        if (!isServingSnapshotUsable(existingSnapshot, { config })) {
+          const runProjection =
+            typeof projectFn === "function"
+              ? projectFn
+              : (await import("../pipeline/collect-and-project.mjs")).collectAndProject;
+          await runProjection(restoredStore, config, {
+            now: restoreTime,
+            collect: false,
+            process: false,
+            projectNotifications: false,
+            s3Sync: false,
+          });
+          offlineProjected = true;
+        }
+      } finally {
+        restoredStore.close();
+      }
+
+      await validatePublishedJsonFiles(path.join(absTarget, "published"));
+
       for (const handle of swapped) {
         await handle.commit();
       }
@@ -1067,27 +1199,6 @@ export async function restoreSnapshotFromS3(
         await handle.rollback().catch(() => {});
       }
       throw error;
-    }
-
-    const restoredStore = await new SqliteStore(absTarget, { logger }).init();
-    let offlineProjected = false;
-    try {
-      const existingSnapshot = await restoredStore
-        .readPublishedJson("serving-snapshot", null)
-        .catch(() => null);
-      if (!isServingSnapshotUsable(existingSnapshot, { config })) {
-        const { collectAndProject } = await import("../pipeline/collect-and-project.mjs");
-        await collectAndProject(restoredStore, config, {
-          now: restoreTime,
-          collect: false,
-          process: false,
-          projectNotifications: false,
-          s3Sync: false,
-        });
-        offlineProjected = true;
-      }
-    } finally {
-      restoredStore.close();
     }
 
     const [pubMeta, inputMeta, finalSnapshot] = await Promise.all([

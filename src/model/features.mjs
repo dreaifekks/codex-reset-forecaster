@@ -164,6 +164,7 @@ function providerHealthFromStates(
   providerStates,
   config,
   outcomeCoverageProviders,
+  cutoffMs,
   fallback,
 ) {
   if (!providerStates || typeof providerStates !== "object") return fallback;
@@ -177,15 +178,17 @@ function providerHealthFromStates(
     if (outcomeCoverageProviders && !outcomeCoverageProviders.has(providerId)) {
       continue;
     }
-    matching.push(state.last_health);
+    const observedMs = Date.parse(state.last_health.observed_at);
+    if (!Number.isFinite(observedMs) || observedMs > cutoffMs) {
+      continue;
+    }
+    matching.push({ health: state.last_health, observedMs });
   }
   if (matching.length === 0) return fallback;
   const latest = matching
-    .sort((left, right) =>
-      String(left.observed_at ?? "").localeCompare(String(right.observed_at ?? ""))
-    )
+    .sort((left, right) => left.observedMs - right.observedMs)
     .at(-1);
-  return latest?.ok === true ? 1 : 0;
+  return latest?.health?.ok === true ? 1 : 0;
 }
 
 function exactRefKey(ref) {
@@ -331,6 +334,7 @@ export function prepareAsOfFeatureContext({
         providerStates,
         config,
         outcomeCoverageProviders,
+        cutoffMs,
         coverage,
       )
     : coverage;

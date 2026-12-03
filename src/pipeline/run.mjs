@@ -93,7 +93,14 @@ function hasDueResetReviewRetries(resetReviewState, config, nowMs) {
   const expectedPolicyHash = hashLabel(resetReviewPolicy(config));
   const refreshMs = Number(policy.refresh_interval_hours ?? 6) * HOUR_MS;
   for (const entry of Object.values(reviews)) {
-    if (!entry || entry.decision === "confirmed") continue;
+    if (!entry) continue;
+    if (entry.pending_recheck_after) {
+      const recheckMs = Date.parse(entry.pending_recheck_after);
+      if (!Number.isFinite(recheckMs) || nowMs >= recheckMs) {
+        return true;
+      }
+    }
+    if (entry.decision === "confirmed") continue;
     if (entry.policy_hash !== expectedPolicyHash) return true;
     if (entry.response_hash) continue;
     if (entry.attempted_at === null) return true;
@@ -108,11 +115,14 @@ function hasDueResetReviewRetries(resetReviewState, config, nowMs) {
 }
 
 async function readCanonicalWatermarks(store) {
-  const [raw, signals, candidates, outcomes, cursorGen] = await Promise.all([
+  const [raw, signals, candidates, outcomes, audit, cursorGen] = await Promise.all([
     store.recordWatermark("raw_observation"),
     store.recordWatermark("normalized_signal"),
     store.recordWatermark("event_candidate"),
     store.recordWatermark("reset_outcome"),
+    typeof store.auditWatermark === "function"
+      ? store.auditWatermark()
+      : Promise.resolve({ count: 0, max_seq: 0 }),
     store.getMeta("cursor_generation", 0),
   ]);
   return {
@@ -120,6 +130,7 @@ async function readCanonicalWatermarks(store) {
     normalized_signal: signals,
     event_candidate: candidates,
     reset_outcome: outcomes,
+    audit_events: audit,
     cursor_generation: Number(cursorGen ?? 0),
   };
 }
@@ -132,6 +143,7 @@ function watermarksEqual(left, right) {
     "normalized_signal",
     "event_candidate",
     "reset_outcome",
+    "audit_events",
   ]) {
     if (
       left[type]?.count !== right[type]?.count ||
@@ -143,7 +155,11 @@ function watermarksEqual(left, right) {
   return true;
 }
 
-export async function processRecords(store, config, { now = new Date() } = {}) {
+export async function processRecords(
+  store,
+  config,
+  { now = new Date(), resetReviewAssessor = null, resetReviewClock = undefined } = {},
+) {
   const nowDate = new Date(now);
   const nowMs = nowDate.getTime();
   const supportsWatermark =
@@ -155,6 +171,7 @@ export async function processRecords(store, config, { now = new Date() } = {}) {
     ? processContractSignature(config, nowDate)
     : null;
 
+  let preWatermarks = null;
   if (supportsWatermark) {
     const [previousWatermark, currentWatermarks, resetReviewState] =
       await Promise.all([
@@ -165,6 +182,7 @@ export async function processRecords(store, config, { now = new Date() } = {}) {
           ? store.readState("reset-review", { reviews: {} })
           : Promise.resolve(null),
       ]);
+    preWatermarks = currentWatermarks;
     const resetReviewStateHash = resetReviewState
       ? hashLabel(resetReviewState)
       : null;
@@ -210,7 +228,11 @@ export async function processRecords(store, config, { now = new Date() } = {}) {
   }
 
   const normalized = await normalizeNewObservations(store, config, { now: nowDate });
-  const resetReview = await reviewResetClaims(store, config, { now: nowDate });
+  const resetReview = await reviewResetClaims(store, config, {
+    now: nowDate,
+    ...(resetReviewAssessor ? { assessor: resetReviewAssessor } : {}),
+    ...(resetReviewClock ? { clock: resetReviewClock } : {}),
+  });
   const processedAt = resetReview.completed_at
     ? new Date(Math.max(nowMs, Date.parse(resetReview.completed_at)))
     : nowDate;
@@ -225,14 +247,33 @@ export async function processRecords(store, config, { now = new Date() } = {}) {
         ? store.readState("reset-review", { reviews: {} })
         : Promise.resolve(null),
     ]);
-    await store.setMeta(PROCESS_WATERMARK_META_KEY, {
-      contract_signature: processContractSignature(config, processedAt),
-      reset_review_state_hash: postResetReviewState
-        ? hashLabel(postResetReviewState)
-        : null,
-      watermarks: postWatermarks,
-      processed_at: processedAt.toISOString(),
-    });
+    // processRecords never inserts raw_observation or audit_events and never
+    // bumps cursor_generation. If any of those advanced concurrently while
+    // this run was executing, do not record postWatermarks as processed so the
+    // next round immediately catches up instead of short-circuiting.
+    const concurrentExternalAdvance =
+      preWatermarks !== null &&
+      (
+        preWatermarks.raw_observation.count !== postWatermarks.raw_observation.count ||
+        preWatermarks.raw_observation.max_seq !== postWatermarks.raw_observation.max_seq ||
+        preWatermarks.audit_events.count !== postWatermarks.audit_events.count ||
+        preWatermarks.audit_events.max_seq !== postWatermarks.audit_events.max_seq ||
+        preWatermarks.cursor_generation !== postWatermarks.cursor_generation
+      );
+    if (concurrentExternalAdvance) {
+      if (typeof store.deleteMeta === "function") {
+        await store.deleteMeta(PROCESS_WATERMARK_META_KEY);
+      }
+    } else {
+      await store.setMeta(PROCESS_WATERMARK_META_KEY, {
+        contract_signature: processContractSignature(config, processedAt),
+        reset_review_state_hash: postResetReviewState
+          ? hashLabel(postResetReviewState)
+          : null,
+        watermarks: postWatermarks,
+        processed_at: processedAt.toISOString(),
+      });
+    }
   }
 
   return {

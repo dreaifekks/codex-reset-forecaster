@@ -5,6 +5,10 @@ import {
   NOTIFICATION_THRESHOLD_CALIBRATION_VERSION,
   UI_NOTIFICATION_HORIZON_HOURS,
 } from "../core/calibration-contract.mjs";
+import {
+  extractorContract,
+  matchesExtractorContract,
+} from "../core/extractor-contract.mjs";
 import { sha256, stableStringify } from "../core/hash.mjs";
 import { primaryEvidenceAllowed } from "../core/sources.mjs";
 import { immutableModelPayload, SqliteStore } from "../store/sqlite-store.mjs";
@@ -719,6 +723,7 @@ export async function migrateV1ToV2({
   // 1. Load canonical fact JSONL files into canonical/canonical.sqlite (dropping health probes & impact_episode)
   let totalCanonicalRecords = 0;
   let migratedObservations = [];
+  let migratedSignals = [];
   for (const type of CANONICAL_FILES) {
     const srcPath = await resolveCanonicalRecordPath(absSource, type);
     const parsed = await readCompleteJsonlLines(srcPath);
@@ -737,6 +742,7 @@ export async function migrateV1ToV2({
       for (const rec of records) enqueueBlobsFromValue(rec, false);
     }
     if (type === "raw_observation") migratedObservations = records;
+    if (type === "normalized_signal") migratedSignals = records;
     totalCanonicalRecords += records.length;
     report.canonical[type] = {
       records: records.length,
@@ -745,23 +751,80 @@ export async function migrateV1ToV2({
     };
   }
 
-  // Seed SQLite normalization_cursors so retained historical observations do not
-  // re-run extraction or overwrite available_at on the first post-migration tick.
+  // Seed SQLite normalization_cursors strictly from verified evidence of prior
+  // normalization (never forging current-version cursors for unextracted or
+  // older-extractor observations).
   if (migratedObservations.length > 0 && config?.extractor) {
     const versionKey = normalizationVersionKey(config);
+    const expectedExtractor = extractorContract(config);
     const contextSignatures = computeObservationContextSignatures(
       migratedObservations,
       config,
     );
-    const cursorEntries = migratedObservations
-      .filter((observation) => primaryEvidenceAllowed(observation, config))
-      .map((observation) => ({
-        record_id: observation.record_id,
-        revision: observation.revision,
-        context_signature:
-          contextSignatures.get(`${observation.record_id}@${observation.revision}`) ??
-          null,
-      }));
+    const normState = await readJsonIfExists(
+      path.join(absSource, "state", "normalization.json"),
+    );
+    const normVersions =
+      normState &&
+      typeof normState.versions === "object" &&
+      normState.versions !== null
+        ? normState.versions
+        : null;
+    const currentVersionEntry = normVersions?.[versionKey] ?? null;
+    const currentProcessedMap = currentVersionEntry?.processed ?? null;
+    const currentPriorSigs = currentVersionEntry?.context_signatures ?? {};
+
+    const allPriorProcessedRefs = new Set();
+    if (normVersions) {
+      for (const state of Object.values(normVersions)) {
+        for (const [ref, done] of Object.entries(state?.processed ?? {})) {
+          if (done === true) allPriorProcessedRefs.add(ref);
+        }
+      }
+    }
+    const currentSignalObsRefs = new Set();
+    for (const signal of migratedSignals) {
+      const firstRef = signal?.data?.observation_refs?.[0];
+      if (!firstRef?.record_id || firstRef?.revision == null) continue;
+      const obsKey = `${firstRef.record_id}@${firstRef.revision}`;
+      allPriorProcessedRefs.add(obsKey);
+      if (
+        matchesExtractorContract(signal, expectedExtractor) &&
+        (!config?.taxonomy_version ||
+          signal?.data?.taxonomy_version === config.taxonomy_version)
+      ) {
+        currentSignalObsRefs.add(obsKey);
+      }
+    }
+
+    const eligibleObs = migratedObservations.filter((observation) =>
+      primaryEvidenceAllowed(observation, config),
+    );
+    const cursorEntries = [];
+    const priorOnlyEntries = [];
+    for (const observation of eligibleObs) {
+      const ref = `${observation.record_id}@${observation.revision}`;
+      const alreadyCurrent =
+        currentProcessedMap?.[ref] === true || currentSignalObsRefs.has(ref);
+      if (alreadyCurrent) {
+        cursorEntries.push({
+          record_id: observation.record_id,
+          revision: observation.revision,
+          context_signature: Object.prototype.hasOwnProperty.call(
+            currentPriorSigs,
+            ref,
+          )
+            ? currentPriorSigs[ref]
+            : (contextSignatures.get(ref) ?? null),
+        });
+      } else if (allPriorProcessedRefs.has(ref)) {
+        priorOnlyEntries.push({
+          record_id: observation.record_id,
+          revision: observation.revision,
+          context_signature: null,
+        });
+      }
+    }
     if (cursorEntries.length > 0) {
       report.normalization_cursors_seeded =
         await targetStore.upsertNormalizationCursors(
@@ -769,6 +832,13 @@ export async function migrateV1ToV2({
           cursorEntries,
           nowIso,
         );
+    }
+    if (priorOnlyEntries.length > 0) {
+      await targetStore.upsertNormalizationCursors(
+        "__migrated_prior__",
+        priorOnlyEntries,
+        nowIso,
+      );
     }
   }
 

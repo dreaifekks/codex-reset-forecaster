@@ -1,11 +1,15 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { loadConfig } from "../src/core/config.mjs";
+import { promisify } from "node:util";
+import { loadConfig, projectRoot } from "../src/core/config.mjs";
+import { extractorContract } from "../src/core/extractor-contract.mjs";
 import { hashLabel } from "../src/core/hash.mjs";
 import { createRecord, producer, recordRef } from "../src/core/records.mjs";
+import { prepareAsOfFeatureContext } from "../src/model/features.mjs";
 import { rawObservationFromItem } from "../src/providers/raw.mjs";
 import { processRecords } from "../src/pipeline/run.mjs";
 import { resetReviewPolicy } from "../src/semantic-assistance/reset-review.mjs";
@@ -13,6 +17,8 @@ import {
   CANONICAL_RECORD_TYPES,
   SqliteStore,
 } from "../src/store/sqlite-store.mjs";
+
+const execFileAsync = promisify(execFile);
 
 function makeRawObservation({
   id = "status-100",
@@ -432,4 +438,256 @@ test("processRecords short-circuits on idle rounds and invalidates on new record
     now: new Date("2026-07-20T20:05:00.000Z"),
   });
   assert.equal(dueRetry.short_circuited, false);
+});
+
+test("SqliteStore fails closed on unmigrated legacy v2 and v1 JSONL directories in writable and readOnly modes", async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "reset-sqlite-legacy-guard-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+
+  // 1. Legacy v2 directory with canonical/raw_observation.jsonl and no canonical.sqlite
+  const legacyV2 = path.join(root, "legacy-v2");
+  await fs.mkdir(path.join(legacyV2, "canonical"), { recursive: true });
+  await fs.writeFile(
+    path.join(legacyV2, "canonical", "raw_observation.jsonl"),
+    `${JSON.stringify(makeRawObservation({ id: "2000000000000000301" }))}\n`,
+    "utf8",
+  );
+
+  await assert.rejects(
+    () => new SqliteStore(legacyV2).init(),
+    (err) => err.code === "UNMIGRATED_LEGACY_JSONL" && /migrate:v2/.test(err.message),
+  );
+  await assert.rejects(
+    () => fs.stat(path.join(legacyV2, "canonical", "canonical.sqlite")),
+    { code: "ENOENT" },
+  );
+  await assert.rejects(
+    () => new SqliteStore(legacyV2, { readOnly: true }).init(),
+    (err) => err.code === "UNMIGRATED_LEGACY_JSONL" && /migrate:v2/.test(err.message),
+  );
+  const lazyRoV2 = new SqliteStore(legacyV2, { readOnly: true });
+  await assert.rejects(
+    () => lazyRoV2.all("raw_observation"),
+    (err) => err.code === "UNMIGRATED_LEGACY_JSONL",
+  );
+
+  // 2. Legacy v1 directory with records/raw_observation.jsonl and no canonical.sqlite
+  const legacyV1 = path.join(root, "legacy-v1");
+  await fs.mkdir(path.join(legacyV1, "records"), { recursive: true });
+  await fs.writeFile(
+    path.join(legacyV1, "records", "raw_observation.jsonl"),
+    `${JSON.stringify(makeRawObservation({ id: "2000000000000000302" }))}\n`,
+    "utf8",
+  );
+  await assert.rejects(
+    () => new SqliteStore(legacyV1).init(),
+    (err) => err.code === "UNMIGRATED_LEGACY_JSONL" && /migrate:v1/.test(err.message),
+  );
+  await assert.rejects(
+    () => new SqliteStore(legacyV1, { readOnly: true }).init(),
+    (err) => err.code === "UNMIGRATED_LEGACY_JSONL" && /migrate:v1/.test(err.message),
+  );
+});
+
+test("processRecords detects concurrent raw_observation or audit_events writes and never short-circuits over unprocessed inputs", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "reset-proc-concurrent-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+
+  const config = await loadConfig({
+    overrides: {
+      runtime: { data_dir: dir },
+      providers: { rsshub_x_timeline: { enabled: true } },
+    },
+  });
+  const storeA = await new SqliteStore(dir).init();
+  const storeB = await new SqliteStore(dir).init();
+  t.after(() => {
+    storeA.close();
+    storeB.close();
+  });
+
+  // Simulate another connection inserting a new raw_observation AFTER normalizeNewObservations
+  // has read raw_observation but BEFORE processRecords writes its completion watermark.
+  let injected = false;
+  const origAll = storeA.all.bind(storeA);
+  storeA.all = async (type, opts) => {
+    const rows = await origAll(type, opts);
+    if (type === "raw_observation" && !injected) {
+      injected = true;
+      await storeB.append(
+        makeRawObservation({
+          id: "2000000000000000401",
+          text: "Codex usage limits reset for all paid users.",
+          publishedAt: "2026-07-20T12:00:00Z",
+          fetchedAt: "2026-07-20T12:05:00Z",
+        }),
+      );
+    }
+    return rows;
+  };
+
+  const t1 = new Date("2026-07-20T12:10:00.000Z");
+  const run1 = await processRecords(storeA, config, { now: t1 });
+  assert.equal(run1.short_circuited, false);
+  assert.equal(run1.normalized.normalized, 0);
+  // Watermark must NOT mark the concurrent raw_observation as processed
+  assert.equal(await storeA.getMeta("process_watermark", null), null);
+
+  // Restore storeA.all and run again -> MUST NOT short-circuit and MUST extract the concurrent raw_observation
+  storeA.all = origAll;
+  const run2 = await processRecords(storeA, config, {
+    now: new Date("2026-07-20T12:20:00.000Z"),
+  });
+  assert.equal(run2.short_circuited, false);
+  assert.equal(run2.normalized.normalized, 1);
+
+  // Third run with no new writes short-circuits cleanly
+  const run3 = await processRecords(storeA, config, {
+    now: new Date("2026-07-20T12:30:00.000Z"),
+  });
+  assert.equal(run3.short_circuited, true);
+
+  // External audit_events write invalidates watermark
+  await storeB.appendAudit("coverage_assertion", {
+    assertion_id: "cov_concurrent_1",
+    revision: 1,
+    supersedes: null,
+    created_at: "2026-07-20T12:35:00.000Z",
+    adequacy: "outcome_only",
+  });
+  const run4 = await processRecords(storeA, config, {
+    now: new Date("2026-07-20T12:40:00.000Z"),
+  });
+  assert.equal(run4.short_circuited, false);
+});
+
+test("prepareAsOfFeatureContext enforces observed_at <= knowledgeCutoff on mutable providerStates.last_health", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "reset-feat-health-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const config = await loadConfig({
+    overrides: {
+      runtime: { data_dir: dir },
+      model: { outcome_coverage_providers: ["x"] },
+    },
+  });
+  const store = await new SqliteStore(dir).init();
+  t.after(() => store.close());
+  const cutoff = "2026-07-20T12:00:00.000Z";
+  const coverageIntervals = [
+    { start: "2026-07-20T00:00:00.000Z", end: "2026-07-20T12:00:00.000Z" },
+  ];
+  const obsBatch = Array.from({ length: 20 }, (_, idx) => {
+    const published = new Date(Date.UTC(2026, 5, 1 + idx, 10, 0, 0)).toISOString();
+    return makeRawObservation({
+      id: `2000000000000050${String(idx).padStart(3, "0")}`,
+      text: "We have reset Codex usage limits for all paid users.",
+      publishedAt: published,
+      fetchedAt: published,
+      providerName: "x",
+    });
+  });
+  await store.appendMany(obsBatch);
+  await processRecords(store, config, { now: new Date(cutoff) });
+  const [observations, signals, outcomes] = await Promise.all([
+    store.all("raw_observation", { latestOnly: false }),
+    store.all("normalized_signal", { latestOnly: false }),
+    store.all("reset_outcome", { latestOnly: false }),
+  ]);
+  const expectedExtractor = extractorContract(config);
+
+  // Future unhealthy last_health (observed_at > cutoff) MUST NOT leak into historical cutoff
+  const futureCtx = prepareAsOfFeatureContext({
+    config,
+    knowledgeCutoff: cutoff,
+    signals,
+    outcomes,
+    observations,
+    coverageIntervals,
+    expectedExtractor,
+    targetScope: config.target,
+    confirmationIdentityIds: new Set(["person_tibo_sottiaux"]),
+    outcomeCoverageProviders: new Set(["x"]),
+    providerStates: {
+      x: {
+        provider: "x",
+        last_health: {
+          ok: false,
+          observed_at: "2026-07-21T12:00:00.000Z",
+        },
+      },
+    },
+  });
+  assert.equal(futureCtx.dataQuality.outcome_sample_count, 20);
+  assert.equal(
+    futureCtx.dataQuality.out_of_distribution,
+    false,
+    "Future providerStates.last_health must be ignored and fall back to causal coverage",
+  );
+
+  // Causal unhealthy last_health (observed_at <= cutoff) IS honored
+  const causalCtx = prepareAsOfFeatureContext({
+    config,
+    knowledgeCutoff: cutoff,
+    signals,
+    outcomes,
+    observations,
+    coverageIntervals,
+    expectedExtractor,
+    targetScope: config.target,
+    confirmationIdentityIds: new Set(["person_tibo_sottiaux"]),
+    outcomeCoverageProviders: new Set(["x"]),
+    providerStates: {
+      x: {
+        provider: "x",
+        last_health: {
+          ok: false,
+          observed_at: "2026-07-20T11:55:00.000Z",
+        },
+      },
+    },
+  });
+  assert.equal(causalCtx.dataQuality.outcome_sample_count, 20);
+  assert.equal(causalCtx.dataQuality.out_of_distribution, true);
+});
+
+test("SqliteStore sequential seq allocation advances via store_meta without full scans and recovers when meta key is cleared", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "reset-sqlite-seq-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+
+  const store = await new SqliteStore(dir).init();
+  t.after(() => store.close());
+
+  const batch1 = Array.from({ length: 20 }, (_, i) =>
+    makeRawObservation({ id: `2000000000000001${String(i).padStart(3, "0")}` }),
+  );
+  await store.appendMany(batch1);
+  assert.equal(await store.getMeta("canonical_next_seq"), 20);
+
+  // Clear store_meta seq key to simulate DB opened without initialized key -> recovers from MAX(seq)
+  await store.deleteMeta("canonical_next_seq");
+  const obs21 = makeRawObservation({ id: "2000000000000001099" });
+  await store.append(obs21);
+  assert.equal(await store.getMeta("canonical_next_seq"), 21);
+  assert.equal((await store.recordWatermark("raw_observation")).max_seq, 21);
+});
+
+test("bare node src/cli.mjs status emits zero stderr warnings without --disable-warning", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "reset-bare-cli-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+
+  const { stdout, stderr } = await execFileAsync(
+    process.execPath,
+    [path.join(projectRoot, "src", "cli.mjs"), "status"],
+    {
+      cwd: projectRoot,
+      env: { ...process.env, RESET_DATA_DIR: dir },
+    },
+  );
+  assert.equal(
+    stderr,
+    "",
+    `Bare node src/cli.mjs status must emit empty stderr, got: ${stderr}`,
+  );
+  const parsed = JSON.parse(stdout);
+  assert.equal(typeof parsed, "object");
 });

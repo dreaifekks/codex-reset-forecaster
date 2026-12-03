@@ -5,6 +5,7 @@ import { loadConfig } from "../src/core/config.mjs";
 import { recordRef } from "../src/core/records.mjs";
 import { rawObservationFromItem } from "../src/providers/raw.mjs";
 import { SqliteStore } from "../src/store/sqlite-store.mjs";
+import { processRecords } from "../src/pipeline/run.mjs";
 import { buildResetReviewBundle, reviewResetClaims, pendingResetReviewRanges, resetReviewEvidenceValid } from "../src/semantic-assistance/reset-review.mjs";
 import { linkEventCandidates } from "../src/pipeline/link.mjs";
 import { adjudicateOutcomes, buildOutcomeEligibilityContext, isEligibleConfirmedOutcome } from "../src/pipeline/outcomes.mjs";
@@ -216,4 +217,141 @@ test("malformed model citations fail closed without crashing the pipeline", asyn
   const [signal] = await store.all("normalized_signal");
   assert.deepEqual(signal.data.extraction.reset_review.citations, []);
   assert.equal(signal.data.provenance.feature_eligible, false);
+});
+
+test("new evidence arriving during reset-review cooldown records pending_recheck_after, saves audit_blob_ref, and re-runs via processRecords when cooldown expires", async (t) => {
+  const directory = await fs.mkdtemp("/tmp/reset-review-cooldown-recheck-");
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const config = await loadConfig({
+    configPath: "config/tibo-authority-live.json",
+    overrides: {
+      runtime: { data_dir: directory },
+      extractor: {
+        semantic_assistance: { enabled: true, token_file: "/unused-test-token" },
+      },
+    },
+  });
+  const store = await new SqliteStore(directory).init();
+  t.after(() => store.close());
+
+  const makeObs = (id, content, at, relations = []) => rawObservationFromItem({
+    provider_item_id: id,
+    canonical_url: `https://x.com/thsottiaux/status/${id}`,
+    published_at: at,
+    author: { identity_id: "person_tibo_sottiaux", provider_author_id: "thsottiaux", display_handle: "@thsottiaux" },
+    content: { text: content, media_type: "text/plain", language: "en" },
+    native_relations: relations,
+  }, {
+    providerName: "rsshub_x_timeline",
+    providerVersion: "test",
+    config: config.providers.rsshub_x_timeline,
+    firstSeenAt: at,
+    fetchedAt: at,
+  });
+
+  const parent = makeObs("2098612714704891959", "Hi Astra users. A reset is landing by midnight today.", "2026-09-12T03:20:36.181Z");
+  const anchor = makeObs("2098685367058612394", "Reset all propagated. Sweet dreams.", "2026-09-12T08:09:17.852Z", [
+    { type: "quotes", provider_item_id: parent.data.provider_item_id, url: parent.data.canonical_url },
+  ]);
+  await store.appendMany([parent, anchor]);
+
+  const product = makeObs("2095961185262997556", "We are progressing through the rollout of Astra across ChatGPT Work and Codex.", "2026-09-04T19:44:22.299Z");
+  // Set product fetched_at to 1h after initial review so it arrives during cooldown
+  product.data.fetched_at = "2026-09-14T15:00:00.000Z";
+  product.data.first_seen_at = "2026-09-14T15:00:00.000Z";
+  product.created_at = "2026-09-14T15:00:00.000Z";
+
+  let calls = 0;
+  const assessor = {
+    requestContent: async (bundle) => {
+      calls += 1;
+      const hasProduct = bundle.evidence.some((item) => item.observation_ref.record_id === product.record_id);
+      if (!hasProduct) {
+        return JSON.stringify({
+          decision: "pending",
+          subject: "Astra",
+          confidence: 0.4,
+          reason: "缺少产品范围背景证据。",
+          citations: [
+            { observation_ref: recordRef(anchor), quote: "Reset all propagated.", purpose: "completion" },
+            { observation_ref: recordRef(parent), quote: parent.data.content.text, purpose: "scope" },
+          ],
+        });
+      }
+      return JSON.stringify({
+        decision: "confirmed",
+        subject: "Astra",
+        confidence: 0.95,
+        reason: "补齐权威产品背景后确认完成。",
+        citations: [
+          { observation_ref: recordRef(anchor), quote: "Reset all propagated.", purpose: "completion" },
+          { observation_ref: recordRef(parent), quote: parent.data.content.text, purpose: "scope" },
+          { observation_ref: recordRef(product), quote: product.data.content.text, purpose: "product" },
+        ],
+      });
+    },
+  };
+
+  // 1. Initial processRecords at 14:00 -> calls assessor -> pending with response_hash + audit_blob_ref
+  const run1 = await processRecords(store, config, {
+    now: "2026-09-14T14:00:00.000Z",
+    resetReviewAssessor: assessor,
+    resetReviewClock: () => "2026-09-14T14:00:00.000Z",
+  });
+  assert.equal(run1.short_circuited, false);
+  assert.equal(calls, 1);
+  const state1 = await store.readState("reset-review", { reviews: {} });
+  const entry1 = state1.reviews["2098685367058612394"];
+  assert.equal(entry1.decision, "pending");
+  assert.ok(entry1.response_hash);
+  assert.match(entry1.audit_blob_ref ?? "", /^blob:\/\/semantic-reset-reviews\/[a-f0-9]{64}\.json$/);
+  const auditPayload = await store.readBlob(entry1.audit_blob_ref);
+  assert.equal(auditPayload.review.input_hash, entry1.input_hash);
+  const sig1 = (await store.all("normalized_signal")).find((s) => s.data.extraction.reset_review);
+  assert.equal(sig1.data.extraction.reset_review.audit_blob_ref, entry1.audit_blob_ref);
+
+  // 2. New product evidence arrives at 15:00 (inside 6h cooldown) -> skips LLM call, records pending_recheck_after = 20:00
+  await store.append(product);
+  const run2 = await processRecords(store, config, {
+    now: "2026-09-14T15:05:00.000Z",
+    resetReviewAssessor: assessor,
+    resetReviewClock: () => "2026-09-14T15:05:00.000Z",
+  });
+  assert.equal(run2.short_circuited, false);
+  assert.equal(calls, 1, "Must still respect 6-hour cooldown");
+  const state2 = await store.readState("reset-review", { reviews: {} });
+  const entry2 = state2.reviews["2098685367058612394"];
+  assert.equal(entry2.pending_recheck_after, "2026-09-14T20:00:00.000Z");
+
+  // 3. Idle tick at 18:00 (before cooldown expires) -> short-circuits cleanly
+  const run3 = await processRecords(store, config, {
+    now: "2026-09-14T18:00:00.000Z",
+    resetReviewAssessor: assessor,
+    resetReviewClock: () => "2026-09-14T18:00:00.000Z",
+  });
+  assert.equal(run3.short_circuited, true);
+  assert.equal(calls, 1);
+
+  // 4. Cooldown expires at 20:05 -> processRecords MUST NOT short-circuit, re-reviews, confirms, and clears pending_recheck_after
+  const run4 = await processRecords(store, config, {
+    now: "2026-09-14T20:05:00.000Z",
+    resetReviewAssessor: assessor,
+    resetReviewClock: () => "2026-09-14T20:05:00.000Z",
+  });
+  assert.equal(run4.short_circuited, false);
+  assert.equal(calls, 2);
+  assert.equal(run4.resetReview.confirmed, 1);
+  const state4 = await store.readState("reset-review", { reviews: {} });
+  const entry4 = state4.reviews["2098685367058612394"];
+  assert.equal(entry4.decision, "confirmed");
+  assert.equal(entry4.pending_recheck_after, undefined);
+
+  // 5. Subsequent idle tick short-circuits cleanly
+  const run5 = await processRecords(store, config, {
+    now: "2026-09-14T20:15:00.000Z",
+    resetReviewAssessor: assessor,
+    resetReviewClock: () => "2026-09-14T20:15:00.000Z",
+  });
+  assert.equal(run5.short_circuited, true);
+  assert.equal(calls, 2);
 });

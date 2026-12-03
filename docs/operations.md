@@ -2,11 +2,12 @@
 
 ## Local verification
 
-The runtime has no third-party package dependencies and requires Node.js 22 or
-newer (using built-in `node:sqlite` in Plane 2 / Plane 3; npm scripts and
-`compose.yaml`'s `COLLECTOR_NODE_OPTIONS` pass
-`--disable-warning=ExperimentalWarning` to suppress Node 22's SQLite experimental
-warning).
+The runtime has no third-party package dependencies and requires Node.js 22.16.0 or
+newer (using built-in `node:sqlite` including `backup()` in Plane 2 / Plane 3;
+`src/store/node-sqlite.mjs` narrowly suppresses Node 22's SQLite
+`ExperimentalWarning` even on bare `node src/cli.mjs` invocations, and npm
+scripts / `compose.yaml`'s `COLLECTOR_NODE_OPTIONS` also pass
+`--disable-warning=ExperimentalWarning`).
 
 ```bash
 npm test
@@ -1291,12 +1292,14 @@ three fixed object keys:
 - `<prefix>datasets/latest.tar.gz` — exported `training-bundle/1` directory.
 - `<prefix>models/latest.tar.gz` — trained `model-bundle/1` directory.
 - `<prefix>snapshots/state-latest.tar.gz` — full runtime backup covering
-  `canonical/` (with `canonical/canonical.sqlite` produced online via `node:sqlite`
-  `backup()` and switched to single-file `DELETE` journal mode so zero
-  `-wal`/`-shm`/`-journal` sidecars enter the archive), `canonical/blobs/`,
-  `models/`, `published/`, `delivery/`, `state/`, plus optional `bots/zh-CN/` and
-  `bots/en/` Telegram bot state directories (streamed directly through gzip in
-  fixed order `state/` → `delivery/` / `models/` / `canonical/` / `bots/` →
+  `state/`, `delivery/`, `models/`, `canonical/canonical.sqlite` (produced online
+  via `node:sqlite` `backup()` staged on the data volume itself and switched to
+  single-file `DELETE` journal mode so zero `-wal`/`-shm`/`-journal` sidecars
+  enter the archive), `canonical/blobs/` (scanned after freezing SQLite so blobs
+  are always a superset of references inside the archived DB), plus optional
+  `bots/zh-CN/` and `bots/en/` Telegram bot state directories, and `published/`
+  last (streamed directly through gzip in fixed order `state/` → `delivery/` /
+  `models/` → `canonical/canonical.sqlite` → `canonical/blobs/` → `bots/` →
   `published/` last, excluding `.tmp*` and SQLite sidecar files while preserving
   exact notification cursors and `/watch` subscribers).
 
@@ -1423,9 +1426,9 @@ node src/cli.mjs batch s3-restore \
 >   snapshot strictly guarantees zero duplicate deliveries across both bots when
 >   the new host starts up.
 > - **Periodic online hot backups** are intended for disaster-recovery failover
->   (streamed in fixed order `state/` → `delivery/` / `models/` / `canonical/` /
->   `blobs/` / `bots/` → `published/` last, paired with `409 ahead_of_tail`
->   cursor self-healing).
+>   (streamed in fixed order `state/` → `delivery/` / `models/` → frozen
+>   `canonical/canonical.sqlite` → `canonical/blobs/` → `bots/` → `published/`
+>   last, paired with `409 ahead_of_tail` cursor self-healing).
 
 Because `compose.yaml` mounts the two Bot volumes read-only (`:ro`) into
 `forecaster-collector` for routine backups, explicitly override both mounts to
@@ -1505,19 +1508,22 @@ What it preserves verbatim:
 # 1. Stop the running v0.8.0 stack so the source volume is quiescent
 docker compose stop
 
-# 2. Create the new SQLite data volume and initialize ownership for UID/GID 1000
+# 2. Build the updated image so forecaster-collector includes migrate:v2
+docker compose build forecaster-collector
+
+# 3. Create the new SQLite data volume and initialize ownership for UID/GID 1000
 docker volume create codex-reset-forecaster-data-v2-sqlite
 docker run --rm -u 0:0 -v codex-reset-forecaster-data-v2-sqlite:/v2-sqlite \
   node:22-alpine chown 1000:1000 /v2-sqlite
 
-# 3. Run the strictly read-only slimming migration
+# 4. Run the strictly read-only slimming migration
 docker compose run --rm --no-deps \
   -v codex-reset-forecaster-data-v2:/v2-jsonl:ro \
   -v codex-reset-forecaster-data-v2-sqlite:/v2-sqlite \
   forecaster-collector \
   npm run migrate:v2 -- --source /v2-jsonl --target /v2-sqlite
 
-# 4. Point .env RESET_DATA_VOLUME=codex-reset-forecaster-data-v2-sqlite and start
+# 5. Point .env RESET_DATA_VOLUME=codex-reset-forecaster-data-v2-sqlite and start
 docker compose up --build -d --remove-orphans
 ```
 

@@ -563,6 +563,8 @@ export function assertCanonicalRecord(record) {
         typeof review.reason === "string" && review.reason.length <= 1000 &&
         [review.policy_hash, review.input_hash].every((value) => /^sha256:[a-f0-9]{64}$/.test(value)) &&
         (review.response_hash === null || /^sha256:[a-f0-9]{64}$/.test(review.response_hash)) &&
+        (review.audit_blob_ref === undefined || review.audit_blob_ref === null ||
+          (typeof review.audit_blob_ref === "string" && review.audit_blob_ref.length > 0)) &&
         isUtc(review.knowledge_cutoff) && isUtc(review.completed_at) &&
         Date.parse(review.completed_at) >= Date.parse(review.knowledge_cutoff) &&
         Date.parse(data.available_at) >= Date.parse(review.completed_at) &&

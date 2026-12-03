@@ -11,6 +11,7 @@ import {
   normalizationVersionKey,
 } from "../pipeline/extract.mjs";
 import { collectAndProject } from "../pipeline/collect-and-project.mjs";
+import { assessActiveModelCompatibility } from "../runtime/readiness.mjs";
 import { DeliveryStore } from "../store/delivery-store.mjs";
 import { SqliteStore } from "../store/sqlite-store.mjs";
 
@@ -128,6 +129,47 @@ function collectBlobRefs(value, out) {
   }
   if (value && typeof value === "object") {
     for (const v of Object.values(value)) collectBlobRefs(v, out);
+  }
+}
+
+function parseRecordIdFromRefString(value) {
+  if (typeof value !== "string") return null;
+  const match = value.match(/^([a-z]+_[a-zA-Z0-9_-]+)@\d+$/);
+  return match ? match[1] : null;
+}
+
+function collectSignalRefsDeep(value, out) {
+  if (!value || typeof value !== "object") return;
+  if (Array.isArray(value)) {
+    for (const item of value) collectSignalRefsDeep(item, out);
+    return;
+  }
+  for (const [key, val] of Object.entries(value)) {
+    if (
+      key === "signal_ref" &&
+      val &&
+      typeof val === "object" &&
+      typeof val.record_id === "string"
+    ) {
+      out.add(val.record_id);
+    } else if (
+      (key === "active_authority_signal_ref" || key === "signal_ref") &&
+      typeof val === "string"
+    ) {
+      const id = parseRecordIdFromRefString(val);
+      if (id) out.add(id);
+    } else if (key === "seen_authority_signal_refs" && Array.isArray(val)) {
+      for (const item of val) {
+        if (typeof item === "string") {
+          const id = parseRecordIdFromRefString(item);
+          if (id) out.add(id);
+        } else if (item && typeof item === "object" && typeof item.record_id === "string") {
+          out.add(item.record_id);
+        }
+      }
+    } else if (val && typeof val === "object") {
+      collectSignalRefsDeep(val, out);
+    }
   }
 }
 
@@ -301,6 +343,7 @@ export async function migrateV2ToSqlite({
     coverageParsed,
     pubEventsParsed,
     resetReviewState,
+    publicationProjectionState,
     impactEpisodeBytes,
     normalizationStateBytes,
     sourceBlobCount,
@@ -312,6 +355,7 @@ export async function migrateV2ToSqlite({
     readCompleteJsonlLines(path.join(srcAuditDir, "coverage_assertion.jsonl")),
     readCompleteJsonlLines(path.join(srcPublishedDir, "publication-events.jsonl")),
     readJsonIfExists(path.join(srcStateDir, "reset-review.json")),
+    readJsonIfExists(path.join(srcStateDir, "publication-projection.json")),
     fileSizeIfExists(path.join(srcCanonicalDir, "impact_episode.jsonl")),
     fileSizeIfExists(path.join(srcStateDir, "normalization.json")),
     countFilesRecursive(srcBlobsDir),
@@ -364,7 +408,10 @@ export async function migrateV2ToSqlite({
     retainedCandidates.push(...versions);
   }
 
-  // 4. Collect all signal references from retained candidates, published events, and reset-review state
+  // 4. Collect all signal references from retained candidates, published events
+  //    (including nested report.forecast.authority_conditioning.signal_ref),
+  //    state/publication-projection.json (seen_authority_signal_refs / active_authority_signal_ref),
+  //    and state/reset-review.json
   const referencedSignalIds = new Set();
   for (const candidate of retainedCandidates) {
     for (const entry of candidate?.data?.evidence ?? []) {
@@ -373,19 +420,16 @@ export async function migrateV2ToSqlite({
       }
     }
   }
-  for (const pubEvent of pubEventsParsed.records) {
-    if (pubEvent?.source?.signal_ref?.record_id) {
-      referencedSignalIds.add(pubEvent.source.signal_ref.record_id);
-    }
-  }
-  for (const review of Object.values(resetReviewState?.reviews ?? {})) {
-    if (review?.signal_ref?.record_id) {
-      referencedSignalIds.add(review.signal_ref.record_id);
-    }
-  }
+  collectSignalRefsDeep(pubEventsParsed.records, referencedSignalIds);
+  collectSignalRefsDeep(publicationProjectionState, referencedSignalIds);
+  collectSignalRefsDeep(resetReviewState, referencedSignalIds);
 
-  // Retain normalized_signal matching current extractorContract OR referenced anywhere
+  // Retain normalized_signal matching current taxonomy_version + extractorContract OR referenced anywhere
   const expectedExtractor = config?.extractor ? extractorContract(config) : null;
+  const matchesCurrentSignalContract = (signal) =>
+    matchesExtractorContract(signal, expectedExtractor) &&
+    (!config?.taxonomy_version ||
+      signal?.data?.taxonomy_version === config.taxonomy_version);
   const signalsById = new Map();
   for (const signal of signalParsed.records) {
     let list = signalsById.get(signal.record_id);
@@ -399,9 +443,7 @@ export async function migrateV2ToSqlite({
   for (const [recordId, versions] of signalsById.entries()) {
     const keep =
       referencedSignalIds.has(recordId) ||
-      versions.some((signal) =>
-        matchesExtractorContract(signal, expectedExtractor),
-      );
+      versions.some((signal) => matchesCurrentSignalContract(signal));
     if (!keep) continue;
     versions.sort((left, right) => Number(left.revision) - Number(right.revision));
     retainedSignals.push(...versions);
@@ -515,11 +557,14 @@ export async function migrateV2ToSqlite({
       enqueueBlobsFromValue(rec, isActiveNegativeCoverage);
     }
 
-    // Pre-warm normalization_cursors for retained primaryEvidenceAllowed raw_observations.
-    // When source state/normalization.json is present, preserve only the current extractor
-    // version's cursors (dropping retired generations and dropped health probes) plus a
-    // minimal __migrated_prior__ marker for observations previously processed only by an
-    // older extractor so future upgrades never backdate available_at.
+    // Seed normalization_cursors strictly from verified evidence of completion:
+    // - Current `versionKey` cursor is written ONLY if source state/normalization.json
+    //   has `versions[versionKey].processed[ref] === true` OR a migrated normalized_signal
+    //   already matches BOTH current taxonomy_version and extractorContract.
+    // - Observations processed only under older versions (or older signals) receive
+    //   a `__migrated_prior__` marker so previouslyProcessedRefs preserves anti-backdating
+    //   (`available_at = now`) on re-extraction without forging a current-version cursor.
+    // - Unextracted observations receive NO cursor so the first live tick extracts them.
     if (retainedRaw.length > 0 && config?.extractor) {
       const versionKey = normalizationVersionKey(config);
       const contextSignatures = computeObservationContextSignatures(
@@ -535,8 +580,6 @@ export async function migrateV2ToSqlite({
         normState.versions !== null
           ? normState.versions
           : null;
-      const hasAnyNormVersions =
-        normVersions !== null && Object.keys(normVersions).length > 0;
       const currentVersionEntry = normVersions?.[versionKey] ?? null;
       const currentProcessedMap = currentVersionEntry?.processed ?? null;
       const currentPriorSigs = currentVersionEntry?.context_signatures ?? {};
@@ -549,11 +592,13 @@ export async function migrateV2ToSqlite({
         }
       }
       const currentSignalObsRefs = new Set();
-      for (const signal of retainedSignals) {
-        if (!matchesExtractorContract(signal, expectedExtractor)) continue;
-        const firstRef = signal.data?.observation_refs?.[0];
-        if (firstRef?.record_id && firstRef?.revision != null) {
-          currentSignalObsRefs.add(`${firstRef.record_id}@${firstRef.revision}`);
+      for (const signal of signalParsed.records) {
+        const firstRef = signal?.data?.observation_refs?.[0];
+        if (!firstRef?.record_id || firstRef?.revision == null) continue;
+        const obsKey = `${firstRef.record_id}@${firstRef.revision}`;
+        allPriorProcessedRefs.add(obsKey);
+        if (matchesCurrentSignalContract(signal)) {
+          currentSignalObsRefs.add(obsKey);
         }
       }
 
@@ -565,7 +610,6 @@ export async function migrateV2ToSqlite({
       for (const observation of eligibleObs) {
         const ref = `${observation.record_id}@${observation.revision}`;
         const alreadyCurrent =
-          !hasAnyNormVersions ||
           currentProcessedMap?.[ref] === true ||
           currentSignalObsRefs.has(ref);
         if (alreadyCurrent) {
@@ -633,6 +677,28 @@ export async function migrateV2ToSqlite({
     }
     report.states_copied.sort();
 
+    // Preserve existing semantic-reset-reviews audit blobs verbatim (older v0.8.0
+    // reviews did not record audit_blob_ref on reset_review entries).
+    const srcResetReviewBlobsDir = path.join(srcBlobsDir, "semantic-reset-reviews");
+    let resetReviewBlobEntries = [];
+    try {
+      resetReviewBlobEntries = await fs.readdir(srcResetReviewBlobsDir, {
+        withFileTypes: true,
+      });
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+    }
+    for (const entry of resetReviewBlobEntries) {
+      if (
+        !entry.isFile() ||
+        isTempEntryName(entry.name) ||
+        !entry.name.endsWith(".json")
+      ) {
+        continue;
+      }
+      enqueueBlobRef(`blobs/semantic-reset-reviews/${entry.name}`, false);
+    }
+
     // Transitive BFS copy of ONLY referenced blobs (preserving exact filenames!)
     while (blobQueue.length > 0) {
       const relBlob = blobQueue.shift();
@@ -693,6 +759,13 @@ export async function migrateV2ToSqlite({
     }
 
     // Copy models/, published/, and delivery/ verbatim
+    const [hasSourceActiveBundle, hasSourceActiveModelFile] = await Promise.all([
+      fileSizeIfExists(path.join(srcModelsDir, "active-bundle.json")),
+      fileSizeIfExists(path.join(srcModelsDir, "active-model.json")),
+    ]);
+    const sourceHadActiveModel =
+      hasSourceActiveBundle > 0 || hasSourceActiveModelFile > 0;
+
     report.models_files_copied = await copyDirectoryRecursive(
       srcModelsDir,
       targetStore.modelsDir,
@@ -705,6 +778,16 @@ export async function migrateV2ToSqlite({
       srcDeliveryDir,
       deliveryStore.deliveryDir,
     );
+
+    if (sourceHadActiveModel) {
+      const activeModel = await targetStore.readActiveModel();
+      const compatibility = assessActiveModelCompatibility(activeModel, config);
+      if (!compatibility.compatible) {
+        throw new Error(
+          `Migrated active model is incompatible with target config contract: ${compatibility.reason}`,
+        );
+      }
+    }
 
     // Offline verification: smooth snapshot refresh with ZERO duplicate notifications
     const projection = await collectAndProject(targetStore, config, {
@@ -725,6 +808,18 @@ export async function migrateV2ToSqlite({
         projection.snapshot?.readiness?.current_forecast?.status ?? null,
       notifications_emitted: notificationsEmitted,
     };
+    if (
+      sourceHadActiveModel &&
+      (projection.status === "no_active_model" || !projection.forecast?.prediction)
+    ) {
+      const reason =
+        projection.readiness?.active_model_compatibility?.reason ??
+        projection.reason ??
+        projection.status;
+      throw new Error(
+        `Migration offline projection failed to produce a forecast for migrated active model (status=${projection.status}, reason=${reason})`,
+      );
+    }
     if (hadNotificationBaseline && notificationsEmitted > 0) {
       throw new Error(
         `Migration offline projection unexpectedly emitted ${notificationsEmitted} notification(s) against migrated baseline`,

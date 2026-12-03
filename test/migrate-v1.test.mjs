@@ -26,6 +26,8 @@ import { migrateV1ToV2 } from "../src/operators/migrate-v1.mjs";
 import { collectAndProject } from "../src/pipeline/collect-and-project.mjs";
 import { processRecords } from "../src/pipeline/run.mjs";
 import { FixtureProvider } from "../src/providers/fixture-provider.mjs";
+import { rawObservationFromItem } from "../src/providers/raw.mjs";
+import { normalizationVersionKey } from "../src/pipeline/extract.mjs";
 import { SqliteStore } from "../src/store/sqlite-store.mjs";
 import { createPublishedReader } from "../src/store/published-reader.mjs";
 import { publicationDeliveryKey } from "../src/notifications/ledger.mjs";
@@ -727,5 +729,57 @@ test("migrate-v1 rejects mid-file corrupt JSON, missing required coverage blobs,
   assert.match(
     badHashReport.calibration_profiles_skipped_reason,
     /calibration_context_generation_hash_mismatch:4/,
+  );
+
+  // F. Unextracted raw_observation in v1 source must NOT get a forged current normalization cursor
+  const unextractedObs = rawObservationFromItem(
+    {
+      provider_item_id: "2000000000000008801",
+      canonical_url: "https://x.com/thsottiaux/status/2000000000000008801",
+      published_at: "2026-07-22T17:45:00.000Z",
+      author: { identity_id: "person_tibo_sottiaux", display_handle: "@thsottiaux" },
+      content: {
+        media_type: "text/plain",
+        text: "Codex usage limits reset for all paid users.",
+      },
+    },
+    {
+      providerName: "rsshub_x_timeline",
+      providerVersion: "0.8.0",
+      config: { test: true },
+      firstSeenAt: "2026-07-22T17:46:00.000Z",
+      fetchedAt: "2026-07-22T17:46:00.000Z",
+    },
+  );
+  await fs.appendFile(
+    path.join(legacySrc, "records", "raw_observation.jsonl"),
+    `${JSON.stringify(unextractedObs)}\n`,
+    "utf8",
+  );
+  const cursorCheckDst = path.join(workDir, "v1-unextracted-cursor-dst");
+  await migrateV1ToV2({
+    sourceDir: legacySrc,
+    targetDir: cursorCheckDst,
+    config,
+    now,
+  });
+  const cursorStore = await new SqliteStore(cursorCheckDst).init();
+  t.after(() => cursorStore.close());
+  const v1Cursors = await cursorStore.getNormalizationCursors(
+    normalizationVersionKey(config),
+  );
+  assert.equal(
+    v1Cursors.has(`${unextractedObs.record_id}@1`),
+    false,
+    "migrate-v1 must not forge a current normalization cursor for unextracted raw_observations",
+  );
+  const v1Proc = await processRecords(cursorStore, config, {
+    now: new Date("2026-07-22T18:10:00.000Z"),
+  });
+  assert.ok(
+    v1Proc.normalized.records.some(
+      (s) => s.data.observation_refs[0].record_id === unextractedObs.record_id,
+    ),
+    "Post-migration processRecords must extract the unextracted v1 raw_observation",
   );
 });

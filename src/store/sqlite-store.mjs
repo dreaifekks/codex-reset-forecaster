@@ -1,8 +1,8 @@
 import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { DatabaseSync, backup } from "node:sqlite";
 import { pathToFileURL } from "node:url";
+import { DatabaseSync, backup } from "./node-sqlite.mjs";
 import { assertCanonicalRecord } from "../core/validate-record.mjs";
 import { sha256, stableStringify } from "../core/hash.mjs";
 import { repairJsonlDirectory } from "./jsonl-repair.mjs";
@@ -14,7 +14,55 @@ export const CANONICAL_RECORD_TYPES = Object.freeze([
   "reset_outcome",
 ]);
 
+export const REQUIRED_SQLITE_TABLES = Object.freeze([
+  "canonical_records",
+  "audit_events",
+  "normalization_cursors",
+  "store_meta",
+]);
+
 const CANONICAL_RECORD_TYPE_SET = new Set(CANONICAL_RECORD_TYPES);
+
+function listNonEmptyJsonlFiles(dirPath, relPrefix) {
+  let entries;
+  try {
+    entries = fsSync.readdirSync(dirPath, { withFileTypes: true });
+  } catch (error) {
+    if (error.code === "ENOENT" || error.code === "ENOTDIR") return [];
+    throw error;
+  }
+  const found = [];
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
+    if (entry.name.startsWith(".tmp") || entry.name.includes(".tmp.")) continue;
+    try {
+      const stat = fsSync.statSync(path.join(dirPath, entry.name));
+      if (stat.isFile() && stat.size > 0) {
+        found.push(`${relPrefix}/${entry.name}`);
+      }
+    } catch (error) {
+      if (error.code === "ENOENT") continue;
+      throw error;
+    }
+  }
+  return found.sort();
+}
+
+export function detectUnmigratedJsonlFiles(rootDir) {
+  const absRoot = path.resolve(rootDir);
+  const legacyV2Files = [
+    ...listNonEmptyJsonlFiles(path.join(absRoot, "canonical"), "canonical"),
+    ...listNonEmptyJsonlFiles(
+      path.join(absRoot, "canonical", "audit"),
+      "canonical/audit",
+    ),
+  ];
+  const legacyV1Files = [
+    ...listNonEmptyJsonlFiles(path.join(absRoot, "records"), "records"),
+    ...listNonEmptyJsonlFiles(path.join(absRoot, "audit"), "audit"),
+  ];
+  return { legacyV2Files, legacyV1Files };
+}
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS store_meta (
@@ -51,6 +99,9 @@ CREATE INDEX IF NOT EXISTS idx_canonical_type_latest_seq
 CREATE INDEX IF NOT EXISTS idx_canonical_type_seq
   ON canonical_records (record_type, seq);
 
+CREATE INDEX IF NOT EXISTS idx_canonical_seq
+  ON canonical_records (seq);
+
 CREATE INDEX IF NOT EXISTS idx_canonical_type_producer_policy
   ON canonical_records (record_type, producer_version, semantic_policy_hash, is_latest);
 
@@ -76,6 +127,9 @@ CREATE TABLE IF NOT EXISTS audit_events (
 
 CREATE INDEX IF NOT EXISTS idx_audit_type_seq
   ON audit_events (audit_type, seq);
+
+CREATE INDEX IF NOT EXISTS idx_audit_seq
+  ON audit_events (seq);
 
 CREATE TABLE IF NOT EXISTS normalization_cursors (
   version_key TEXT NOT NULL,
@@ -363,7 +417,7 @@ export class SqliteStore {
           "SELECT payload_json FROM canonical_records WHERE record_type = ? AND record_id = ? AND revision = ?",
         ),
         latestById: db.prepare(
-          "SELECT record_id, revision, payload_json FROM canonical_records WHERE record_type = ? AND record_id = ? AND is_latest = 1",
+          "SELECT record_id, revision, seq, payload_json FROM canonical_records WHERE record_type = ? AND record_id = ? AND is_latest = 1",
         ),
         latestByProviderItem: db.prepare(
           "SELECT payload_json FROM canonical_records WHERE record_type = 'raw_observation' AND ingest_provider = ? AND provider_item_id = ? AND is_latest = 1 LIMIT 1",
@@ -386,7 +440,13 @@ export class SqliteStore {
           "SELECT payload_json FROM audit_events WHERE audit_type = ? AND event_id = ? AND revision = ?",
         ),
         latestAudit: db.prepare(
-          "SELECT revision, payload_json FROM audit_events WHERE audit_type = ? AND event_id = ? ORDER BY revision DESC LIMIT 1",
+          "SELECT revision, seq, payload_json FROM audit_events WHERE audit_type = ? AND event_id = ? ORDER BY revision DESC LIMIT 1",
+        ),
+        auditWatermark: db.prepare(
+          "SELECT COUNT(*) AS count, COALESCE(MAX(seq), 0) AS max_seq FROM audit_events",
+        ),
+        auditWatermarkByType: db.prepare(
+          "SELECT COUNT(*) AS count, COALESCE(MAX(seq), 0) AS max_seq FROM audit_events WHERE audit_type = ?",
         ),
         maxAuditSeq: db.prepare(
           "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM audit_events",
@@ -449,8 +509,32 @@ export class SqliteStore {
     };
   }
 
+  #assertNoUnmigratedLegacyJsonl() {
+    if (fsSync.existsSync(this.dbPath)) return;
+    const { legacyV2Files, legacyV1Files } = detectUnmigratedJsonlFiles(this.root);
+    if (legacyV2Files.length > 0) {
+      const error = new Error(
+        `Unmigrated legacy JSONL canonical data detected in ${this.root} ` +
+        `(${legacyV2Files.slice(0, 5).join(", ")}), while canonical/canonical.sqlite is missing. ` +
+        "Run 'npm run migrate:v2 -- --source <legacy-dir> --target <new-sqlite-dir>' before opening this volume.",
+      );
+      error.code = "UNMIGRATED_LEGACY_JSONL";
+      throw error;
+    }
+    if (legacyV1Files.length > 0) {
+      const error = new Error(
+        `Unmigrated legacy v1 JSONL data detected in ${this.root} ` +
+        `(${legacyV1Files.slice(0, 5).join(", ")}), while canonical/canonical.sqlite is missing. ` +
+        "Run 'npm run migrate:v1 -- --source <v1-dir> --target <new-sqlite-dir>' before opening this volume.",
+      );
+      error.code = "UNMIGRATED_LEGACY_JSONL";
+      throw error;
+    }
+  }
+
   #openWritableDb() {
     if (this.#db) return this.#db;
+    this.#assertNoUnmigratedLegacyJsonl();
     fsSync.mkdirSync(this.canonicalDir, { recursive: true });
     const db = new DatabaseSync(this.dbPath);
     try {
@@ -478,6 +562,7 @@ export class SqliteStore {
 
   #openReadOnlyIfExists() {
     if (this.#db) return this.#db;
+    this.#assertNoUnmigratedLegacyJsonl();
     const opened = openReadOnlyDatabase(this.dbPath, { busyTimeoutMs: 5000 });
     if (!opened.db) return null;
     this.#db = opened.db;
@@ -531,6 +616,18 @@ export class SqliteStore {
     };
   }
 
+  missingRequiredTables() {
+    const db = this.#ensureDb({ allowMissing: true });
+    if (!db) return [...REQUIRED_SQLITE_TABLES];
+    const existing = new Set(
+      db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .all()
+        .map((row) => row.name),
+    );
+    return REQUIRED_SQLITE_TABLES.filter((name) => !existing.has(name));
+  }
+
   #currentDataVersion() {
     if (!this.#db || this.#immutableReadOnly) return 1;
     const row = this.#stmts.dataVersion.get();
@@ -554,22 +651,26 @@ export class SqliteStore {
     }
   }
 
-  #nextCanonicalSeq() {
+  #nextCanonicalSeq(minPrevSeq = 0) {
     const metaRow = this.#stmts.getMeta.get("canonical_next_seq");
-    const maxRow = this.#stmts.maxCanonicalSeq.get();
-    const currentMax = Number(maxRow?.max_seq ?? 0);
-    const metaNext = metaRow ? Number(metaRow.value) : 0;
-    const next = Math.max(currentMax, metaNext) + 1;
+    let current = metaRow ? Number(metaRow.value) : Number.NaN;
+    if (!Number.isInteger(current) || current < 0) {
+      const maxRow = this.#stmts.maxCanonicalSeq.get();
+      current = Number(maxRow?.max_seq ?? 0);
+    }
+    const next = Math.max(current, Number(minPrevSeq) || 0) + 1;
     this.#stmts.setMeta.run("canonical_next_seq", String(next));
     return next;
   }
 
-  #nextAuditSeq() {
+  #nextAuditSeq(minPrevSeq = 0) {
     const metaRow = this.#stmts.getMeta.get("audit_next_seq");
-    const maxRow = this.#stmts.maxAuditSeq.get();
-    const currentMax = Number(maxRow?.max_seq ?? 0);
-    const metaNext = metaRow ? Number(metaRow.value) : 0;
-    const next = Math.max(currentMax, metaNext) + 1;
+    let current = metaRow ? Number(metaRow.value) : Number.NaN;
+    if (!Number.isInteger(current) || current < 0) {
+      const maxRow = this.#stmts.maxAuditSeq.get();
+      current = Number(maxRow?.max_seq ?? 0);
+    }
+    const next = Math.max(current, Number(minPrevSeq) || 0) + 1;
     this.#stmts.setMeta.run("audit_next_seq", String(next));
     return next;
   }
@@ -618,7 +719,7 @@ export class SqliteStore {
       );
     }
 
-    const seq = this.#nextCanonicalSeq();
+    const seq = this.#nextCanonicalSeq(currentLatest?.seq ?? 0);
     const cols = extractIndexedColumns(record);
     this.#stmts.insertCanonical.run(
       cols.record_type,
@@ -645,6 +746,7 @@ export class SqliteStore {
 
   async init() {
     this.#closed = false;
+    this.#assertNoUnmigratedLegacyJsonl();
     if (this.readOnly) {
       this.#openReadOnlyIfExists();
       return this;
@@ -790,6 +892,28 @@ export class SqliteStore {
       return { count: 0, max_seq: 0 };
     }
     const row = this.#stmts.watermark.get(type);
+    return {
+      count: Number(row?.count ?? 0),
+      max_seq: Number(row?.max_seq ?? 0),
+    };
+  }
+
+  async auditWatermark(type = null) {
+    if (type !== null && type !== undefined) {
+      assertValidAuditType(type);
+      if (!this.#ensureReadTable("audit_events", "auditWatermarkByType")) {
+        return { count: 0, max_seq: 0 };
+      }
+      const row = this.#stmts.auditWatermarkByType.get(type);
+      return {
+        count: Number(row?.count ?? 0),
+        max_seq: Number(row?.max_seq ?? 0),
+      };
+    }
+    if (!this.#ensureReadTable("audit_events", "auditWatermark")) {
+      return { count: 0, max_seq: 0 };
+    }
+    const row = this.#stmts.auditWatermark.get();
     return {
       count: Number(row?.count ?? 0),
       max_seq: Number(row?.max_seq ?? 0),
@@ -999,7 +1123,7 @@ export class SqliteStore {
             );
           }
         }
-        const seq = this.#nextAuditSeq();
+        const seq = this.#nextAuditSeq(previous?.seq ?? 0);
         this.#stmts.insertAudit.run(
           type,
           identity,

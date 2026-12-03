@@ -205,18 +205,59 @@ export async function reviewResetClaims(store, config, { now = new Date(), asses
   }
   assessor ??= new OpenAICompatibleSemanticTimingAssessor({ policy: { ...config.extractor.semantic_assistance, maximum_input_chars: 24000 } });
   const summary = { reviewed: 0, confirmed: 0, pending: 0 };
+  let cacheDirty = false;
+  const expectedPolicyHash = hashLabel(resetReviewPolicy(config));
   for (const anchor of [...candidates.values()].sort((a, b) => b.data.published_at.localeCompare(a.data.published_at))) {
     if (current.some((signal) => !signal.data.extraction.reset_review && signal.data.claim.phase === "completed" &&
         signal.data.claim.scope.product === config.target.product && signal.data.claim.scope.population === "platform" &&
         signal.data.provenance.canonical_source_url?.endsWith(`/status/${statusId(anchor)}`))) continue;
     const bundle = buildResetReviewBundle(anchor, observations, config, cutoff);
     const inputHash = hashLabel({ bundle, policy: resetReviewPolicy(config) });
-    const prior = cache.reviews[statusId(anchor)];
-    if (prior?.input_hash === inputHash && prior.decision === "confirmed") continue;
-    if (prior?.input_hash === inputHash && prior.response_hash) continue;
+    const id = statusId(anchor);
+    const prior = cache.reviews[id];
+    if (prior?.input_hash === inputHash && prior.decision === "confirmed") {
+      if (prior.pending_recheck_after || prior.pending_input_hash) {
+        const cleaned = { ...prior };
+        delete cleaned.pending_recheck_after;
+        delete cleaned.pending_input_hash;
+        cache.reviews[id] = cleaned;
+        cacheDirty = true;
+      }
+      continue;
+    }
+    if (prior?.input_hash === inputHash && prior.response_hash) {
+      if (prior.pending_recheck_after || prior.pending_input_hash) {
+        const cleaned = { ...prior };
+        delete cleaned.pending_recheck_after;
+        delete cleaned.pending_input_hash;
+        cache.reviews[id] = cleaned;
+        cacheDirty = true;
+      }
+      continue;
+    }
     const previousAttempt = prior?.attempted_at === undefined ? prior?.completed_at : prior.attempted_at;
-    if (prior?.policy_hash === hashLabel(resetReviewPolicy(config)) &&
-        Date.parse(cutoff) - Date.parse(previousAttempt) < policy.refresh_interval_hours * HOUR) continue;
+    const previousAttemptMs = Date.parse(previousAttempt);
+    if (prior?.policy_hash === expectedPolicyHash &&
+        Number.isFinite(previousAttemptMs) &&
+        Date.parse(cutoff) - previousAttemptMs < policy.refresh_interval_hours * HOUR) {
+      if (prior.input_hash !== inputHash) {
+        const recheckAfter = new Date(
+          previousAttemptMs + policy.refresh_interval_hours * HOUR,
+        ).toISOString();
+        if (
+          prior.pending_recheck_after !== recheckAfter ||
+          prior.pending_input_hash !== inputHash
+        ) {
+          cache.reviews[id] = {
+            ...prior,
+            pending_recheck_after: recheckAfter,
+            pending_input_hash: inputHash,
+          };
+          cacheDirty = true;
+        }
+      }
+      continue;
+    }
     const attempt = summary.reviewed < policy.maximum_reviews_per_run;
     let parsed = null;
     let failure = null;
@@ -236,7 +277,7 @@ export async function reviewResetClaims(store, config, { now = new Date(), asses
           typeof parsed.subject !== "string" || parsed.subject.length > 100 || typeof parsed.reason !== "string") throw new Error("invalid_review_response");
     } catch (error) { parsed = null; failure = String(error.message).slice(0, 240); }
     const completedAt = new Date(Math.max(Date.parse(cutoff), new Date(clock()).getTime())).toISOString();
-    const review = { policy_version: RESET_REVIEW_POLICY, policy_hash: hashLabel(resetReviewPolicy(config)),
+    const review = { policy_version: RESET_REVIEW_POLICY, policy_hash: expectedPolicyHash,
       model: config.extractor.semantic_assistance.model, decision: parsed?.decision ?? "pending", subject: parsed?.subject ?? "",
       confidence: parsed?.confidence ?? 0, reason: parsed?.reason?.slice(0, 1000) ??
         (failure === "awaiting_review_budget" ? "等待下一轮语义分析。" : "语义分析暂不可用，等待重试。"),
@@ -254,15 +295,20 @@ export async function reviewResetClaims(store, config, { now = new Date(), asses
     review.citations = review.citations.map(({ observation_ref, quote, purpose }) => ({
       observation_ref: { record_id: observation_ref.record_id, revision: observation_ref.revision }, quote, purpose,
     }));
-    await store.writeBlob("semantic-reset-reviews", `${inputHash}:${completedAt}`, { bundle, response: parsed, response_text: responseText, failure, review });
-    const priorSignal = signals.find((signal) => signal.record_id === makeRecordId("sig", `authority-reset-review:${statusId(anchor)}:${review.policy_hash}`));
+    const auditBlobRef = await store.writeBlob("semantic-reset-reviews", `${inputHash}:${completedAt}`, { bundle, response: parsed, response_text: responseText, failure, review });
+    review.audit_blob_ref = auditBlobRef;
+    const priorSignal = signals.find((signal) => signal.record_id === makeRecordId("sig", `authority-reset-review:${id}:${review.policy_hash}`));
     const signal = reviewSignal(anchor, review, config, priorSignal);
     await store.append(signal);
-    cache.reviews[statusId(anchor)] = { ...review, attempted_at: attempt ? completedAt : null, signal_ref: recordRef(signal) };
+    cache.reviews[id] = { ...review, attempted_at: attempt ? completedAt : null, signal_ref: recordRef(signal) };
     await store.writeState("reset-review", cache);
+    cacheDirty = false;
     if (attempt) summary.reviewed += 1;
     summary[review.decision] += 1;
     summary.completed_at = completedAt;
+  }
+  if (cacheDirty) {
+    await store.writeState("reset-review", cache);
   }
   return summary;
 }

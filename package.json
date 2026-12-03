@@ -6,7 +6,7 @@
   "type": "module",
   "description": "Provider-neutral Codex reset timing intelligence and hourly hazard forecasts",
   "engines": {
-    "node": ">=22"
+    "node": ">=22.16.0"
   },
   "scripts": {
     "validate": "node --disable-warning=ExperimentalWarning scripts/validate.mjs",

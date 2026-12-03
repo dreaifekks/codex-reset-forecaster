@@ -23,7 +23,9 @@ import { startScheduler } from "../src/runtime/scheduler.mjs";
 import { createForecastInputStream } from "../src/notifications/forecast-input.mjs";
 import { processRecords } from "../src/pipeline/run.mjs";
 import { FixtureProvider } from "../src/providers/fixture-provider.mjs";
+import { rawObservationFromItem } from "../src/providers/raw.mjs";
 import { DeliveryStore } from "../src/store/delivery-store.mjs";
+import { DatabaseSync } from "../src/store/node-sqlite.mjs";
 import { SqliteStore } from "../src/store/sqlite-store.mjs";
 import { createPublishedReader } from "../src/store/published-reader.mjs";
 import { createRequestHandler } from "../src/web/app.mjs";
@@ -2165,4 +2167,312 @@ test("S3 online SQLite hot backup captures committed WAL writes cleanly with zer
   } finally {
     stillIntact.close();
   }
+});
+
+test("S3 hot backup orders SQLite freeze before canonical/blobs (preventing dangling blob refs) and stages temp DB inside dataDir", async (t) => {
+  const rootTmp = await fs.mkdtemp(path.join(os.tmpdir(), "reset-s3-blob-order-"));
+  t.after(() => fs.rm(rootTmp, { recursive: true, force: true }));
+
+  const mock = await startMockS3Server();
+  t.after(() => mock.close());
+
+  const credFile = path.join(rootTmp, "s3.creds");
+  await fs.writeFile(
+    credFile,
+    `access_key_id=AKIA_TEST_KEY\nsecret_access_key=SECRET_TEST_KEY_0123456789\n`,
+    { mode: 0o600 },
+  );
+
+  const liveDir = path.join(rootTmp, "live-data");
+  const inspectDir = path.join(rootTmp, "inspect-tar");
+  const restoreDir = path.join(rootTmp, "restored-data");
+  const now = new Date("2026-07-22T18:00:00.000Z");
+  const cfg = await loadConfig({
+    overrides: {
+      runtime: {
+        data_dir: liveDir,
+        s3_sync: {
+          enabled: true,
+          endpoint: mock.endpoint,
+          bucket: "order-bucket",
+          prefix: "crf",
+          region: "auto",
+          credentials_file: credFile,
+          force_path_style: true,
+          snapshot_push_interval_minutes: 0,
+        },
+      },
+    },
+  });
+
+  const writerA = await new SqliteStore(liveDir, { logger: silentLogger() }).init();
+  const writerB = await new SqliteStore(liveDir, { logger: silentLogger() }).init();
+  t.after(() => {
+    writerA.close();
+    writerB.close();
+  });
+
+  await writerA.writeState("collector-runtime", { last_status: "completed" });
+  const initialBlobRef = await writerA.writeBlob("x-raw", "initial", { id: "init-1" });
+  await writerA.append(
+    rawObservationFromItem(
+      {
+        provider_item_id: "2000000000000000801",
+        canonical_url: "https://x.com/thsottiaux/status/2000000000000000801",
+        published_at: "2026-07-22T17:00:00.000Z",
+        author: { identity_id: "person_tibo_sottiaux", display_handle: "@thsottiaux" },
+        content: { media_type: "text/plain", text: "Initial post." },
+      },
+      {
+        providerName: "rsshub_x_timeline",
+        providerVersion: "0.8.0",
+        config: { test: true },
+        firstSeenAt: "2026-07-22T17:01:00.000Z",
+        fetchedAt: "2026-07-22T17:01:00.000Z",
+        rawPayloadRef: initialBlobRef,
+      },
+    ),
+  );
+  await writerA.writePublishedJson("serving-snapshot.json", {
+    schema_version: "serving-snapshot/2",
+    materialized_at: now.toISOString(),
+  });
+
+  // Simulate concurrent writerB writing a brand-new blob + raw_observation right
+  // before SQLite backup() runs (after state/delivery/models are packed).
+  let concurrentBlobRef = null;
+  let concurrentObsId = null;
+  const backupRes = await backupSnapshotToS3(liveDir, cfg, {
+    now,
+    async beforeSqliteBackup() {
+      concurrentBlobRef = await writerB.writeBlob("x-raw", "concurrent", {
+        id: "concurrent-2",
+        payload: "must-not-dangle",
+      });
+      const obs = rawObservationFromItem(
+        {
+          provider_item_id: "2000000000000000802",
+          canonical_url: "https://x.com/thsottiaux/status/2000000000000000802",
+          published_at: "2026-07-22T17:50:00.000Z",
+          author: { identity_id: "person_tibo_sottiaux", display_handle: "@thsottiaux" },
+          content: { media_type: "text/plain", text: "Concurrent post." },
+        },
+        {
+          providerName: "rsshub_x_timeline",
+          providerVersion: "0.8.0",
+          config: { test: true },
+          firstSeenAt: "2026-07-22T17:51:00.000Z",
+          fetchedAt: "2026-07-22T17:51:00.000Z",
+          rawPayloadRef: concurrentBlobRef,
+        },
+      );
+      concurrentObsId = obs.record_id;
+      await writerB.append(obs);
+    },
+  });
+  assert.equal(backupRes.ok, true);
+
+  // Verify zero .tmp-s3-sqlite-backup-* leftovers inside liveDir
+  const liveEntries = await fs.readdir(liveDir);
+  assert.deepEqual(
+    liveEntries.filter((name) => name.startsWith(".tmp-s3-sqlite-backup-")),
+    [],
+  );
+
+  // Inspect tar entry order: state/ < canonical/canonical.sqlite < canonical/blobs/... < published/
+  const archiveObj = mock.objects.get("order-bucket/crf/snapshots/state-latest.tar.gz");
+  const extracted = await extractTarGzToDirectory(archiveObj.body, inspectDir);
+  const paths = extracted.paths;
+  const idxState = paths.findIndex((p) => p.startsWith("state/"));
+  const idxSqlite = paths.indexOf("canonical/canonical.sqlite");
+  const idxFirstBlob = paths.findIndex((p) => p.startsWith("canonical/blobs/"));
+  const idxPublished = paths.findIndex((p) => p.startsWith("published/"));
+  assert.ok(idxState >= 0 && idxSqlite > idxState, "state/ must precede canonical/canonical.sqlite");
+  assert.ok(
+    idxFirstBlob > idxSqlite,
+    "canonical/blobs/ must be packed AFTER frozen canonical/canonical.sqlite",
+  );
+  assert.ok(idxPublished > idxFirstBlob, "published/ must be packed LAST");
+
+  // Restore and verify concurrent record AND its referenced blob both resolve cleanly!
+  await restoreSnapshotFromS3(cfg, {
+    targetDir: restoreDir,
+    now,
+    logger: silentLogger(),
+  });
+  const restored = await new SqliteStore(restoreDir, {
+    readOnly: true,
+    logger: silentLogger(),
+  }).init();
+  t.after(() => restored.close());
+  const restoredObs = await restored.all("raw_observation");
+  const concurrentRow = restoredObs.find((r) => r.record_id === concurrentObsId);
+  assert.ok(concurrentRow, "Concurrently committed raw_observation must be in restored DB");
+  assert.equal(concurrentRow.data.content.raw_payload_ref, concurrentBlobRef);
+  const blobPayload = await restored.readBlob(concurrentRow.data.content.raw_payload_ref);
+  assert.equal(blobPayload.payload, "must-not-dangle");
+});
+
+test("restoreSnapshotFromS3 rejects legacy JSONL archives, rejects SQLite missing core tables, and rolls back on post-swap corrupt published JSON or projection failure", async (t) => {
+  const rootTmp = await fs.mkdtemp(path.join(os.tmpdir(), "reset-s3-guards-"));
+  t.after(() => fs.rm(rootTmp, { recursive: true, force: true }));
+
+  const mock = await startMockS3Server();
+  t.after(() => mock.close());
+
+  const credFile = path.join(rootTmp, "s3.creds");
+  await fs.writeFile(
+    credFile,
+    `access_key_id=AKIA_TEST_KEY\nsecret_access_key=SECRET_TEST_KEY_0123456789\n`,
+    { mode: 0o600 },
+  );
+
+  const cfg = await loadConfig({
+    overrides: {
+      runtime: {
+        data_dir: path.join(rootTmp, "target"),
+        s3_sync: {
+          enabled: true,
+          endpoint: mock.endpoint,
+          bucket: "guard-bucket",
+          prefix: "crf",
+          region: "auto",
+          credentials_file: credFile,
+          force_path_style: true,
+        },
+      },
+    },
+  });
+
+  // Prepare an existing target directory + sibling bot directory with sentinel data
+  const tgtData = path.join(rootTmp, "target");
+  const tgtBotZh = path.join(rootTmp, "target-bot-zh");
+  const origStore = await new SqliteStore(tgtData, { logger: silentLogger() }).init();
+  await origStore.writeState("sentinel", { keep: "original-data" });
+  origStore.close();
+  await fs.mkdir(tgtBotZh, { recursive: true });
+  await fs.writeFile(path.join(tgtBotZh, "state.json"), '{"keep":"original-bot"}\n', "utf8");
+
+  const assertOriginalsIntact = async (label) => {
+    assert.equal(
+      await fs.readFile(path.join(tgtData, "state", "sentinel.json"), "utf8"),
+      '{\n  "keep": "original-data"\n}\n',
+      `${label}: /data must be intact`,
+    );
+    assert.equal(
+      await fs.readFile(path.join(tgtBotZh, "state.json"), "utf8"),
+      '{"keep":"original-bot"}\n',
+      `${label}: bot-zh must be intact`,
+    );
+    for (const d of [tgtData, tgtBotZh]) {
+      const leftovers = (await fs.readdir(d)).filter((n) => n.startsWith(".s3-restore-"));
+      assert.deepEqual(leftovers, [], `${label}: zero .s3-restore-* leftovers in ${d}`);
+    }
+  };
+
+  // 1. Legacy v0.8.0 JSONL archive (canonical/*.jsonl, no canonical.sqlite) -> MUST reject
+  const legacyStage = path.join(rootTmp, "legacy-jsonl-archive");
+  await fs.mkdir(path.join(legacyStage, "canonical"), { recursive: true });
+  await fs.writeFile(
+    path.join(legacyStage, "canonical", "raw_observation.jsonl"),
+    '{"record_type":"raw_observation","record_id":"obs_old","revision":1}\n',
+    "utf8",
+  );
+  mock.putRaw(
+    "guard-bucket",
+    "crf/snapshots/state-latest.tar.gz",
+    await packDirectoryToTarGz(legacyStage),
+  );
+  await assert.rejects(
+    () =>
+      restoreSnapshotFromS3(cfg, {
+        targetDir: tgtData,
+        botZhDir: tgtBotZh,
+        force: true,
+        logger: silentLogger(),
+      }),
+    /legacy JSONL.*migrate-v2/i,
+  );
+  await assertOriginalsIntact("legacy JSONL rejection");
+
+  // 2. SQLite archive missing required schema tables -> MUST reject before swapping
+  const badSchemaStage = path.join(rootTmp, "bad-schema-archive");
+  await fs.mkdir(path.join(badSchemaStage, "canonical"), { recursive: true });
+  const badDb = new DatabaseSync(path.join(badSchemaStage, "canonical", "canonical.sqlite"));
+  badDb.exec("CREATE TABLE dummy_only (id INTEGER PRIMARY KEY);");
+  badDb.close();
+  mock.putRaw(
+    "guard-bucket",
+    "crf/snapshots/state-latest.tar.gz",
+    await packDirectoryToTarGz(badSchemaStage),
+  );
+  await assert.rejects(
+    () =>
+      restoreSnapshotFromS3(cfg, {
+        targetDir: tgtData,
+        botZhDir: tgtBotZh,
+        force: true,
+        logger: silentLogger(),
+      }),
+    /missing required schema table\(s\):.*canonical_records/,
+  );
+  await assertOriginalsIntact("missing schema tables rejection");
+
+  // 3. Archive with valid SQLite + bot state + CORRUPT published/serving-snapshot.json
+  //    -> MUST fail BEFORE commit() and roll back BOTH /data and bot-zh!
+  const corruptPubStage = path.join(rootTmp, "corrupt-pub-archive");
+  const tmpStore = await new SqliteStore(corruptPubStage, { logger: silentLogger() }).init();
+  await tmpStore.writeState("sentinel", { keep: "new-should-rollback" });
+  tmpStore.close();
+  await fs.mkdir(path.join(corruptPubStage, "published"), { recursive: true });
+  await fs.writeFile(
+    path.join(corruptPubStage, "published", "serving-snapshot.json"),
+    '{"schema_version": "serving-snapshot/2", BROKEN_JSON',
+    "utf8",
+  );
+  await fs.mkdir(path.join(corruptPubStage, "bots", "zh-CN"), { recursive: true });
+  await fs.writeFile(
+    path.join(corruptPubStage, "bots", "zh-CN", "state.json"),
+    '{"keep":"new-bot-should-rollback"}\n',
+    "utf8",
+  );
+  mock.putRaw(
+    "guard-bucket",
+    "crf/snapshots/state-latest.tar.gz",
+    await packDirectoryToTarGz(corruptPubStage),
+  );
+  await assert.rejects(
+    () =>
+      restoreSnapshotFromS3(cfg, {
+        targetDir: tgtData,
+        botZhDir: tgtBotZh,
+        force: true,
+        logger: silentLogger(),
+      }),
+    /Corrupt JSON in restored published\/serving-snapshot\.json/,
+  );
+  await assertOriginalsIntact("corrupt published/serving-snapshot.json rollback");
+
+  // 4. Archive missing serving-snapshot.json (triggers offline projection) where
+  //    offline projection throws -> MUST roll back BOTH /data and bot-zh cleanly!
+  await fs.rm(path.join(corruptPubStage, "published", "serving-snapshot.json"));
+  mock.putRaw(
+    "guard-bucket",
+    "crf/snapshots/state-latest.tar.gz",
+    await packDirectoryToTarGz(corruptPubStage),
+  );
+  await assert.rejects(
+    () =>
+      restoreSnapshotFromS3(cfg, {
+        targetDir: tgtData,
+        botZhDir: tgtBotZh,
+        force: true,
+        logger: silentLogger(),
+        async projectFn() {
+          throw new Error("simulated offline projection crash");
+        },
+      }),
+    /simulated offline projection crash/,
+  );
+  await assertOriginalsIntact("offline projection failure rollback");
 });

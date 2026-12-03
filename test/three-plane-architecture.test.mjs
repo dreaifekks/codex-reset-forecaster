@@ -37,6 +37,7 @@ import { createRequestHandler } from "../src/web/app.mjs";
 
 const FORBIDDEN_PLANE1_IMPORTS = [
   "node:sqlite",
+  "src/store/node-sqlite.mjs",
   "src/store/sqlite-store.mjs",
   "src/store/jsonl-store.mjs",
   "src/providers/",
