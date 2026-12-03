@@ -223,7 +223,12 @@ export async function linkEventCandidates(store, config, {
     : null;
   const signals = selectCurrentSignals(
     allSignals.filter((signal) => {
-      if (!matchesExtractorContract(signal, expectedExtractor)) return false;
+      const legacyConfirmedV2 =
+        signal.data.extraction?.reset_review?.policy_version === "authority-reset-review/2" &&
+        signal.data.extraction.reset_review.decision === "confirmed" &&
+        signal.data.claim?.phase === "completed" &&
+        signal.producer?.name === "rule-claim-extractor";
+      if (!matchesExtractorContract(signal, expectedExtractor) && !legacyConfirmedV2) return false;
       const availableMs = Date.parse(signal.data.available_at);
       if (!Number.isFinite(availableMs) || availableMs > asOfMs) return false;
       const review = signal.data.extraction?.reset_review;

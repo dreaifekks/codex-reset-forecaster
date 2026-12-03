@@ -80,6 +80,10 @@ const publicationBlockerLabels = {
   forecast_model_artifact_mismatch: tr("模型版本需要更新", "Model version needs an update"),
   forecast_model_contract_mismatch: tr("模型版本需要更新", "Model version needs an update"),
   forecast_integrity_failed: tr("预测校验未通过", "Forecast integrity check failed"),
+  promotion_guard_rejected: tr("模型数值安全检查未通过", "Model numerical safety check failed"),
+  active_model_unavailable: tr("模型尚未就绪", "Model is not ready"),
+  active_model_incompatible: tr("模型版本需要更新", "Model version needs an update"),
+  active_model_insufficient_outcomes: tr("历史确认事件不足", "Insufficient confirmed outcomes"),
   synthetic_only: tr("当前为合成演示数据", "Currently showing synthetic demo data"),
   real_walk_forward_not_proven: tr("真实数据评估不足", "Insufficient real-data evaluation"),
   live_evaluation_incompatible: tr("发布评估需要更新", "Publication evaluation needs an update"),
@@ -1178,10 +1182,14 @@ function renderDataStatus(forecast, health, readiness) {
   if (!forecast?.data?.data_quality) return;
   const groups = health.provider_freshness ?? readiness.provider_freshness?.groups ?? {};
   const sourcesFresh = Boolean(
-    groups.required_outcome &&
-    groups.exact &&
-    groups.required_outcome.status === "fresh" &&
-    groups.exact.status === "fresh",
+    groups.required_source
+      ? groups.required_source.status === "fresh"
+      : (
+          groups.required_outcome &&
+          groups.exact &&
+          groups.required_outcome.status === "fresh" &&
+          groups.exact.status === "fresh"
+        ),
   );
   const quality = forecast.data.data_quality;
   const outcomeSampleCount = Number.isInteger(quality.outcome_sample_count)

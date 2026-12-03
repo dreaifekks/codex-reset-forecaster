@@ -18,7 +18,7 @@ import {
 
 const STATE_KEY = "publication-projection";
 const STATE_SCHEMA_VERSION = "publication-projection-state/1";
-const STAGE_RANK = new Map([["blocked", 0], ["provisional", 1], ["validated", 2]]);
+const STAGE_RANK = new Map([["blocked", 0], ["provisional", 1], ["ready", 2], ["validated", 2]]);
 
 function refKey(reference) {
   return reference ? `${reference.record_id}@${reference.revision}` : null;

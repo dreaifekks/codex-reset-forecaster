@@ -59,7 +59,7 @@
       "model": "deterministic-rules",
       "model_version": "0.3.7",
       "prompt_version": "reset-extract/rules-0.3.7",
-      "semantic_policy_hash": "sha256:d27ef93e513e36442b4b8b451409ebf3cf2e056d65d7229362f0d74db16f0e1d",
+      "semantic_policy_hash": "sha256:bb331f1150596755dc79642987b19d3f01a8f51f4080137920b5a392a234cd21",
       "confidence": 0.91,
       "relevance": {
         "policy_version": "reset-topic-relevance/6",
@@ -72,8 +72,8 @@
         "context_refs": []
       },
       "reset_review": {
-        "policy_version": "authority-reset-review/2",
-        "policy_hash": "sha256:7851bd026f4ba397a8e838aab8272639a67759098d3e27ba35a0e118553f7b55",
+        "policy_version": "authority-reset-review/3",
+        "policy_hash": "sha256:7932a60fa66f2fc3be1047c86f1bf1ae6f9f44764868fbd40f69137bed0a1471",
         "model": "deepseek-flash",
         "decision": "pending",
         "subject": "",
@@ -91,7 +91,10 @@
           "precision": "part_of_day",
           "timezone_basis": "author_local_inferred",
           "original_text": "later today"
-        }
+        },
+        "is_platform_codex_scope": false,
+        "is_banked_or_narrow": false,
+        "completion_quote": ""
       }
     }
   }

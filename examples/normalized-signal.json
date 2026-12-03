@@ -27,8 +27,12 @@
         "vendor": "openai",
         "product": "codex",
         "population": "platform",
-        "plans": ["unknown"],
-        "regions": ["global"],
+        "plans": [
+          "unknown"
+        ],
+        "regions": [
+          "global"
+        ],
         "quota_bucket": null
       },
       "asserted_time_range": {
@@ -54,7 +58,7 @@
       "model": "deterministic-rules",
       "model_version": "0.3.7",
       "prompt_version": "reset-extract/rules-0.3.7",
-      "semantic_policy_hash": "sha256:d27ef93e513e36442b4b8b451409ebf3cf2e056d65d7229362f0d74db16f0e1d",
+      "semantic_policy_hash": "sha256:bb331f1150596755dc79642987b19d3f01a8f51f4080137920b5a392a234cd21",
       "confidence": 0.91,
       "relevance": {
         "policy_version": "reset-topic-relevance/6",

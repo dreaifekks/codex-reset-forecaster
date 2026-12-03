@@ -934,11 +934,6 @@ export function createRequestHandler({
         const providers = readiness.provider_freshness.providers;
         const states = Object.values(providers);
         const forecastStatus = readiness.current_forecast.status;
-        const contextStatus = readiness.provider_freshness.groups.context.status;
-        const optionalContextDegraded = ![
-          "fresh",
-          "disabled",
-        ].includes(contextStatus);
         const waitingForPipeline = [
           "waiting_for_coverage",
           "waiting_for_evaluation",
@@ -954,7 +949,7 @@ export function createRequestHandler({
             ? "stale"
           : !readiness.serving_ready && !syntheticDemo
             ? "not_ready"
-          : readiness.publication_ready && !optionalContextDegraded
+          : readiness.publication_ready
             ? "ok"
             : "degraded";
         if (["not_ready", "stale", "waiting"].includes(status)) {
@@ -1037,11 +1032,10 @@ export function createRequestHandler({
         const incompatible = readiness.serving_blockers.some((blocker) =>
           [
             "active_model_unavailable",
+            "active_model_insufficient_outcomes",
             "forecast_model_mismatch",
             "forecast_integrity_failed",
-            "forecast_validation_status_invalid",
-            "forecast_validation_status_missing",
-            "provisional_model_ineligible",
+            "promotion_guard_rejected",
             "provisional_guard_rejected",
           ].includes(blocker)
         );
@@ -1052,34 +1046,22 @@ export function createRequestHandler({
             !stale &&
             !incompatible,
         );
-        const provisional = Boolean(
-          readiness.serving_ready && readiness.serving_stage === "provisional",
-        );
         const unavailable = stale ||
           incompatible ||
           (!readiness.serving_ready && !syntheticDemo);
         const notServing = unavailable && !stale && !incompatible;
+        const stage = syntheticDemo ? "ready" : readiness.serving_stage;
         const serving = {
           ...freshness,
-          status: provisional
-            ? "provisional"
-            : syntheticDemo
-              ? "synthetic_demo"
-              : notServing
-                ? "not_publishable"
-                : freshness.status,
+          status: syntheticDemo
+            ? "synthetic_demo"
+            : notServing
+              ? "not_publishable"
+              : freshness.status,
           ready: readiness.serving_ready || syntheticDemo,
           serving_ready: readiness.serving_ready || syntheticDemo,
-          stage: provisional
-            ? "provisional"
-            : syntheticDemo
-              ? "validated"
-              : readiness.serving_stage,
-          serving_stage: provisional
-            ? "provisional"
-            : syntheticDemo
-              ? "validated"
-              : readiness.serving_stage,
+          stage,
+          serving_stage: stage,
           blockers: readiness.serving_blockers,
           serving_blockers: readiness.serving_blockers,
           publication_ready: readiness.publication_ready,

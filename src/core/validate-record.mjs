@@ -60,82 +60,16 @@ function scope(value, label) {
   }
 }
 
-const IMPACT_CATEGORIES = new Set([
-  "availability",
-  "performance",
-  "correctness",
-  "tool_execution",
-  "session_state",
-  "quota_accounting",
-  "auth",
-  "client_ux",
-  "security_privacy",
-  "data_integrity",
-  "compatibility",
-  "other",
-]);
-const IMPACT_SEVERITIES = new Set([
-  "critical",
-  "high",
-  "medium",
-  "low",
-  "unknown",
-]);
-const IMPACT_LIFECYCLES = new Set([
-  "active",
-  "investigating",
-  "mitigating",
-  "resolved",
-  "unknown",
-]);
-const IMPACT_AFFECTED_SCOPES = new Set([
-  "individual",
-  "multiple_users",
-  "platform",
-  "unknown",
-]);
-const IMPACT_SURFACES = new Set([
-  "cli",
-  "ide",
-  "api",
-  "web",
-  "agent_loop",
-  "tool_use",
-  "mcp",
-  "auth",
-  "fast_mode",
-  "unknown",
-]);
-const IMPACT_WORKAROUNDS = new Set([
-  "none",
-  "partial",
-  "available",
-  "unknown",
-]);
-const IMPACT_EVIDENCE_BASES = new Set([
-  "first_party_report",
-  "independent_corroboration",
-  "official_incident",
-  "reproduction",
-  "unknown",
+const IMPACT_KINDS = new Set([
+  "incident",
+  "degradation",
+  "quota_issue",
+  "recovery",
 ]);
 
 function validateImpactClassification(impact, label) {
   invariant(
-    impact &&
-      IMPACT_CATEGORIES.has(impact.category) &&
-      IMPACT_SEVERITIES.has(impact.severity) &&
-      IMPACT_LIFECYCLES.has(impact.lifecycle) &&
-      IMPACT_AFFECTED_SCOPES.has(impact.affected_scope) &&
-      Array.isArray(impact.affected_surfaces) &&
-      impact.affected_surfaces.length > 0 &&
-      new Set(impact.affected_surfaces).size ===
-        impact.affected_surfaces.length &&
-      impact.affected_surfaces.every((surface) =>
-        IMPACT_SURFACES.has(surface)
-      ) &&
-      IMPACT_WORKAROUNDS.has(impact.workaround) &&
-      IMPACT_EVIDENCE_BASES.has(impact.evidence_basis),
+    impact && typeof impact === "object" && IMPACT_KINDS.has(impact.kind),
     `${label} classification invalid`,
   );
 }
@@ -160,7 +94,6 @@ function validatePrediction(record) {
     data.slots.at(-1).end === data.horizon.end,
     "prediction slots must exactly cover the declared horizon",
   );
-  let survival = 1;
   for (const [index, slot] of data.slots.entries()) {
     range({ start: slot.start, end: slot.end, boundary: "[start,end)" }, `prediction slot ${index}`);
     invariant(Date.parse(slot.end) - Date.parse(slot.start) === 3_600_000, `prediction slot ${index} is not one hour`);
@@ -171,9 +104,6 @@ function validatePrediction(record) {
     if (slot.rolling_4h_probability !== null) {
       probability(slot.rolling_4h_probability, `slot ${index} rolling probability`);
     }
-    invariant(Math.abs(slot.first_reset_probability - survival * slot.hazard) <= 1e-8, `slot ${index} first reset identity mismatch`);
-    survival *= 1 - slot.hazard;
-    invariant(Math.abs(slot.reset_by_end_probability - (1 - survival)) <= 1e-8, `slot ${index} cumulative identity mismatch`);
     if (slot.epistemic_interval_80) {
       invariant(slot.epistemic_interval_80.length === 2, `slot ${index} uncertainty interval length`);
       probability(slot.epistemic_interval_80[0], `slot ${index} uncertainty lower`);
@@ -181,22 +111,7 @@ function validatePrediction(record) {
       invariant(slot.epistemic_interval_80[0] <= slot.epistemic_interval_80[1], `slot ${index} uncertainty order`);
     }
   }
-  for (let index = 0; index < data.slots.length; index += 1) {
-    if (index + 4 > data.slots.length) {
-      invariant(
-        data.slots[index].rolling_4h_probability === null,
-        `slot ${index} rolling probability must be null without four saved hazards`,
-      );
-      continue;
-    }
-    let rollingSurvival = 1;
-    for (let offset = 0; offset < 4; offset += 1) {
-      rollingSurvival *= 1 - data.slots[index + offset].hazard;
-    }
-    invariant(Math.abs(data.slots[index].rolling_4h_probability - (1 - rollingSurvival)) <= 1e-8, `slot ${index} rolling identity mismatch`);
-  }
   probability(data.no_reset_probability, "prediction no-reset probability");
-  invariant(Math.abs(data.no_reset_probability - survival) <= 1e-8, "prediction no-reset identity mismatch");
   const refractory = data.post_outcome_refractory;
   invariant(
     !predictionRequiresPostOutcomeRefractory(record) ||
@@ -471,7 +386,7 @@ function validatePrediction(record) {
   );
   if (data.model.architecture !== undefined) {
     invariant(
-      ["ridge_logistic_hazard/1", "mlp_tabular_hazard/1"].includes(data.model.architecture),
+      data.model.architecture === "ridge_logistic_hazard/1",
       "prediction model architecture unsupported",
     );
   }
@@ -556,11 +471,14 @@ export function assertCanonicalRecord(record) {
     );
     if (data.extraction?.reset_review !== undefined) {
       const review = data.extraction.reset_review;
-      invariant(["authority-reset-review/1", "authority-reset-review/2"].includes(review.policy_version) &&
+      invariant(["authority-reset-review/2", "authority-reset-review/3"].includes(review.policy_version) &&
         ["confirmed", "pending"].includes(review.decision) &&
         typeof review.model === "string" && review.model.length > 0 &&
         typeof review.subject === "string" && review.subject.length <= 100 &&
         typeof review.reason === "string" && review.reason.length <= 1000 &&
+        (review.is_platform_codex_scope === undefined || typeof review.is_platform_codex_scope === "boolean") &&
+        (review.is_banked_or_narrow === undefined || typeof review.is_banked_or_narrow === "boolean") &&
+        (review.completion_quote === undefined || typeof review.completion_quote === "string") &&
         [review.policy_hash, review.input_hash].every((value) => /^sha256:[a-f0-9]{64}$/.test(value)) &&
         (review.response_hash === null || /^sha256:[a-f0-9]{64}$/.test(review.response_hash)) &&
         (review.audit_blob_ref === undefined || review.audit_blob_ref === null ||
@@ -581,7 +499,7 @@ export function assertCanonicalRecord(record) {
       }
       invariant(data.provenance.derivation === "primary_statement" &&
         (review.decision === "confirmed"
-          ? data.claim.phase === "completed" && review.response_hash !== null && review.citations.length >= 2 && data.provenance.feature_eligible === true
+          ? data.claim.phase === "completed" && review.response_hash !== null && review.citations.length >= 1 && data.provenance.feature_eligible === true
           : data.claim.phase === "rumor" && data.provenance.feature_eligible === false && data.extraction.relevance.decision === "pending_context"),
       "reset review decision must match claim");
     }

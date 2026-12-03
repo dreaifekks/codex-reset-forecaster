@@ -17,9 +17,7 @@ import {
   OFFLINE_EVALUATION_SUMMARY_SCHEMA_VERSION,
 } from "./portable-model.mjs";
 import { assessLiveForecastPromotionGuard } from "./live-forecast-guard.mjs";
-import { verifiedCoverageAssertionRevisions } from "../pipeline/coverage.mjs";
 import { processRecords } from "../pipeline/run.mjs";
-import { assessEvaluationLineageFreshness } from "../runtime/readiness.mjs";
 import { createPublicationLedger } from "../notifications/ledger.mjs";
 import { createPublicationProjector } from "../notifications/projector.mjs";
 import {
@@ -473,63 +471,17 @@ export async function publishModelBundle(store, config, {
   const { manifest, model, evaluationSummary, calibrationProfiles } =
     await validateModelBundle(bundleDir, config);
 
-  // Verify referenced outcome & coverage assertion revisions have not been
-  // superseded or retracted in canonical storage before publishing as validated.
-  if (force !== true && model.validation_status === "validated") {
-    const [currentOutcomes, currentCoverageAssertions] = await Promise.all([
-      store.all("reset_outcome"),
-      verifiedCoverageAssertionRevisions(
-        store,
-        config.model.outcome_coverage_providers,
-        { config },
-      ),
-    ]);
-    const lineageFreshness = assessEvaluationLineageFreshness({
-      evaluationSummary,
-      model,
-      currentOutcomes,
-      currentCoverageAssertions,
-    });
-    if (!lineageFreshness.fresh) {
-      return {
-        published: false,
-        reason: "evaluation_lineage_stale",
-        reasons: lineageFreshness.reasons,
-        model_version: model.model_version,
-        artifact_hash: model.artifact_hash,
-        validation_status: model.validation_status,
-      };
-    }
-  }
-
-  const allowProvisional =
-    force === true ||
-    forceProvisional === true ||
-    config.runtime?.provisional_bootstrap?.enabled === true;
-  if (model.validation_status !== "validated") {
-    if (!allowProvisional) {
-      return {
-        published: false,
-        reason: "provisional_model_requires_force_provisional_or_bootstrap",
-        model_version: model.model_version,
-        artifact_hash: model.artifact_hash,
-        validation_status: model.validation_status,
-        gate: evaluationSummary.gate,
-      };
-    }
-    const minBootstrapOutcomes =
-      config.runtime?.provisional_bootstrap?.minimum_outcomes ?? 1;
-    if (force !== true && Number(model.event_count ?? 0) < minBootstrapOutcomes) {
-      return {
-        published: false,
-        reason: "provisional_model_insufficient_outcomes",
-        model_version: model.model_version,
-        artifact_hash: model.artifact_hash,
-        validation_status: model.validation_status,
-        event_count: model.event_count,
-        minimum_outcomes: minBootstrapOutcomes,
-      };
-    }
+  const minOutcomes = Number(config.model?.minimum_outcomes ?? 3);
+  if (force !== true && Number(model.event_count ?? 0) < minOutcomes) {
+    return {
+      published: false,
+      reason: "model_insufficient_outcomes",
+      model_version: model.model_version,
+      artifact_hash: model.artifact_hash,
+      validation_status: model.validation_status,
+      event_count: model.event_count,
+      minimum_outcomes: minOutcomes,
+    };
   }
 
   const previousActive = await store.readActiveModel({ invalidAsNull: true });

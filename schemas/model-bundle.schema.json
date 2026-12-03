@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "model-bundle.schema.json",
   "title": "Portable Model Bundle Contract (model-bundle/1)",
-  "description": "Compute-agnostic model output package produced by any offline trainer (Node CPU, Python NumPy/PyTorch CUDA/MPS, JAX GPU/TPU) and deployed atomically into forecaster-collector and forecaster-web.",
+  "description": "Portable Node CPU ridge logistic hazard model output package deployed atomically into forecaster-collector and forecaster-web.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -23,9 +23,7 @@
     "created_at": { "$ref": "#/$defs/utcTimestamp" },
     "model_version": { "type": "string", "minLength": 1 },
     "artifact_hash": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
-    "architecture": {
-      "enum": ["ridge_logistic_hazard/1", "mlp_tabular_hazard/1"]
-    },
+    "architecture": { "const": "ridge_logistic_hazard/1" },
     "compute_backend": { "type": "string", "minLength": 1 },
     "validation_status": { "enum": ["provisional", "validated"] },
     "training_cutoff": { "$ref": "#/$defs/utcTimestamp" },
@@ -70,30 +68,6 @@
         "active_mask": { "type": "array", "minItems": 1, "items": { "type": "boolean" } }
       }
     },
-    "mlpLayer": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["weights", "bias", "activation"],
-      "properties": {
-        "weights": {
-          "type": "array",
-          "minItems": 1,
-          "items": {
-            "type": "array",
-            "minItems": 1,
-            "items": { "type": "number" }
-          }
-        },
-        "bias": {
-          "type": "array",
-          "minItems": 1,
-          "items": { "type": "number" }
-        },
-        "activation": {
-          "enum": ["relu", "gelu", "tanh", "silu", "linear"]
-        }
-      }
-    },
     "portableModel": {
       "type": "object",
       "required": [
@@ -122,9 +96,7 @@
       ],
       "properties": {
         "schema_version": { "const": "portable-model/1" },
-        "architecture": {
-          "enum": ["ridge_logistic_hazard/1", "mlp_tabular_hazard/1"]
-        },
+        "architecture": { "const": "ridge_logistic_hazard/1" },
         "family": { "type": "string", "minLength": 1 },
         "artifact_version": { "type": "string", "minLength": 1 },
         "model_version": { "type": "string", "minLength": 1 },
@@ -148,6 +120,30 @@
         "feature_transform": { "$ref": "#/$defs/featureTransform" },
         "calibrator_version": { "const": "identity-hourly-hazard/1" },
         "calibrator": { "type": "object" },
+        "parameters": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["intercept", "weights"],
+          "properties": {
+            "intercept": { "type": "number" },
+            "weights": { "type": "array", "minItems": 1, "items": { "type": "number" } },
+            "covariance": {
+              "oneOf": [
+                {
+                  "type": "array",
+                  "items": { "type": "array", "items": { "type": "number" } }
+                },
+                { "type": "null" }
+              ]
+            },
+            "covariance_diagonal": {
+              "oneOf": [
+                { "type": "array", "items": { "type": "number", "minimum": 0 } },
+                { "type": "null" }
+              ]
+            }
+          }
+        },
         "uncertainty": {
           "type": "object",
           "required": ["status"],
@@ -155,85 +151,7 @@
             "status": { "enum": ["available", "unavailable"] }
           }
         }
-      },
-      "allOf": [
-        {
-          "if": {
-            "properties": { "architecture": { "const": "ridge_logistic_hazard/1" } },
-            "required": ["architecture"]
-          },
-          "then": {
-            "properties": {
-              "parameters": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["intercept", "weights"],
-                "properties": {
-                  "intercept": { "type": "number" },
-                  "weights": { "type": "array", "minItems": 1, "items": { "type": "number" } },
-                  "covariance": {
-                    "oneOf": [
-                      {
-                        "type": "array",
-                        "items": { "type": "array", "items": { "type": "number" } }
-                      },
-                      { "type": "null" }
-                    ]
-                  },
-                  "covariance_diagonal": {
-                    "oneOf": [
-                      { "type": "array", "items": { "type": "number", "minimum": 0 } },
-                      { "type": "null" }
-                    ]
-                  }
-                }
-              }
-            }
-          }
-        },
-        {
-          "if": {
-            "properties": { "architecture": { "const": "mlp_tabular_hazard/1" } },
-            "required": ["architecture"]
-          },
-          "then": {
-            "properties": {
-              "parameters": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["layers"],
-                "properties": {
-                  "layers": {
-                    "type": "array",
-                    "minItems": 1,
-                    "items": { "$ref": "#/$defs/mlpLayer" }
-                  },
-                  "ensemble": {
-                    "oneOf": [
-                      {
-                        "type": "array",
-                        "items": {
-                          "type": "object",
-                          "additionalProperties": false,
-                          "required": ["layers"],
-                          "properties": {
-                            "layers": {
-                              "type": "array",
-                              "minItems": 1,
-                              "items": { "$ref": "#/$defs/mlpLayer" }
-                            }
-                          }
-                        }
-                      },
-                      { "type": "null" }
-                    ]
-                  }
-                }
-              }
-            }
-          }
-        }
-      ]
+      }
     },
     "evaluationSummary": {
       "type": "object",

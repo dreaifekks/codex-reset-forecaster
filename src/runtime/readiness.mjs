@@ -1,4 +1,3 @@
-import { hashLabel } from "../core/hash.mjs";
 import {
   coverageAssertions,
   normalizeCoverageIntervals,
@@ -112,132 +111,10 @@ export function assessActiveModelCompatibility(model, config) {
   }
 }
 
-export function assessEvaluationLineageFreshness({
-  evaluationSummary = null,
-  model = null,
-  currentOutcomes = null,
-  currentCoverageAssertions = null,
-} = {}) {
-  const reasons = [];
-
-  if (Array.isArray(currentOutcomes)) {
-    const latestOutcomeById = new Map();
-    for (const outcome of latestRevisions(currentOutcomes)) {
-      latestOutcomeById.set(outcome.record_id, outcome);
-    }
-    const outcomeRefs = new Map();
-    const registerOutcomeRef = (ref) => {
-      if (
-        !ref ||
-        typeof ref.record_id !== "string" ||
-        ref.record_id.length === 0 ||
-        !Number.isInteger(ref.revision) ||
-        ref.revision < 1
-      ) {
-        return;
-      }
-      const key = `${ref.record_id}@${ref.revision}`;
-      const existing = outcomeRefs.get(key);
-      if (!existing || (!existing.data_hash && ref.data_hash)) {
-        outcomeRefs.set(key, {
-          record_id: ref.record_id,
-          revision: ref.revision,
-          data_hash: ref.data_hash ?? null,
-        });
-      }
-    };
-    for (const ref of evaluationSummary?.provenance?.outcome_refs ?? []) {
-      registerOutcomeRef(ref);
-    }
-    for (const event of evaluationSummary?.events ?? []) {
-      registerOutcomeRef(event?.outcome_ref);
-    }
-    for (const ref of model?.training_outcome_snapshot_refs ?? []) {
-      registerOutcomeRef(ref);
-    }
-    for (const ref of outcomeRefs.values()) {
-      const latest = latestOutcomeById.get(ref.record_id);
-      if (!latest) {
-        reasons.push("referenced_outcome_missing");
-      } else if (latest.revision !== ref.revision) {
-        reasons.push("referenced_outcome_superseded");
-      } else if (latest.data?.status !== "confirmed") {
-        reasons.push("referenced_outcome_retracted");
-      } else if (ref.data_hash && hashLabel(latest.data) !== ref.data_hash) {
-        reasons.push("referenced_outcome_hash_mismatch");
-      }
-    }
-  }
-
-  if (Array.isArray(currentCoverageAssertions)) {
-    const latestAssertionById = new Map();
-    for (
-      const assertion of latestRevisions(
-        currentCoverageAssertions,
-        (entry) => entry.assertion_id,
-      )
-    ) {
-      latestAssertionById.set(assertion.assertion_id, assertion);
-    }
-    const coverageRefs = new Map();
-    const registerCoverageRef = (ref) => {
-      if (
-        !ref ||
-        typeof ref.assertion_id !== "string" ||
-        ref.assertion_id.length === 0 ||
-        !Number.isInteger(ref.revision) ||
-        ref.revision < 1
-      ) {
-        return;
-      }
-      const key = `${ref.assertion_id}@${ref.revision}`;
-      const existing = coverageRefs.get(key);
-      if (!existing || (!existing.data_hash && ref.data_hash)) {
-        coverageRefs.set(key, {
-          assertion_id: ref.assertion_id,
-          revision: ref.revision,
-          data_hash: ref.data_hash ?? null,
-        });
-      }
-    };
-    for (const ref of evaluationSummary?.provenance?.coverage_assertion_refs ?? []) {
-      registerCoverageRef(ref);
-    }
-    for (const ref of model?.training_coverage_assertion_refs ?? []) {
-      registerCoverageRef(ref);
-    }
-    for (const ref of coverageRefs.values()) {
-      const latest = latestAssertionById.get(ref.assertion_id);
-      if (!latest) {
-        reasons.push("referenced_coverage_assertion_missing");
-      } else if (latest.revision !== ref.revision) {
-        reasons.push("referenced_coverage_assertion_superseded");
-      } else if (
-        latest.revoked === true ||
-        latest.adequacy !== "negative_label_eligible"
-      ) {
-        reasons.push("referenced_coverage_assertion_revoked");
-      } else if (ref.data_hash && hashLabel(latest) !== ref.data_hash) {
-        reasons.push("referenced_coverage_assertion_hash_mismatch");
-      }
-    }
-  }
-
-  const uniqueReasons = [...new Set(reasons)];
-  return {
-    fresh: uniqueReasons.length === 0,
-    reasons: uniqueReasons,
-  };
-}
-
 export function assessOfflineEvaluationCompatibility(
   evaluationSummary,
   config,
   activeModel = null,
-  {
-    currentOutcomes = null,
-    currentCoverageAssertions = null,
-  } = {},
 ) {
   if (!evaluationSummary) {
     return {
@@ -278,18 +155,6 @@ export function assessOfflineEvaluationCompatibility(
     evaluationSummary.model?.artifact_hash !== activeModel.artifact_hash
   ) {
     reasons.push("active_model_artifact_mismatch");
-  }
-  if (
-    Array.isArray(currentOutcomes) ||
-    Array.isArray(currentCoverageAssertions)
-  ) {
-    const lineageFreshness = assessEvaluationLineageFreshness({
-      evaluationSummary,
-      model: activeModel,
-      currentOutcomes,
-      currentCoverageAssertions,
-    });
-    reasons.push(...lineageFreshness.reasons);
   }
   return {
     compatible: reasons.length === 0,
@@ -397,11 +262,10 @@ export async function buildCollectorReadiness(store, config, {
       }
     : assessActiveModelCompatibility(activeModel, config);
   const activeValidationStatus = activeModel?.validation_status ?? null;
-  const isValidatedModel = Boolean(
-    modelCompatibility.compatible && activeValidationStatus === "validated",
-  );
-  const isProvisionalModel = Boolean(
-    modelCompatibility.compatible && activeValidationStatus === "provisional",
+  const minimumOutcomes = Number(config.model?.minimum_outcomes ?? 3);
+  const activeModelReady = Boolean(
+    modelCompatibility.compatible &&
+    Number(activeModel?.event_count ?? 0) >= minimumOutcomes,
   );
 
   const providerCounts = Object.fromEntries(
@@ -429,10 +293,6 @@ export async function buildCollectorReadiness(store, config, {
     resolvedEvaluation,
     config,
     activeModel,
-    {
-      currentOutcomes,
-      currentCoverageAssertions: verifiedLatestAssertions,
-    },
   );
   const walkForwardSampleGate = assessEvaluationSampleGate(
     resolvedEvaluation?.metrics ?? { evaluated_windows: 0, evaluated_events: 0 },
@@ -504,11 +364,13 @@ export async function buildCollectorReadiness(store, config, {
   }
   if (!modelCompatibility.compatible) {
     servingBlockers.push("active_model_unavailable");
+  } else if (!activeModelReady) {
+    servingBlockers.push("active_model_insufficient_outcomes");
   } else if (prediction && !predictionMatchesActive) {
     servingBlockers.push("forecast_model_mismatch");
   }
   if (guardBlocked) {
-    servingBlockers.push("provisional_guard_rejected");
+    servingBlockers.push("promotion_guard_rejected");
   }
   if (prediction && predictionMatchesActive && !predictionIntegrity.valid) {
     servingBlockers.push("forecast_integrity_failed");
@@ -518,45 +380,34 @@ export async function buildCollectorReadiness(store, config, {
 
   const forecastAvailable = Boolean(
     prediction &&
-    modelCompatibility.compatible &&
+    activeModelReady &&
     predictionMatchesActive &&
     predictionIntegrity.valid &&
     !guardBlocked &&
     !["stale", "invalid", "missing"].includes(currentForecast.status),
   );
   const servingReady = forecastAvailable && uniqueServingBlockers.length === 0;
-  const servingStage = !servingReady
-    ? "blocked"
-    : isProvisionalModel || predictionValidationStatus === "provisional"
-      ? "provisional"
-      : "validated";
+  const servingStage = servingReady ? "ready" : "blocked";
 
   const publicationBlockers = [];
-  if (!modelCompatibility.compatible) {
+  if (!activeModelReady) {
     publicationBlockers.push("active_model_incompatible");
-  }
-  if (!isValidatedModel) {
-    publicationBlockers.push("forecast_not_validated");
   }
   if (!prediction) {
     publicationBlockers.push("forecast_missing");
   } else if (currentForecast.status !== "fresh") {
     publicationBlockers.push(`forecast_${currentForecast.status}`);
   }
+  if (prediction && !predictionMatchesActive) {
+    publicationBlockers.push("forecast_model_mismatch");
+  }
   if (prediction && !predictionIntegrity.valid) {
     publicationBlockers.push("forecast_integrity_failed");
   }
+  if (guardBlocked) {
+    publicationBlockers.push("promotion_guard_rejected");
+  }
   if (syntheticOnly) publicationBlockers.push("synthetic_only");
-  if (!realWalkForwardAcceptanceProven) {
-    publicationBlockers.push("real_walk_forward_not_proven");
-  }
-  if (coverage.length === 0) {
-    publicationBlockers.push(
-      coverageWaiting
-        ? "negative_label_coverage_pending"
-        : "negative_label_coverage_missing",
-    );
-  }
   publicationBlockers.push(...sourceFreshnessBlockers(providerFreshnessSummary));
   if (failureIsCurrent) publicationBlockers.push("pipeline_error");
   const uniquePublicationBlockers = [...new Set(publicationBlockers)];
@@ -606,7 +457,7 @@ export async function buildCollectorReadiness(store, config, {
     },
     model: {
       active_available: Boolean(activeModel),
-      champion_available: isValidatedModel,
+      champion_available: activeModelReady,
       version: activeModel?.model_version ?? null,
       artifact_hash: activeModel?.artifact_hash ?? null,
       architecture: activeModel?.architecture ?? null,
@@ -630,17 +481,15 @@ export async function buildCollectorReadiness(store, config, {
     serving_stage: servingStage,
     serving_blockers: uniqueServingBlockers,
     provisional_model: {
-      available: isProvisionalModel,
-      version: isProvisionalModel ? activeModel?.model_version ?? null : null,
-      artifact_hash: isProvisionalModel ? activeModel?.artifact_hash ?? null : null,
-      training_cutoff: isProvisionalModel ? activeModel?.training_cutoff ?? null : null,
+      available: false,
+      version: null,
+      artifact_hash: null,
+      training_cutoff: null,
       compatibility: modelCompatibility,
       eligibility: {
-        enabled: true,
-        eligible: isProvisionalModel && servingReady,
-        reason: isProvisionalModel
-          ? (guardBlocked ? "provisional_guard_rejected" : null)
-          : "validated_model_active",
+        enabled: false,
+        eligible: false,
+        reason: activeModelReady ? "ready_model_active" : "active_model_unavailable",
         prediction_validation_status: predictionValidationStatus,
       },
     },

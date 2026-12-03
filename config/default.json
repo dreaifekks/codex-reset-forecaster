@@ -27,7 +27,7 @@
       "maximum_observation_age_hours": 6
     },
     "reset_review": {
-      "policy_version": "authority-reset-review/2",
+      "policy_version": "authority-reset-review/3",
       "enabled": false,
       "window_hours": 36,
       "background_days": 30,

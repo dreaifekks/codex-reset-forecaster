@@ -189,14 +189,13 @@ if (schema.$schema !== "https://json-schema.org/draft/2020-12/schema") {
 if (
   !schema.$defs?.envelope ||
   !schema.$defs?.prediction ||
-  !schema.$defs?.impactEpisode ||
   !schema.$defs?.impactClassification ||
   !schema.$defs?.prediction?.properties?.feature_summary
 ) {
   fail("schemas/reset-intel.schema.json is missing core definitions");
 }
-if (schema.$defs.envelope.properties?.record_type?.enum?.includes("impact_episode")) {
-  fail("schemas/reset-intel.schema.json must not include impact_episode as a canonical record type");
+if (schema.$defs.impactEpisode || schema.$defs.envelope.properties?.record_type?.enum?.includes("impact_episode")) {
+  fail("schemas/reset-intel.schema.json must not retain removed impactEpisode definitions");
 }
 const providerSchema = readJson(providerSchemaPath);
 const publicationSchema = readJson(publicationSchemaPath);
@@ -235,18 +234,15 @@ if (
 }
 if (
   providerSchema.$schema !== "https://json-schema.org/draft/2020-12/schema" ||
-  !providerSchema.$defs?.xOutcomeExhaustivenessContract ||
-  !providerSchema.$defs?.xOutcomeExhaustivenessAttestation ||
   !providerSchema.$defs?.historicalDailyLedgerAttestation ||
   !providerSchema.$defs?.outcomeDefinition ||
   !providerSchema.$defs?.liveEvidencePolicy ||
   !providerSchema.$defs?.extractorPolicy ||
   !providerSchema.$defs?.semanticAssistancePolicy ||
   !providerSchema.$defs?.resetReviewPolicy ||
-  !providerSchema.$defs?.impactTrackingPolicy ||
   !providerSchema.$defs?.authorityTimingPolicy
 ) {
-  fail("schemas/provider-config.schema.json is missing an outcome coverage contract");
+  fail("schemas/provider-config.schema.json is missing core contracts");
 }
 if (
   !providerSchema.properties?.providers?.properties?.rsshub_x_timeline ||
@@ -262,14 +258,8 @@ if (
     .includes("experience_recovery") ||
   !schema.$defs.normalizedSignal.properties.claim.properties.event_type.enum
     .includes("competitor_model_release") ||
-  !schema.$defs.impactClassification.properties.category.enum
-    .includes("security_privacy") ||
-  !schema.$defs.impactClassification.properties.category.enum
-    .includes("data_integrity") ||
-  !schema.$defs.impactClassification.properties.category.enum
-    .includes("compatibility") ||
-  schema.$defs.impactEpisode.properties.policy_version?.const !==
-    "impact-episode-policy/1" ||
+  JSON.stringify(schema.$defs.impactClassification.properties?.kind?.enum) !==
+    JSON.stringify(["incident", "degradation", "quota_issue", "recovery"]) ||
   !schema.$defs.prediction.properties.authority_conditioning.properties
     ?.policy_version?.enum?.includes(
       "authority-timing-first-event-mixture/2",
@@ -277,8 +267,9 @@ if (
   schema.$defs.prediction.properties.authority_conditioning.properties
     ?.within_window_mass_basis?.const !==
       "tempered_baseline_first_event_mass" ||
-  providerSchema.$defs?.impactTrackingPolicy?.properties?.version?.const !==
-    "impact-episode-policy/1" ||
+  modelBundleSchema.properties?.architecture?.const !== "ridge_logistic_hazard/1" ||
+  providerSchema.$defs?.resetReviewPolicy?.properties?.policy_version?.const !==
+    "authority-reset-review/3" ||
   providerSchema.$defs?.authorityTimingPolicy?.properties?.version?.const !==
     "authority-timing-first-event-mixture/2" ||
   providerSchema.$defs?.authorityTimingPolicy?.properties
@@ -294,7 +285,7 @@ if (
   providerSchema.$defs?.liveForecastPromotionGuardPolicy?.properties?.version
     ?.const !== "live-forecast-promotion-guard/2"
 ) {
-  fail("schemas are missing the RSSHub or experience/competition contracts");
+  fail("schemas are missing the RSSHub, simplified impact, ridge-only model, or reset-review/3 contracts");
 }
 
 const defaultConfig = readJson(path.join(root, "config", "default.json"));
@@ -313,7 +304,7 @@ if (
     "semantic-timing-assistance/1" ||
   defaultConfig.extractor.semantic_assistance.enabled !== false ||
   defaultConfig.extractor?.reset_review?.policy_version !==
-    "authority-reset-review/2" ||
+    "authority-reset-review/3" ||
   defaultConfig.extractor.reset_review.window_hours !== 36 ||
   defaultConfig.extractor.reset_review.transient_retry_minutes !== 10 ||
   defaultConfig.extractor.reset_review.maximum_posts !== 32 ||
@@ -405,98 +396,6 @@ for (const fileName of exampleFiles) {
   }
 }
 
-function assertExactObjectKeys(value, expectedKeys, label) {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    fail(`${label} must be a JSON object`);
-  }
-  const actual = Object.keys(value).sort();
-  const expected = [...expectedKeys].sort();
-  if (
-    actual.length !== expected.length ||
-    actual.some((key, idx) => key !== expected[idx])
-  ) {
-    fail(
-      `${label} keys mismatch: expected [${expected.join(", ")}], got [${actual.join(", ")}]`,
-    );
-  }
-}
-
-function validateProjectedImpactEpisode(episode, impactSchema, impactClassSchema, label) {
-  assertExactObjectKeys(episode, impactSchema.required, label);
-  assertExactObjectKeys(
-    episode,
-    Object.keys(impactSchema.properties),
-    `${label} properties`,
-  );
-  validateRecordRef(episode.episode_ref, `${label}.episode_ref`);
-  if (!impactSchema.properties.state.enum.includes(episode.state)) {
-    fail(`${label}.state is invalid: ${episode.state}`);
-  }
-  if (!impactSchema.properties.trend.enum.includes(episode.trend)) {
-    fail(`${label}.trend is invalid: ${episode.trend}`);
-  }
-  if (!impactSchema.properties.category.enum.includes(episode.category)) {
-    fail(`${label}.category is invalid: ${episode.category}`);
-  }
-  if (!isUtc(episode.as_of)) fail(`${label}.as_of must be UTC`);
-  if (episode.policy_version !== impactSchema.properties.policy_version.const) {
-    fail(`${label}.policy_version mismatch`);
-  }
-  if (!/^sha256:[a-f0-9]{64}$/.test(episode.policy_config_hash ?? "")) {
-    fail(`${label}.policy_config_hash invalid`);
-  }
-  if (!impactSchema.properties.update_kind.enum.includes(episode.update_kind)) {
-    fail(`${label}.update_kind is invalid: ${episode.update_kind}`);
-  }
-  assertProbability(episode.current_pressure, `${label}.current_pressure`);
-  assertProbability(episode.peak_pressure, `${label}.peak_pressure`);
-  const pcSchema = impactSchema.properties.pressure_components;
-  assertExactObjectKeys(episode.pressure_components, pcSchema.required, `${label}.pressure_components`);
-  for (const field of [
-    "severity",
-    "affected_scope",
-    "lifecycle",
-    "persistence",
-    "corroboration",
-    "freshness",
-    "workaround",
-  ]) {
-    assertProbability(episode.pressure_components[field], `${label}.pressure_components.${field}`);
-  }
-  if (
-    !Number.isInteger(episode.pressure_components.independent_evidence_count) ||
-    episode.pressure_components.independent_evidence_count < 1 ||
-    typeof episode.pressure_components.active_duration_hours !== "number" ||
-    episode.pressure_components.active_duration_hours < 0 ||
-    typeof episode.pressure_components.hours_since_last_independent_update !== "number" ||
-    episode.pressure_components.hours_since_last_independent_update < 0
-  ) {
-    fail(`${label}.pressure_components numeric fields invalid`);
-  }
-  assertExactObjectKeys(
-    episode.current_impact,
-    impactClassSchema.required,
-    `${label}.current_impact`,
-  );
-  if (!isUtc(episode.first_observed_at) || !isUtc(episode.last_independent_update_at)) {
-    fail(`${label} timestamps must be UTC`);
-  }
-  if (!Array.isArray(episode.evidence) || episode.evidence.length < 1) {
-    fail(`${label}.evidence must be a non-empty array`);
-  }
-  const evItemSchema = impactSchema.properties.evidence.items;
-  for (const [idx, item] of episode.evidence.entries()) {
-    assertExactObjectKeys(item, evItemSchema.required, `${label}.evidence[${idx}]`);
-    validateRecordRef(item.signal_ref, `${label}.evidence[${idx}].signal_ref`);
-    if (typeof item.independence_group_id !== "string" || item.independence_group_id.length === 0) {
-      fail(`${label}.evidence[${idx}].independence_group_id invalid`);
-    }
-    if (!evItemSchema.properties.relation.enum.includes(item.relation)) {
-      fail(`${label}.evidence[${idx}].relation invalid`);
-    }
-  }
-}
-
 const impactSampleObs = rawObservationFromItem(
   {
     provider_item_id: "2099000000000000001",
@@ -523,28 +422,20 @@ const impactSampleSignal = extractSignal(impactSampleObs, defaultConfig, {
   createdAt: "2026-07-20T12:02:00.000Z",
   availableAt: "2026-07-20T12:02:00.000Z",
 });
-if (!impactSampleSignal) {
-  fail("Failed to extract synthetic impact signal for impactEpisode projection contract check");
+if (!impactSampleSignal || impactSampleSignal.data.claim.impact?.kind !== "incident") {
+  fail("extractSignal failed to produce simplified { kind: 'incident' } impact classification");
 }
+assertCanonicalRecord(impactSampleSignal);
 const projectedEvidence = await buildRecentEvidenceProjection(null, defaultConfig, {
   at: new Date("2026-07-20T12:30:00.000Z"),
   observations: [impactSampleObs],
   signals: [impactSampleSignal],
 });
-if (!Array.isArray(projectedEvidence.impact_episodes) || projectedEvidence.impact_episodes.length === 0) {
-  fail("buildRecentEvidenceProjection produced zero impact_episodes for contract check");
-}
-for (const [idx, episode] of projectedEvidence.impact_episodes.entries()) {
-  validateProjectedImpactEpisode(
-    episode,
-    schema.$defs.impactEpisode,
-    schema.$defs.impactClassification,
-    `projectedEvidence.impact_episodes[${idx}]`,
-  );
+if (Object.hasOwn(projectedEvidence, "impact_episodes")) {
+  fail("buildRecentEvidenceProjection must not emit removed impact_episodes field");
 }
 
 console.log(
   `Validated 5 JSON schemas, ${exampleFiles.length} canonical example records, ` +
-  `${projectedEvidence.impact_episodes.length} projected impact episode, and ` +
-  "1 non-canonical publication event.",
+  "simplified impact extraction, and 1 non-canonical publication event.",
 );

@@ -21,7 +21,10 @@ import {
   OPERATOR_CONFIRMATION_POLICY_VERSION,
 } from "../core/operator-confirmation.mjs";
 import { selectCurrentSignals } from "./signal-selection.mjs";
-import { resetReviewEvidenceValid } from "../semantic-assistance/reset-review.mjs";
+import {
+  LEGACY_RESET_REVIEW_POLICY_V2,
+  resetReviewEvidenceValid,
+} from "../semantic-assistance/reset-review.mjs";
 import {
   sameProductScope,
   scopeIncludesProduct,
@@ -85,42 +88,14 @@ function initialDirectEvidenceReplayAvailableAt({
   return new Date(attestedAt).toISOString();
 }
 
-function legacyResetReviewV1ContractsForConfig(config) {
-  if (!config?.extractor?.reset_review?.enabled) return [];
-  const configuredWindow = config.extractor.reset_review.window_hours;
-  const configuredMaxPosts = config.extractor.reset_review.maximum_posts;
-  const windows = configuredWindow === 24 ? [24] : [24, configuredWindow];
-  const maxPostsOptions = configuredMaxPosts === 24 ? [24] : [24, configuredMaxPosts];
-  const { transient_retry_minutes: _ignored, ...restResetReview } =
-    config.extractor.reset_review;
-  const contracts = [];
-  for (const windowHours of windows) {
-    for (const maximumPosts of maxPostsOptions) {
-      const v1Config = {
-        ...config,
-        extractor: {
-          ...config.extractor,
-          model_version: "0.3.4",
-          prompt_version: "reset-extract/rules-0.3.4",
-          reset_review: {
-            ...restResetReview,
-            policy_version: "authority-reset-review/1",
-            window_hours: windowHours,
-            maximum_posts: maximumPosts,
-          },
-        },
-      };
-      contracts.push({
-        extractor: extractorContract(v1Config),
-        adjudicationContractHash: producer(
-          "outcome-adjudicator",
-          OUTCOME_ADJUDICATOR_VERSION,
-          outcomeAdjudicationContract(v1Config),
-        ).config_hash,
-      });
-    }
-  }
-  return contracts;
+function isLegacyConfirmedV2ResetReviewSignal(signal) {
+  const review = signal?.data?.extraction?.reset_review;
+  return Boolean(
+    review?.policy_version === LEGACY_RESET_REVIEW_POLICY_V2 &&
+    review.decision === "confirmed" &&
+    signal.data?.claim?.phase === "completed" &&
+    signal.producer?.name === "rule-claim-extractor",
+  );
 }
 
 export function buildOutcomeEligibilityContext({ observations, signals, config = null }) {
@@ -132,9 +107,30 @@ export function buildOutcomeEligibilityContext({ observations, signals, config =
       signal.data.observation_refs.slice(0, 1).map((reference) => [reference.record_id, signal])
     ),
   );
+  const legacyV2ReviewSignalsByObservationId = new Map();
+  const latestResetReviewByObservationId = new Map();
+  for (const signal of signals) {
+    if (!signal.data.extraction?.reset_review) continue;
+    const obsId = signal.data.observation_refs?.[0]?.record_id;
+    if (!obsId) continue;
+    const prior = latestResetReviewByObservationId.get(obsId);
+    if (
+      !prior ||
+      signal.created_at > prior.created_at ||
+      (signal.created_at === prior.created_at && signal.revision > prior.revision)
+    ) {
+      latestResetReviewByObservationId.set(obsId, signal);
+    }
+  }
+  for (const [obsId, signal] of latestResetReviewByObservationId) {
+    if (isLegacyConfirmedV2ResetReviewSignal(signal)) {
+      legacyV2ReviewSignalsByObservationId.set(obsId, signal);
+    }
+  }
   return {
     observationsByExactRef,
     currentSignalsByObservationId,
+    legacyV2ReviewSignalsByObservationId,
     expectedExtractor: config ? extractorContract(config) : null,
     expectedAdjudicationContractHash: config
       ? producer(
@@ -143,7 +139,6 @@ export function buildOutcomeEligibilityContext({ observations, signals, config =
           outcomeAdjudicationContract(config),
         ).config_hash
       : null,
-    legacyResetReviewV1Contracts: config ? legacyResetReviewV1ContractsForConfig(config) : [],
     target: config?.target ?? null,
     config,
   };
@@ -152,10 +147,10 @@ export function buildOutcomeEligibilityContext({ observations, signals, config =
 export function eligibleConfirmedOutcomeVerifications(outcome, {
   observationsByExactRef = new Map(),
   currentSignalsByObservationId = new Map(),
+  legacyV2ReviewSignalsByObservationId = new Map(),
   confirmationIdentityIds: allowedConfirmationIds = null,
   expectedExtractor = null,
   expectedAdjudicationContractHash = null,
-  legacyResetReviewV1Contracts = null,
   target = null,
   config = null,
 } = {}) {
@@ -176,14 +171,6 @@ export function eligibleConfirmedOutcomeVerifications(outcome, {
   const matchesCurrentAdjudication =
     !expectedAdjudicationContractHash ||
     outcome.producer?.config_hash === expectedAdjudicationContractHash;
-  const v1Contracts = legacyResetReviewV1Contracts ??
-    (config ? legacyResetReviewV1ContractsForConfig(config) : []);
-  const matchedLegacyV1Contract = !matchesCurrentAdjudication
-    ? v1Contracts.find((contract) =>
-        contract.adjudicationContractHash === outcome.producer?.config_hash
-      ) ?? null
-    : null;
-  if (!matchesCurrentAdjudication && !matchedLegacyV1Contract) return [];
   if (
     target &&
     (
@@ -204,16 +191,23 @@ export function eligibleConfirmedOutcomeVerifications(outcome, {
         Date.parse(observation.data.first_seen_at) <=
           Date.parse(outcome.data.known_at);
     }
-    if (
-      entry.kind !== "official_confirmation"
-    ) return false;
+    if (entry.kind !== "official_confirmation") return false;
     if (!primaryEvidenceAllowed(observation, config)) return false;
-    const signal = currentSignalsByObservationId.get(entry.observation_ref.record_id);
+
+    const currentSignal = currentSignalsByObservationId.get(entry.observation_ref.record_id) ?? null;
+    const legacyV2Signal = legacyV2ReviewSignalsByObservationId.get(entry.observation_ref.record_id) ?? null;
+    const currentMatches = Boolean(
+      matchesCurrentAdjudication &&
+      currentSignal &&
+      matchesExtractorContract(currentSignal, expectedExtractor),
+    );
+    const signal = currentMatches
+      ? currentSignal
+      : (isLegacyConfirmedV2ResetReviewSignal(currentSignal) ? currentSignal : legacyV2Signal);
     if (!signal) return false;
-    if (
-      matchedLegacyV1Contract &&
-      signal.data.extraction.reset_review?.policy_version !== "authority-reset-review/1"
-    ) return false;
+    const usingLegacyV2 = !currentMatches;
+    if (usingLegacyV2 && !isLegacyConfirmedV2ResetReviewSignal(signal)) return false;
+
     if (signal.data.extraction.reset_review && (!config || !resetReviewEvidenceValid(
       signal.data.extraction.reset_review, observation, [...observationsByExactRef.values()], config,
     ))) return false;
@@ -222,9 +216,6 @@ export function eligibleConfirmedOutcomeVerifications(outcome, {
       reference.revision === entry.observation_ref.revision
     );
     if (!exactSignalReference) return false;
-    const signalExtractor = matchedLegacyV1Contract
-      ? matchedLegacyV1Contract.extractor
-      : expectedExtractor;
     if (
       signal.data.claim.phase !== "completed" ||
       eventTypeFamily(signal.data.claim.event_type) !==
@@ -235,13 +226,11 @@ export function eligibleConfirmedOutcomeVerifications(outcome, {
       signal.data.provenance.derivation !== "primary_statement" ||
       signal.data.provenance.source_role === "aggregator" ||
       observation.data.content.media_type !== "text/plain" ||
-      signal.producer?.name !== "rule-claim-extractor" ||
-      signal.producer?.version !== signalExtractor.model_version ||
-      signal.data.extraction.model !== signalExtractor.model ||
-      signal.data.extraction.model_version !== signalExtractor.model_version ||
-      signal.data.extraction.prompt_version !== signalExtractor.prompt_version ||
-      signal.data.extraction.semantic_policy_hash !== signalExtractor.semantic_policy_hash
+      signal.producer?.name !== "rule-claim-extractor"
     ) return false;
+    if (!usingLegacyV2 && !matchesExtractorContract(signal, expectedExtractor)) {
+      return false;
+    }
     return !allowedConfirmationIds ||
       allowedConfirmationIds.has(signal.data.provenance.source_identity_id);
   });
@@ -283,7 +272,10 @@ export async function adjudicateOutcomes(store, config, {
   const expectedExtractor = config?.extractor ? extractorContract(config) : null;
   const signals = selectCurrentSignals(
     (await store.all("normalized_signal")).filter((signal) => {
-      if (!matchesExtractorContract(signal, expectedExtractor)) return false;
+      if (
+        !matchesExtractorContract(signal, expectedExtractor) &&
+        !isLegacyConfirmedV2ResetReviewSignal(signal)
+      ) return false;
       const availableMs = Date.parse(signal.data.available_at);
       if (!Number.isFinite(availableMs) || availableMs > stampMs) return false;
       const review = signal.data.extraction?.reset_review;

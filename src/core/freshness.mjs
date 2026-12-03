@@ -415,20 +415,14 @@ export function projectDynamicReadiness({
             : runtimeState.last_success_at
               ? "completed"
               : "idle";
-  const isProvisional =
-    prediction?.data?.model?.validation_status === "provisional" ||
-    readiness.provisional_model?.eligibility?.eligible === true;
+  const servingStage = servingReady ? "ready" : "blocked";
   return {
     ...readiness,
     generated_at: requestNow.toISOString(),
     current_forecast: currentForecast,
     forecast_available: forecastAvailable,
     serving_ready: servingReady,
-    serving_stage: !servingReady
-      ? "blocked"
-      : isProvisional
-        ? "provisional"
-        : "validated",
+    serving_stage: servingStage,
     serving_blockers: uniqueServingBlockers,
     provider_freshness: providerFreshness,
     publication_ready: uniquePublicationBlockers.length === 0,

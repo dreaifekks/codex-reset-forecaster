@@ -145,7 +145,7 @@ function assertInput(value, { allowMissingSequence = false } = {}) {
     Date.parse(value.knowledge_cutoff) > Date.parse(value.issued_at) ||
     Date.parse(value.issued_at) > Date.parse(value.emitted_at) ||
     Date.parse(value.expires_at) <= Date.parse(value.emitted_at) ||
-    !["provisional", "validated"].includes(value.serving_stage) ||
+    !["provisional", "ready", "validated"].includes(value.serving_stage) ||
     !Array.isArray(probabilities) ||
     probabilities.length !== 168 ||
     probabilities.some((probability, index) =>

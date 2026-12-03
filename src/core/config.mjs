@@ -197,7 +197,7 @@ function validateSemanticAssistance(config) {
 
 function validateResetReview(config) {
   const policy = config.extractor.reset_review;
-  if (!policy || policy.policy_version !== "authority-reset-review/2" ||
+  if (!policy || policy.policy_version !== "authority-reset-review/3" ||
       typeof policy.enabled !== "boolean" ||
       (policy.enabled && config.outcome_definition.event_semantics !== "qualifying_authority_completion_statement") ||
       !Number.isFinite(policy.minimum_confidence) || policy.minimum_confidence < 0.5 || policy.minimum_confidence > 1 ||
@@ -205,7 +205,7 @@ function validateResetReview(config) {
        ["refresh_interval_hours", 1, 24], ["transient_retry_minutes", 1, 360],
        ["maximum_posts", 4, 40], ["maximum_reviews_per_run", 1, 8]]
         .some(([key, min, max]) => !Number.isInteger(policy[key]) || policy[key] < min || policy[key] > max)) {
-    throw new TypeError("extractor.reset_review must use the bounded authority-reset-review/2 policy");
+    throw new TypeError("extractor.reset_review must use the bounded authority-reset-review/3 policy");
   }
 }
 
@@ -336,7 +336,7 @@ function validatePublicationRuntime(config) {
     probability.close_threshold < 0 ||
     probability.open_threshold > 1 ||
     probability.close_threshold >= probability.open_threshold ||
-    !["provisional", "validated"].includes(probability.minimum_stage) ||
+    !["provisional", "ready", "validated"].includes(probability.minimum_stage) ||
     !Number.isFinite(probability.max_delivery_delay_minutes) ||
     probability.max_delivery_delay_minutes <= 0
   ) {

@@ -8,8 +8,7 @@
     "extractor",
     "outcome_definition",
     "target",
-    "providers",
-    "impact_tracking"
+    "providers"
   ],
   "properties": {
     "config_version": { "type": "string", "minLength": 1 },
@@ -19,23 +18,8 @@
     "target": { "$ref": "#/$defs/scope" },
     "providers": {
       "type": "object",
-      "required": ["x"],
+      "required": ["rsshub_x_timeline"],
       "properties": {
-        "x": {
-          "type": "object",
-          "required": ["outcome_exhaustiveness_contract"],
-          "properties": {
-            "outcome_exhaustiveness_contract": {
-              "oneOf": [
-                { "type": "null" },
-                { "$ref": "#/$defs/xOutcomeExhaustivenessContract" }
-              ]
-            }
-          }
-        },
-        "x_search_gateway": {
-          "$ref": "#/$defs/xSearchGatewayProvider"
-        },
         "historical_monitor": {
           "type": "object",
           "properties": {
@@ -109,6 +93,10 @@
               "type": "number",
               "exclusiveMinimum": 0
             },
+            "context_refresh_interval_minutes": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
             "confirmation_identities": {
               "type": "array",
               "minItems": 1,
@@ -121,9 +109,6 @@
           }
         }
       }
-    },
-    "impact_tracking": {
-      "$ref": "#/$defs/impactTrackingPolicy"
     },
     "model": {
       "type": "object",
@@ -221,7 +206,7 @@
         "minimum_confidence"
       ],
       "properties": {
-        "policy_version": { "const": "authority-reset-review/2" },
+        "policy_version": { "const": "authority-reset-review/3" },
         "enabled": { "type": "boolean" },
         "window_hours": { "type": "integer", "minimum": 1, "maximum": 72 },
         "background_days": { "type": "integer", "minimum": 1, "maximum": 90 },
@@ -293,139 +278,6 @@
           "type": "number",
           "exclusiveMinimum": 0,
           "maximum": 168
-        }
-      }
-    },
-    "xSearchGatewayProvider": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "enabled",
-        "freshness_max_age_hours",
-        "refresh_interval_minutes",
-        "quota_exhaustion_cooldown_minutes",
-        "base_url",
-        "upstream_provider",
-        "token_file",
-        "request_timeout_ms",
-        "limit",
-        "state_prefix",
-        "confirmation_identities",
-        "context_identities",
-        "queries"
-      ],
-      "properties": {
-        "enabled": { "type": "boolean" },
-        "freshness_max_age_hours": {
-          "type": "number",
-          "exclusiveMinimum": 0
-        },
-        "refresh_interval_minutes": {
-          "type": "number",
-          "exclusiveMinimum": 0,
-          "maximum": 1440
-        },
-        "quota_exhaustion_cooldown_minutes": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 1440
-        },
-        "base_url": {
-          "type": "string",
-          "pattern": "^https?://"
-        },
-        "upstream_provider": {
-          "type": "string",
-          "minLength": 1
-        },
-        "token_file": {
-          "type": ["string", "null"]
-        },
-        "request_timeout_ms": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 600000
-        },
-        "limit": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 100
-        },
-        "state_prefix": {
-          "type": "string",
-          "minLength": 1
-        },
-        "confirmation_identities": {
-          "type": "array",
-          "minItems": 1,
-          "items": { "$ref": "#/$defs/sourceIdentity" }
-        },
-        "context_identities": {
-          "type": "array",
-          "items": { "$ref": "#/$defs/sourceIdentity" }
-        },
-        "queries": {
-          "type": "array",
-          "minItems": 1,
-          "items": { "$ref": "#/$defs/xSearchGatewayQuery" }
-        }
-      }
-    },
-    "xSearchGatewayQuery": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["name", "query"],
-      "properties": {
-        "name": {
-          "type": "string",
-          "minLength": 1
-        },
-        "query": {
-          "type": "string",
-          "minLength": 1
-        },
-        "handles": {
-          "type": "array",
-          "items": { "type": "string" }
-        },
-        "limit": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 100
-        },
-        "search_type": {
-          "type": "string",
-          "minLength": 1
-        }
-      }
-    },
-    "impactTrackingPolicy": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "version",
-        "enabled",
-        "cluster_gap_hours",
-        "active_evidence_ttl_hours",
-        "freshness_half_life_hours"
-      ],
-      "properties": {
-        "version": { "const": "impact-episode-policy/1" },
-        "enabled": { "type": "boolean" },
-        "cluster_gap_hours": {
-          "type": "number",
-          "exclusiveMinimum": 0,
-          "maximum": 336
-        },
-        "active_evidence_ttl_hours": {
-          "type": "number",
-          "exclusiveMinimum": 0,
-          "maximum": 168
-        },
-        "freshness_half_life_hours": {
-          "type": "number",
-          "exclusiveMinimum": 0,
-          "maximum": 336
         }
       }
     },
@@ -701,67 +553,6 @@
           "uniqueItems": true
         },
         "quota_bucket": { "type": ["string", "null"] }
-      }
-    },
-    "xOutcomeExhaustivenessContract": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["version", "attestation_file", "attestation_sha256"],
-      "properties": {
-        "version": { "const": "x-outcome-exhaustiveness/1" },
-        "attestation_file": { "type": "string", "minLength": 1 },
-        "attestation_sha256": {
-          "type": "string",
-          "pattern": "^sha256:[a-f0-9]{64}$"
-        }
-      }
-    },
-    "xOutcomeExhaustivenessAttestation": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "attestation_version",
-        "contract_version",
-        "provider",
-        "exhaustive_for",
-        "independent",
-        "attestor",
-        "method",
-        "issued_at",
-        "expires_at",
-        "target_scope",
-        "confirmation_identity_ids",
-        "interval"
-      ],
-      "properties": {
-        "attestation_version": {
-          "const": "x-outcome-exhaustiveness-attestation/1"
-        },
-        "contract_version": { "const": "x-outcome-exhaustiveness/1" },
-        "provider": { "const": "x" },
-        "exhaustive_for": { "const": "completed_platform_reset_outcomes" },
-        "independent": { "const": true },
-        "attestor": { "type": "string", "minLength": 1 },
-        "method": { "type": "string", "minLength": 1 },
-        "issued_at": { "type": "string", "format": "date-time", "pattern": "Z$" },
-        "expires_at": { "type": "string", "format": "date-time", "pattern": "Z$" },
-        "target_scope": { "$ref": "#/$defs/scope" },
-        "confirmation_identity_ids": {
-          "type": "array",
-          "minItems": 1,
-          "items": { "type": "string", "minLength": 1 },
-          "uniqueItems": true
-        },
-        "interval": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["start", "end", "boundary"],
-          "properties": {
-            "start": { "type": "string", "format": "date-time", "pattern": "Z$" },
-            "end": { "type": "string", "format": "date-time", "pattern": "Z$" },
-            "boundary": { "const": "[start,end)" }
-          }
-        }
       }
     },
     "historicalDailyLedgerAttestation": {
