@@ -16,7 +16,7 @@ import {
   collectAndProject,
   evidenceTierForSignal,
 } from "../src/pipeline/collect-and-project.mjs";
-import { JsonlStore } from "../src/store/jsonl-store.mjs";
+import { SqliteStore } from "../src/store/sqlite-store.mjs";
 import { createPublishedReader } from "../src/store/published-reader.mjs";
 import {
   createRequestHandler,
@@ -215,7 +215,7 @@ test("covered end-to-end pipeline passes the meaningful 80% gate and serves the 
       },
     },
   } });
-  const store = await new JsonlStore(directory).init();
+  const store = await new SqliteStore(directory).init();
   const now = new Date("2026-07-22T18:00:00Z");
   const fixture = generateDemoHistory({ now, days: 84 });
   const collection = await new FixtureProvider({ items: fixture, name: "demo", now: () => now }).collect(store);
@@ -784,7 +784,7 @@ test("provisional offline bundles gate bootstrap and required source freshness g
       outcome_coverage_providers: ["x"],
     },
   } });
-  const store = await new JsonlStore(directory).init();
+  const store = await new SqliteStore(directory).init();
   const now = new Date("2026-07-25T20:07:30.000Z");
   const fixture = generateDemoHistory({ now, days: 42 });
   await new FixtureProvider({

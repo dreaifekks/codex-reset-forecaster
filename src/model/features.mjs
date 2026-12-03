@@ -160,6 +160,34 @@ function providerHealth(record, fallback) {
   }
 }
 
+function providerHealthFromStates(
+  providerStates,
+  config,
+  outcomeCoverageProviders,
+  fallback,
+) {
+  if (!providerStates || typeof providerStates !== "object") return fallback;
+  const matching = [];
+  for (const [stateName, state] of Object.entries(providerStates)) {
+    if (!state || typeof state !== "object" || !state.last_health) continue;
+    const providerId =
+      state.provider ??
+      config?.providers?.[stateName]?.provider_name ??
+      stateName;
+    if (outcomeCoverageProviders && !outcomeCoverageProviders.has(providerId)) {
+      continue;
+    }
+    matching.push(state.last_health);
+  }
+  if (matching.length === 0) return fallback;
+  const latest = matching
+    .sort((left, right) =>
+      String(left.observed_at ?? "").localeCompare(String(right.observed_at ?? ""))
+    )
+    .at(-1);
+  return latest?.ok === true ? 1 : 0;
+}
+
 function exactRefKey(ref) {
   return `${ref.record_id}@${ref.revision}`;
 }
@@ -219,6 +247,7 @@ export function prepareAsOfFeatureContext({
   authorityTimingPolicy = null,
   evidenceCarryoverPolicy = DEFAULT_POST_OUTCOME_EVIDENCE_POLICY,
   outcomeCoverageProviders = null,
+  providerStates = null,
   excludedSourceRecordIds = new Set(),
   excludedIndependenceGroupIds = new Set(),
   asOfMode = AS_OF_MODE.LIVE,
@@ -297,7 +326,17 @@ export function prepareAsOfFeatureContext({
       ? 168
       : Math.max(0, (cutoffMs - latestCoverageEnd) / (60 * 60 * 1000));
   const coverage = delayHours <= 2 ? 1 : delayHours <= 6 ? 0.8 : delayHours <= 24 ? 0.4 : 0.1;
-  const health = providerHealth(latestHealthRecord, coverage);
+  const stateHealth = asOfMode === AS_OF_MODE.LIVE
+    ? providerHealthFromStates(
+        providerStates,
+        config,
+        outcomeCoverageProviders,
+        coverage,
+      )
+    : coverage;
+  const health = latestHealthRecord
+    ? providerHealth(latestHealthRecord, stateHealth)
+    : stateHealth;
   const signalMeta = knownSignals.map((signal) => ({
     signal,
     eventTime: signalEventTime(signal, observationsByExactRef, observationsById),
@@ -475,6 +514,7 @@ export async function buildInMemoryForecastFeatures(store, config, {
   outcomes: preloadedOutcomes = null,
   observations: preloadedObservations = null,
   coverageAssertionRecords: preloadedCoverage = null,
+  providerStates = null,
 } = {}) {
   const extractor = extractorContract(config);
   const [
@@ -520,6 +560,7 @@ export async function buildInMemoryForecastFeatures(store, config, {
     authorityTimingPolicy: config.model.authority_timing,
     evidenceCarryoverPolicy: config.model.evidence_carryover,
     outcomeCoverageProviders: new Set(config.model.outcome_coverage_providers),
+    providerStates,
   });
   const coverageAssertionRefs = selectedCoverageAssertions.map((assertion) => ({
     assertion_id: assertion.assertion_id,

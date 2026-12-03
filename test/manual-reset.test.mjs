@@ -25,7 +25,7 @@ import {
 import { confirmationIdentityIds } from "../src/core/sources.mjs";
 import { loadConfirmedHistoryResults } from "../src/query/history-results.mjs";
 import { rawObservationFromItem } from "../src/providers/raw.mjs";
-import { JsonlStore } from "../src/store/jsonl-store.mjs";
+import { SqliteStore } from "../src/store/sqlite-store.mjs";
 
 const QUOTED_STATUS = "2087423996115681767";
 const AUTHORITY_STATUS = "2087706104814023111";
@@ -90,7 +90,7 @@ async function authorityPlan(t) {
       runtime: { data_dir: directory },
     },
   });
-  const store = await new JsonlStore(directory).init();
+  const store = await new SqliteStore(directory).init();
   const quoted = observation(config, {
     id: QUOTED_STATUS,
     text: "Codex usage limits were reset for all paid users.",

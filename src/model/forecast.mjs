@@ -109,6 +109,7 @@ export async function generateInMemoryForecast(store, config, {
   outcomes: preloadedOutcomes = null,
   observations: preloadedObservations = null,
   coverageAssertionRecords: preloadedCoverage = null,
+  providerStates = null,
   enforceGuard = true,
   assessGuard = assessLiveForecastPromotionGuard,
 } = {}) {
@@ -148,6 +149,7 @@ export async function generateInMemoryForecast(store, config, {
           outcomes: preloadedOutcomes,
           observations: preloadedObservations,
           coverageAssertionRecords: preloadedCoverage,
+          providerStates,
         });
     issued = new Date(clock());
     if (Number.isNaN(issued.getTime())) throw new TypeError("Forecast clock returned an invalid time");

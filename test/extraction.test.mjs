@@ -4,10 +4,14 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { loadConfig } from "../src/core/config.mjs";
-import { extractSignal, normalizeNewObservations } from "../src/pipeline/extract.mjs";
+import {
+  extractSignal,
+  normalizationVersionKey,
+  normalizeNewObservations,
+} from "../src/pipeline/extract.mjs";
 import { rawObservationFromItem } from "../src/providers/raw.mjs";
 import { confirmationIdentityIds, sourceRoleForIdentity } from "../src/core/sources.mjs";
-import { JsonlStore } from "../src/store/jsonl-store.mjs";
+import { SqliteStore } from "../src/store/sqlite-store.mjs";
 import {
   featureVectorAt,
   matchesExpectedExtractor,
@@ -364,7 +368,7 @@ test("experience severity and competitive releases are semantic categories, not 
 test("resolved reply context is bound by exact reference and cannot be backdated", async (t) => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "reset-topic-context-"));
   t.after(() => fs.rm(directory, { recursive: true, force: true }));
-  const store = await new JsonlStore(directory).init();
+  const store = await new SqliteStore(directory).init();
   const parentId = "2081000000000000001";
   const childId = "2081000000000000002";
   const makeObservation = ({
@@ -438,7 +442,7 @@ test("resolving an unused quote context reuses an unchanged immutable signal", a
     path.join(os.tmpdir(), "reset-unused-quote-context-"),
   );
   t.after(() => fs.rm(directory, { recursive: true, force: true }));
-  const store = await new JsonlStore(directory).init();
+  const store = await new SqliteStore(directory).init();
   const parentId = "2080956723297198218";
   const child = observationForConfig(
     "We have reset usage limits for all Codex and ChatGPT Work users.",
@@ -488,14 +492,14 @@ test("resolving an unused quote context reuses an unchanged immutable signal", a
   assert.equal(childRecords[0].created_at, first.records[0].created_at);
   assert.equal(childRecords[0].data.available_at, first.records[0].data.available_at);
 
-  const state = await store.readState("normalization", { versions: {} });
-  const version = Object.values(state.versions).find((entry) =>
-    entry.processed?.[`${child.record_id}@1`] === true
+  const cursors = await store.getNormalizationCursors(
+    normalizationVersionKey(authorityConfig),
   );
   assert.equal(
-    version.context_signatures[`${child.record_id}@1`],
+    cursors.get(`${child.record_id}@1`)?.context_signature,
     `resolved|quotes:${parent.record_id}:1`,
   );
+  await assert.rejects(fs.stat(path.join(store.stateDir, "normalization.json")));
 });
 
 test("context-only authority replies cannot inherit a reset outcome", async (t) => {
@@ -503,7 +507,7 @@ test("context-only authority replies cannot inherit a reset outcome", async (t) 
     path.join(os.tmpdir(), "reset-inherited-reply-"),
   );
   t.after(() => fs.rm(directory, { recursive: true, force: true }));
-  const store = await new JsonlStore(directory).init();
+  const store = await new SqliteStore(directory).init();
   const parentId = "2081000000000000011";
   const replyId = "2081000000000000012";
   const parent = observationForConfig(
@@ -588,7 +592,7 @@ test("Tibo's own future reset reply uses parent scope without inheriting parent 
     configPath: "config/tibo-authority-live.json",
     overrides: { runtime: { data_dir: directory } },
   });
-  const store = await new JsonlStore(directory).init();
+  const store = await new SqliteStore(directory).init();
   const childId = "2086189414292865249";
   const parentId = "2086188425691140496";
   const childText = "I'll do another performative reset on Monday";
@@ -911,7 +915,7 @@ test("only explicit Codex or multi-product Codex completions become Codex outcom
     },
   ];
   for (const entry of cases) {
-    const store = await new JsonlStore(path.join(directory, entry.id)).init();
+    const store = await new SqliteStore(path.join(directory, entry.id)).init();
     const observation = rawObservationFromItem({
       provider_item_id: `product-scope-${entry.id}`,
       canonical_url: `https://x.com/thsottiaux/status/product-scope-${entry.id}`,
@@ -1007,7 +1011,7 @@ test("real /fast quote wrapper is a started primary timing signal, not a complet
     configPath: "config/tibo-authority-live.json",
     overrides: { runtime: { data_dir: directory } },
   });
-  const store = await new JsonlStore(directory).init();
+  const store = await new SqliteStore(directory).init();
   const quoted = observationForConfig(
     "Codex usage limits were reset for all paid users.",
     "2087423996115681767",
@@ -1132,7 +1136,7 @@ test("authority scope policy recognizes general completed Codex resets without w
 test("a double reset with one banked voucher creates one immediate authority outcome", async (t) => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "reset-authority-double-"));
   t.after(() => fs.rm(directory, { recursive: true, force: true }));
-  const store = await new JsonlStore(directory).init();
+  const store = await new SqliteStore(directory).init();
   await store.append(observationForConfig(
     "Dearest gentle codexer. We did a sneaky double reset. Not only do you get a full reset on us. But you are also getting one into the reset bank to use at your own leisure. Enjoy",
     "2067399435009622521",
@@ -1202,7 +1206,7 @@ test("real authority hint and self-authored quoted completion form one outcome",
     configPath: "config/tibo-authority-live.json",
     overrides: { runtime: { data_dir: directory } },
   });
-  const store = await new JsonlStore(directory).init();
+  const store = await new SqliteStore(directory).init();
   const scheduledId = "2081899343091843463";
   const completedId = "2081940052154933696";
   const scheduledAt = "2026-07-28T00:27:37.869Z";
@@ -1314,7 +1318,7 @@ test("a quote that only inherits reset text remains derivative and cannot confir
     configPath: "config/tibo-authority-live.json",
     overrides: { runtime: { data_dir: directory } },
   });
-  const store = await new JsonlStore(directory).init();
+  const store = await new SqliteStore(directory).init();
   const sourceId = "2081800000000000001";
   const wrapperId = "2081800000000000002";
   const source = rawObservationFromItem({
@@ -1578,7 +1582,7 @@ test("core source roles and confirmation identities are not tied to the X adapte
 test("target and identity-role policy changes replay exact observations and exclude old signals", async (t) => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "reset-semantic-policy-"));
   t.after(() => fs.rm(directory, { recursive: true, force: true }));
-  const store = await new JsonlStore(directory).init();
+  const store = await new SqliteStore(directory).init();
   const observation = rawObservationFromItem({
     provider_item_id: "semantic-policy-replay",
     canonical_url: "https://x.com/thsottiaux/status/2111111111111111111",
@@ -1747,7 +1751,7 @@ test("a newer extractor result replaces the same observation without double coun
 test("extractor upgrades replay every exact raw revision without backdating new signals", async (t) => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "reset-extractor-replay-"));
   t.after(() => fs.rm(directory, { recursive: true, force: true }));
-  const store = await new JsonlStore(directory).init();
+  const store = await new SqliteStore(directory).init();
   const makeRevision = (text, revision, createdAt, supersedes = null) => {
     const base = rawObservationFromItem({
       provider_item_id: "extractor-replay",
@@ -1846,7 +1850,7 @@ test("extractor upgrades replay every exact raw revision without backdating new 
 test("an attested archive correction uses its real fetch time and stays out of older cutoffs", async (t) => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "reset-archive-correction-"));
   t.after(() => fs.rm(directory, { recursive: true, force: true }));
-  const store = await new JsonlStore(directory).init();
+  const store = await new SqliteStore(directory).init();
   const item = (text) => ({
     provider_item_id: "archive-correction",
     canonical_url: "https://x.com/thsottiaux/status/1234567890123456789",
@@ -1922,7 +1926,7 @@ test("an attested archive correction uses its real fetch time and stays out of o
 test("a correction from completed to merely started does not rewrite a confirmed outcome", async (t) => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "reset-outcome-correction-"));
   t.after(() => fs.rm(directory, { recursive: true, force: true }));
-  const store = await new JsonlStore(directory).init();
+  const store = await new SqliteStore(directory).init();
   const makeRaw = (text) => rawObservationFromItem({
     provider_item_id: "corrected-outcome",
     canonical_url: "https://x.com/thsottiaux/status/corrected-outcome",
@@ -1978,7 +1982,7 @@ test("a correction from completed to merely started does not rewrite a confirmed
 test("copied posts collapse within one wave without granting authority or erasing later events", async (t) => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "reset-extraction-dedup-"));
   t.after(() => fs.rm(directory, { recursive: true, force: true }));
-  const store = await new JsonlStore(directory).init();
+  const store = await new SqliteStore(directory).init();
   const text = "We have reset Codex usage limits across all paid plans.";
   const makeObservation = ({ id, at, identityId, handle, body = text }) => rawObservationFromItem({
     provider_item_id: id,

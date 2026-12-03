@@ -1,6 +1,6 @@
 import fs from "node:fs/promises";
 import { hashLabel } from "../core/hash.mjs";
-import { appendRawObservationRevision, rawObservationFromItem } from "./raw.mjs";
+import { appendRawObservationRevision } from "./raw.mjs";
 import { addCoverageInterval } from "../pipeline/coverage.mjs";
 
 const X_OUTCOME_EXHAUSTIVENESS_CONTRACT_VERSION = "x-outcome-exhaustiveness/1";
@@ -473,32 +473,6 @@ export class XProvider {
     };
   }
 
-  healthObservation({ ok, at, delaySeconds, error = null }) {
-    return rawObservationFromItem({
-      provider_item_id: `health-${at.toISOString()}-${ok ? "ok" : "error"}`,
-      canonical_url: null,
-      published_at: null,
-      author: {
-        provider_author_id: null,
-        identity_id: null,
-        display_handle: null,
-      },
-      native_relations: [],
-      content: {
-        media_type: "application/vnd.reset-provider-health+json",
-        text: JSON.stringify({ ok, delay_seconds: delaySeconds, error }),
-        language: null,
-      },
-    }, {
-      providerName: "x",
-      providerVersion: "0.3.0",
-      config: this.config,
-      firstSeenAt: at,
-      fetchedAt: at,
-      rawPayloadRef: null,
-    });
-  }
-
   async collect(store) {
     const startedAt = this.now();
     const state = await store.readState("x-provider", {});
@@ -572,14 +546,9 @@ export class XProvider {
         Date.parse(previousCoverageEnd) > candidateCoverageEnd.getTime()
         ? new Date(previousCoverageEnd)
         : candidateCoverageEnd;
-      await store.append(this.healthObservation({
-        ok: confirmationPollComplete,
-        at: fetchedAt,
-        delaySeconds,
-        error: incompleteError,
-      }));
       const nextProviderState = {
         ...nextState,
+        provider: "x",
         last_success_at: confirmationPollComplete
           ? fetchedAt.toISOString()
           : state.last_success_at ?? null,
@@ -588,6 +557,12 @@ export class XProvider {
           : fetchedAt.toISOString(),
         last_failure_at: confirmationPollComplete ? null : fetchedAt.toISOString(),
         last_error: incompleteError,
+        last_health: {
+          ok: confirmationPollComplete,
+          delay_seconds: delaySeconds,
+          error: incompleteError,
+          observed_at: fetchedAt.toISOString(),
+        },
         last_confirmation_coverage_end_at: confirmationPollComplete
           ? coverageEnd.toISOString()
           : state.last_confirmation_coverage_end_at ?? null,
@@ -688,20 +663,18 @@ export class XProvider {
       };
     } catch (error) {
       const failedAt = this.now();
-      try {
-        await store.append(this.healthObservation({
-          ok: false,
-          at: failedAt,
-          delaySeconds: Math.max(0, Math.round((failedAt - startedAt) / 1000)),
-          error: error.message,
-        }));
-      } catch {
-        // Preserve the original provider failure when health logging also fails.
-      }
+      const delaySeconds = Math.max(0, Math.round((failedAt - startedAt) / 1000));
       await store.writeState("x-provider", {
         ...state,
+        provider: "x",
         last_failure_at: failedAt.toISOString(),
         last_error: error.message,
+        last_health: {
+          ok: false,
+          delay_seconds: delaySeconds,
+          error: error.message,
+          observed_at: failedAt.toISOString(),
+        },
       });
       throw error;
     }

@@ -22,7 +22,10 @@ import {
   verifiedCoverageAssertionRevisions,
 } from "./coverage.mjs";
 import { selectCurrentRelevantSignals } from "./signal-selection.mjs";
-import { impactEpisodeContract } from "./impact-episodes.mjs";
+import {
+  impactEpisodeContract,
+  projectImpactEpisodes,
+} from "./impact-episodes.mjs";
 import {
   collectConfiguredProviders,
   configuredCoverageWaiting,
@@ -468,59 +471,43 @@ function confirmationTimeline(observations, signals, config) {
     .slice(0, 12);
 }
 
-function matchesImpactPolicy(episode, policy, expectedContractHash) {
-  const parameters = episode.data.policy_parameters;
-  return policy?.enabled === true &&
-    episode.producer?.config_hash === expectedContractHash &&
-    episode.data.policy_config_hash === expectedContractHash &&
-    episode.data.policy_version === policy.version &&
-    parameters?.cluster_gap_hours === policy.cluster_gap_hours &&
-    parameters?.active_evidence_ttl_hours ===
-      policy.active_evidence_ttl_hours &&
-    parameters?.freshness_half_life_hours ===
-      policy.freshness_half_life_hours;
-}
-
-function latestImpactEpisodes(episodes, policy, expectedContractHash) {
-  return episodes
-    .filter((episode) =>
-      matchesImpactPolicy(episode, policy, expectedContractHash)
-    )
+function rankProjectedImpactEpisodes(episodes) {
+  return [...episodes]
     .sort((left, right) => {
       const pressureDifference =
-        (Number.isFinite(Number(right.data.current_pressure))
-          ? Number(right.data.current_pressure)
+        (Number.isFinite(Number(right.current_pressure))
+          ? Number(right.current_pressure)
           : Number.NEGATIVE_INFINITY) -
-        (Number.isFinite(Number(left.data.current_pressure))
-          ? Number(left.data.current_pressure)
+        (Number.isFinite(Number(left.current_pressure))
+          ? Number(left.current_pressure)
           : Number.NEGATIVE_INFINITY);
       if (pressureDifference !== 0) return pressureDifference;
-      return String(right.data.last_independent_update_at ?? "")
-        .localeCompare(String(left.data.last_independent_update_at ?? "")) ||
-        right.revision - left.revision ||
-        right.record_id.localeCompare(left.record_id);
+      return String(right.last_independent_update_at ?? "")
+        .localeCompare(String(left.last_independent_update_at ?? "")) ||
+        (right.episode_ref?.revision ?? 1) - (left.episode_ref?.revision ?? 1) ||
+        String(right.episode_ref?.record_id ?? "")
+          .localeCompare(String(left.episode_ref?.record_id ?? ""));
     })
     .slice(0, 8)
     .map((episode) => ({
       episode_ref: {
-        record_id: episode.record_id,
-        revision: episode.revision,
+        record_id: episode.episode_ref.record_id,
+        revision: episode.episode_ref.revision,
       },
-      state: episode.data.state,
-      trend: episode.data.trend,
-      category:
-        episode.data.category ?? episode.data.current_impact?.category ?? null,
-      as_of: episode.data.as_of,
-      policy_version: episode.data.policy_version,
-      policy_config_hash: episode.data.policy_config_hash,
-      update_kind: episode.data.update_kind,
-      current_pressure: episode.data.current_pressure,
-      peak_pressure: episode.data.peak_pressure,
-      pressure_components: episode.data.pressure_components,
-      current_impact: episode.data.current_impact,
-      first_observed_at: episode.data.first_observed_at,
-      last_independent_update_at: episode.data.last_independent_update_at,
-      evidence: episode.data.evidence,
+      state: episode.state,
+      trend: episode.trend,
+      category: episode.category ?? episode.current_impact?.category ?? null,
+      as_of: episode.as_of,
+      policy_version: episode.policy_version,
+      policy_config_hash: episode.policy_config_hash,
+      update_kind: episode.update_kind,
+      current_pressure: episode.current_pressure,
+      peak_pressure: episode.peak_pressure,
+      pressure_components: episode.pressure_components,
+      current_impact: episode.current_impact,
+      first_observed_at: episode.first_observed_at,
+      last_independent_update_at: episode.last_independent_update_at,
+      evidence: episode.evidence,
     }));
 }
 
@@ -558,15 +545,11 @@ export async function buildRecentEvidenceProjection(
     at = new Date(),
     signals: preloadedSignals = null,
     observations: preloadedObservations = null,
-    impactEpisodes: preloadedImpactEpisodes = null,
   } = {},
 ) {
-  const [signals, observations, impactEpisodes] = await Promise.all([
+  const [signals, observations] = await Promise.all([
     preloadedSignals ?? store.all("normalized_signal", { latestOnly: false }),
     preloadedObservations ?? store.all("raw_observation", { latestOnly: false }),
-    preloadedImpactEpisodes ?? (config.impact_tracking?.enabled === true
-      ? store.all("impact_episode")
-      : Promise.resolve([])),
   ]);
   const observationsByRef = new Map(
     observations.map((item) => [exactRecordKey(item), item]),
@@ -580,21 +563,27 @@ export async function buildRecentEvidenceProjection(
     currentExtractorSignals,
     config,
   );
+  const materializedAt = at instanceof Date ? new Date(at) : new Date(at);
+  if (!Number.isFinite(materializedAt.getTime())) {
+    throw new TypeError("Invalid evidence projection time");
+  }
   const impactEpisodeContractHash = hashLabel(impactEpisodeContract(config));
-  const currentImpactEpisodes = latestImpactEpisodes(
-    impactEpisodes,
-    config.impact_tracking,
-    impactEpisodeContractHash,
+  const projectedImpact = config.impact_tracking?.enabled === true
+    ? projectImpactEpisodes({
+        signals: currentExtractorSignals,
+        observations,
+        config,
+        asOf: materializedAt,
+      })
+    : { episodes: [] };
+  const currentImpactEpisodes = rankProjectedImpactEpisodes(
+    projectedImpact.episodes,
   );
   const latestImpactAsOf = currentImpactEpisodes
     .map((episode) => episode.as_of)
     .filter(Boolean)
     .sort()
     .at(-1) ?? null;
-  const materializedAt = at instanceof Date ? new Date(at) : new Date(at);
-  if (!Number.isFinite(materializedAt.getTime())) {
-    throw new TypeError("Invalid evidence projection time");
-  }
   const knowledgeCutoff = prediction?.data.knowledge_cutoff ??
     materializedAt.toISOString();
   const cutoffMs = Date.parse(knowledgeCutoff);
@@ -916,7 +905,6 @@ export async function collectAndProject(store, config, {
       signals,
       outcomes,
       observations,
-      impactEpisodes,
       coverageRevisions,
       providerStates,
       publishedEvaluationSummary,
@@ -925,9 +913,6 @@ export async function collectAndProject(store, config, {
       store.all("normalized_signal", { latestOnly: false }),
       store.all("reset_outcome", { latestOnly: false }),
       store.all("raw_observation", { latestOnly: false }),
-      config.impact_tracking?.enabled === true
-        ? store.all("impact_episode")
-        : Promise.resolve([]),
       verifiedCoverageAssertionRevisions(
         store,
         config.model.outcome_coverage_providers,
@@ -986,6 +971,7 @@ export async function collectAndProject(store, config, {
         outcomes,
         observations,
         coverageAssertionRecords: coverageRevisions,
+        providerStates,
         enforceGuard: config.model.live_forecast_promotion_guard?.enabled === true,
         assessGuard: assessPromotionGuard,
       });
@@ -1081,7 +1067,6 @@ export async function collectAndProject(store, config, {
       at: finishedAt,
       signals,
       observations,
-      impactEpisodes,
     });
 
     const snapshotConfig = servingSnapshotConfig(config);

@@ -15,7 +15,6 @@ import {
 } from "../core/coverage-waiting.mjs";
 import {
   appendRawObservationRevision,
-  rawObservationFromItem,
   timestampFromXSnowflake,
   xStatusIdentity,
 } from "./raw.mjs";
@@ -697,27 +696,6 @@ export class HistoricalMonitorProvider {
     return { linkedItems, linksBySource, linkedErrors };
   }
 
-  healthObservation({ ok, at, delaySeconds, error = null }) {
-    return rawObservationFromItem({
-      provider_item_id: `health-${at.toISOString()}-${ok ? "ok" : "error"}`,
-      canonical_url: this.config.base_url,
-      published_at: null,
-      author: {},
-      native_relations: [],
-      content: {
-        media_type: "application/vnd.reset-provider-health+json",
-        text: JSON.stringify({ ok, delay_seconds: delaySeconds, error }),
-        language: null,
-      },
-    }, {
-      providerName: this.providerName,
-      providerVersion: "0.1.0",
-      config: this.config,
-      firstSeenAt: at,
-      fetchedAt: at,
-    });
-  }
-
   async collect(store, { force = false } = {}) {
     const startedAt = this.now();
     const referenceOnly = !providerSuppliesPrimaryEvidence(
@@ -826,27 +804,27 @@ export class HistoricalMonitorProvider {
       }));
       const htmlHash = hashLabel(html);
       const coverageGridHash = hashLabel(coverageGrid);
+      const snapshotPayload = {
+        source_url: this.config.base_url,
+        ...(referenceOnly ? {} : { fetched_at: fetchedAt.toISOString() }),
+        format: this.config.format,
+        html_sha256: htmlHash,
+        coverage_grid_sha256: coverageGridHash,
+        coverage_grid: coverageGrid,
+        timestamp_mismatches: parsed.timestampMismatches,
+        observed_entries: parsed.observedEntries,
+        coverage_ineligible_dates: parsed.coverageIneligibleDates,
+        html,
+      };
       const archiveSnapshotRef = await store.writeBlob(
         `${this.providerName}-archive-snapshots`,
-        `${fetchedAt.toISOString()}:${htmlHash}`,
-        {
-          source_url: this.config.base_url,
-          fetched_at: fetchedAt.toISOString(),
-          format: this.config.format,
-          html_sha256: htmlHash,
-          coverage_grid_sha256: coverageGridHash,
-          coverage_grid: coverageGrid,
-          timestamp_mismatches: parsed.timestampMismatches,
-          observed_entries: parsed.observedEntries,
-          coverage_ineligible_dates: parsed.coverageIneligibleDates,
-          html,
-        },
+        htmlHash,
+        snapshotPayload,
       );
       if (referenceOnly) {
         // Keep the reference snapshot for inspection. Existing canonical evidence
         // and coverage remain intact; this source cannot create or revise labels.
         const delaySeconds = Math.max(0, Math.round((fetchedAt - startedAt) / 1000));
-        await store.append(this.healthObservation({ ok: true, at: fetchedAt, delaySeconds }));
         await store.writeState("historical-monitor-provider", {
           ...previousState,
           provider: this.providerName,
@@ -854,10 +832,18 @@ export class HistoricalMonitorProvider {
           reference_only: true,
           evidence_policy: this.evidencePolicy,
           reference_snapshot_ref: archiveSnapshotRef,
+          archive_html_sha256: htmlHash,
+          archive_coverage_grid_sha256: coverageGridHash,
           verified_items: verified.length,
           coverage_waiting: null,
           last_success_at: fetchedAt.toISOString(),
           last_error: null,
+          last_health: {
+            ok: true,
+            delay_seconds: delaySeconds,
+            error: null,
+            observed_at: fetchedAt.toISOString(),
+          },
         });
         return {
           collected: 0, verified_items: verified.length, reference_only: true,
@@ -1004,7 +990,6 @@ export class HistoricalMonitorProvider {
         fetchedAt,
       );
       const delaySeconds = Math.max(0, Math.round((fetchedAt - startedAt) / 1000));
-      await store.append(this.healthObservation({ ok: true, at: fetchedAt, delaySeconds }));
       await store.writeState("historical-monitor-provider", {
         provider: this.providerName,
         source_url: this.config.base_url,
@@ -1034,6 +1019,12 @@ export class HistoricalMonitorProvider {
           : null,
         last_success_at: fetchedAt.toISOString(),
         last_error: null,
+        last_health: {
+          ok: true,
+          delay_seconds: delaySeconds,
+          error: null,
+          observed_at: fetchedAt.toISOString(),
+        },
       });
       return {
         collected: inserted,
@@ -1055,22 +1046,19 @@ export class HistoricalMonitorProvider {
       };
     } catch (error) {
       const failedAt = this.now();
-      try {
-        await store.append(this.healthObservation({
-          ok: false,
-          at: failedAt,
-          delaySeconds: Math.max(0, Math.round((failedAt - startedAt) / 1000)),
-          error: error.message,
-        }));
-      } catch {
-        // Preserve the original provider error.
-      }
+      const delaySeconds = Math.max(0, Math.round((failedAt - startedAt) / 1000));
       await store.writeState("historical-monitor-provider", {
         ...previousState,
         provider: this.providerName,
         source_url: this.config.base_url,
         last_failure_at: failedAt.toISOString(),
         last_error: error.message,
+        last_health: {
+          ok: false,
+          delay_seconds: delaySeconds,
+          error: error.message,
+          observed_at: failedAt.toISOString(),
+        },
       });
       throw error;
     }

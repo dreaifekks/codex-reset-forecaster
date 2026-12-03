@@ -1279,6 +1279,59 @@ function reconcileNormalizedSignal(candidate, previous) {
   };
 }
 
+export function normalizationVersionKey(config) {
+  const extractor = extractorContract(config);
+  return [
+    config.taxonomy_version,
+    extractor.model,
+    extractor.model_version,
+    extractor.prompt_version,
+    extractor.semantic_policy_hash,
+  ].join(":");
+}
+
+function relationContextSignature(relationContext) {
+  return [
+    relationContext.hasUnresolvedContext ? "unresolved" : "resolved",
+    ...relationContext.contexts.map((context) => {
+      const reference = context.observation_ref;
+      return [
+        context.relation_type,
+        reference.record_id,
+        reference.revision,
+      ].join(":");
+    }).sort(),
+  ].join("|");
+}
+
+export function computeObservationContextSignatures(observations, config) {
+  const exactRef = (ref) => `${ref.record_id}@${ref.revision}`;
+  const eligible = observations
+    .filter((observation) => primaryEvidenceAllowed(observation, config))
+    .sort((left, right) =>
+      left.data.first_seen_at.localeCompare(right.data.first_seen_at) ||
+      left.record_id.localeCompare(right.record_id) ||
+      left.revision - right.revision
+    );
+  const observationsByRelationId = contextIndex(eligible);
+  const primaryContextsByRelationId = config.live_evidence_policy
+    ? contextIndex(eligible.filter((observation) =>
+        primaryEvidenceAllowed(observation, config, config.live_evidence_policy.effective_at)))
+    : observationsByRelationId;
+  const signatures = new Map();
+  for (const observation of eligible) {
+    const relationContext = relationContexts(
+      observation,
+      config.live_evidence_policy &&
+        evidenceObservedAt(observation) >= Date.parse(config.live_evidence_policy.effective_at)
+        ? primaryContextsByRelationId
+        : observationsByRelationId,
+    );
+    signatures.set(exactRef(observation), relationContextSignature(relationContext));
+  }
+  return signatures;
+}
+
 export async function normalizeNewObservations(store, config, {
   now = new Date(),
   semanticAssessor = createConfiguredSemanticTimingAssessor(config),
@@ -1318,24 +1371,21 @@ export async function normalizeNewObservations(store, config, {
       .filter(Boolean)
       .map(exactRef),
   );
-  const normalizationState = await store.readState("normalization", { versions: {} });
-  normalizationState.versions ??= {};
+  const versionKey = normalizationVersionKey(config);
+  const hasSqliteCursors =
+    typeof store.getNormalizationCursors === "function" &&
+    typeof store.getAllPreviouslyProcessedRefs === "function" &&
+    typeof store.upsertNormalizationCursors === "function";
+  const cursorMap = hasSqliteCursors
+    ? await store.getNormalizationCursors(versionKey)
+    : new Map();
+  const priorCursorRefs = hasSqliteCursors
+    ? await store.getAllPreviouslyProcessedRefs()
+    : new Set();
   const previouslyProcessedRefs = new Set([
     ...previouslyNormalizedRefs,
-    ...Object.values(normalizationState.versions).flatMap((state) =>
-      Object.entries(state?.processed ?? {})
-        .filter(([, complete]) => complete === true)
-        .map(([reference]) => reference)
-    ),
+    ...priorCursorRefs,
   ]);
-  const versionKey = [
-    config.taxonomy_version,
-    extractor.model,
-    extractor.model_version,
-    extractor.prompt_version,
-    extractor.semantic_policy_hash,
-  ].join(":");
-  const processed = normalizationState.versions[versionKey]?.processed ?? {};
   const observationsByRelationId = contextIndex(observations);
   const primaryContextsByRelationId = config.live_evidence_policy
     ? contextIndex(observations.filter((observation) =>
@@ -1347,23 +1397,10 @@ export async function normalizeNewObservations(store, config, {
       config.live_evidence_policy && evidenceObservedAt(observation) >= Date.parse(config.live_evidence_policy.effective_at)
         ? primaryContextsByRelationId : observationsByRelationId),
   ]));
-  const contextSignature = (relationContext) => [
-    relationContext.hasUnresolvedContext ? "unresolved" : "resolved",
-    ...relationContext.contexts.map((context) => {
-      const reference = context.observation_ref;
-      return [
-        context.relation_type,
-        reference.record_id,
-        reference.revision,
-      ].join(":");
-    }).sort(),
-  ].join("|");
-  const priorContextSignatures =
-    normalizationState.versions[versionKey]?.context_signatures ?? {};
-  const nextContextSignatures = Object.fromEntries(
+  const nextContextSignatures = new Map(
     [...relationContextByRef].map(([reference, relationContext]) => [
       reference,
-      contextSignature(relationContext),
+      relationContextSignature(relationContext),
     ]),
   );
   const contentRoots = new Map();
@@ -1399,12 +1436,14 @@ export async function normalizeNewObservations(store, config, {
   }
   const pending = observations.filter((observation) => {
     const key = exactRef(observation);
+    const priorCursor = cursorMap.get(key);
+    const isProcessed = Boolean(priorCursor);
     return (
       !currentNormalizedRefs.has(key) &&
-      processed[key] !== true
+      !isProcessed
     ) || (
-      processed[key] === true &&
-      priorContextSignatures[key] !== nextContextSignatures[key]
+      isProcessed &&
+      priorCursor.context_signature !== nextContextSignatures.get(key)
     );
   });
   const semanticSummary = {
@@ -1475,18 +1514,28 @@ export async function normalizeNewObservations(store, config, {
     }
   }
   const results = await store.appendMany(records);
-  normalizationState.versions[versionKey] = {
-    processed: Object.fromEntries([
-      ...Object.keys(processed).map((key) => [key, true]),
-      ...pending.map((observation) => [exactRef(observation), true]),
-    ]),
-    context_signatures: {
-      ...priorContextSignatures,
-      ...nextContextSignatures,
-    },
-    updated_at: new Date(now).toISOString(),
-  };
-  await store.writeState("normalization", normalizationState);
+  if (hasSqliteCursors) {
+    const cursorUpdates = [];
+    for (const observation of observations) {
+      const key = exactRef(observation);
+      const nextSig = nextContextSignatures.get(key) ?? null;
+      const priorCursor = cursorMap.get(key);
+      if (!priorCursor || priorCursor.context_signature !== nextSig) {
+        cursorUpdates.push({
+          record_id: observation.record_id,
+          revision: observation.revision,
+          context_signature: nextSig,
+        });
+      }
+    }
+    if (cursorUpdates.length > 0) {
+      await store.upsertNormalizationCursors(
+        versionKey,
+        cursorUpdates,
+        new Date(now).toISOString(),
+      );
+    }
+  }
   return {
     normalized: results.filter((result) => result.inserted).length,
     records,

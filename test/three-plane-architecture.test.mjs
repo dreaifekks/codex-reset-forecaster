@@ -31,11 +31,13 @@ import { processRecords } from "../src/pipeline/run.mjs";
 import { createOperationsRuntime } from "../src/operations/runtime.mjs";
 import { FixtureProvider } from "../src/providers/fixture-provider.mjs";
 import { DeliveryStore } from "../src/store/delivery-store.mjs";
-import { JsonlStore } from "../src/store/jsonl-store.mjs";
+import { SqliteStore } from "../src/store/sqlite-store.mjs";
 import { createPublishedReader } from "../src/store/published-reader.mjs";
 import { createRequestHandler } from "../src/web/app.mjs";
 
 const FORBIDDEN_PLANE1_IMPORTS = [
+  "node:sqlite",
+  "src/store/sqlite-store.mjs",
   "src/store/jsonl-store.mjs",
   "src/providers/",
   "src/pipeline/",
@@ -131,7 +133,8 @@ test("Plane 1 serves all public routes with canonical/ and published/ read-only 
       },
     },
   });
-  const store = await new JsonlStore(dir).init();
+  const store = await new SqliteStore(dir).init();
+  t.after(() => store.close());
   const now = new Date("2026-07-22T18:00:00.000Z");
   await new FixtureProvider({
     items: generateDemoHistory({ now, days: 42 }),
@@ -151,6 +154,7 @@ test("Plane 1 serves all public routes with canonical/ and published/ read-only 
   });
   assert.equal(pub.published, true);
   await collectAndProject(store, config, { now, collect: false, process: false });
+  store.close();
 
   // Enforce OS-level read-only permissions on canonical/ and published/
   await fs.chmod(path.join(dir, "canonical"), 0o555);
@@ -236,7 +240,8 @@ test("Plane 1 serves all public routes with canonical/ and published/ read-only 
 test("bounded published/forecast-inputs.jsonl trims old entries and enforces 409 cursor reset", async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "reset-bounded-inputs-"));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
-  const store = await new JsonlStore(dir).init();
+  const store = await new SqliteStore(dir).init();
+  t.after(() => store.close());
   const config = await loadConfig({ overrides: { runtime: { data_dir: dir } } });
   const stream = createForecastInputStream(store, { retainedInputs: 32 });
 
@@ -314,9 +319,10 @@ test("bounded published/forecast-inputs.jsonl trims old entries and enforces 409
 
   // Partial-tail crash on published/forecast-inputs.jsonl self-heals on restart
   await fs.appendFile(jsonlPath, '{"sequence":41,"truncated":true', "utf8");
-  const restartedStore = await new JsonlStore(dir, {
+  const restartedStore = await new SqliteStore(dir, {
     logger: { warn() {}, error() {}, info() {} },
   }).init();
+  t.after(() => restartedStore.close());
   const reopenedStream = createForecastInputStream(restartedStore, { retainedInputs: 32 });
   const cursorAfterHeal = await reopenedStream.getCursor();
   assert.equal(cursorAfterHeal, 40);
@@ -327,7 +333,8 @@ test("bounded published/forecast-inputs.jsonl trims old entries and enforces 409
 test("published/publication-events.jsonl self-heals truncated tail on reopen", async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "reset-ledger-heal-"));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
-  const store = await new JsonlStore(dir).init();
+  const store = await new SqliteStore(dir).init();
+  t.after(() => store.close());
   const ledger = createPublicationLedger(store);
   const event = {
     schema_version: "publication-event/1",
@@ -370,7 +377,8 @@ test("published/publication-events.jsonl self-heals truncated tail on reopen", a
   await fs.appendFile(ledgerPath, '{"sequence":2,"half_written":', "utf8");
 
   // Reopen with fresh store instance -> triggers repairJsonlTail
-  const store2 = await new JsonlStore(dir, { logger: { warn() {}, error() {}, info() {} } }).init();
+  const store2 = await new SqliteStore(dir, { logger: { warn() {}, error() {}, info() {} } }).init();
+  t.after(() => store2.close());
   const ledger2 = createPublicationLedger(store2);
   assert.equal(await ledger2.getCursor(), 1);
   assert.equal((await ledger2.all()).length, 1);
@@ -395,7 +403,8 @@ test("Plane 2 collector hot-reloads active-model.json (ridge -> MLP) without res
       },
     },
   });
-  const store = await new JsonlStore(dir).init();
+  const store = await new SqliteStore(dir).init();
+  t.after(() => store.close());
   const now = new Date("2026-07-22T18:00:00.000Z");
   await new FixtureProvider({
     items: generateDemoHistory({ now, days: 42 }),

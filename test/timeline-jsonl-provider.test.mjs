@@ -11,7 +11,7 @@ import {
   parseTimelineJsonl,
   TimelineJsonlProvider,
 } from "../src/providers/timeline-jsonl-provider.mjs";
-import { JsonlStore } from "../src/store/jsonl-store.mjs";
+import { SqliteStore } from "../src/store/sqlite-store.mjs";
 
 const execFileAsync = promisify(execFile);
 const projectRoot = path.resolve(import.meta.dirname, "..");
@@ -34,7 +34,7 @@ async function temporaryStore(t, prefix) {
   t.after(() => fs.rm(directory, { recursive: true, force: true }));
   return {
     directory,
-    store: await new JsonlStore(directory).init(),
+    store: await new SqliteStore(directory).init(),
   };
 }
 
@@ -165,7 +165,7 @@ test("ingest-timeline CLI imports a valid JSONL file", async (t) => {
   assert.equal(result.collected, 1);
   assert.equal(result.coverage_created, false);
 
-  const store = await new JsonlStore(directory).init();
+  const store = await new SqliteStore(directory).init();
   const [observation] = await store.all("raw_observation");
   assert.ok(Date.parse(observation.data.first_seen_at) >= before);
   assert.ok(Date.parse(observation.data.first_seen_at) <= after);

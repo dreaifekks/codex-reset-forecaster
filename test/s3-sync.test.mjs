@@ -24,7 +24,7 @@ import { createForecastInputStream } from "../src/notifications/forecast-input.m
 import { processRecords } from "../src/pipeline/run.mjs";
 import { FixtureProvider } from "../src/providers/fixture-provider.mjs";
 import { DeliveryStore } from "../src/store/delivery-store.mjs";
-import { JsonlStore } from "../src/store/jsonl-store.mjs";
+import { SqliteStore } from "../src/store/sqlite-store.mjs";
 import { createPublishedReader } from "../src/store/published-reader.mjs";
 import { createRequestHandler } from "../src/web/app.mjs";
 import {
@@ -629,7 +629,7 @@ test("End-to-end S3 loop: VPS A auto-push -> Python MLP trainer --s3 -> VPS A ho
 
   // 1. Seed VPS A (demo history + initial ridge model)
   const vpsAConfig = await makeConfig(vpsADir);
-  const storeA = await new JsonlStore(vpsADir).init();
+  const storeA = await new SqliteStore(vpsADir).init();
   await new FixtureProvider({
     items: generateDemoHistory({ now: baseNow, days: 42 }),
     name: "demo",
@@ -1088,7 +1088,7 @@ test("End-to-end S3 loop: VPS A auto-push -> Python MLP trainer --s3 -> VPS A ho
   assert.equal(inputsTail.cursor, inputMetaA.tail_sequence);
 
   // Subsequent collector tick on VPS B produces ZERO duplicate historical publication events
-  const storeB = await new JsonlStore(vpsBDir).init();
+  const storeB = await new SqliteStore(vpsBDir).init();
   const vpsBRound = await collectAndProject(storeB, vpsBConfig, {
     now: addHours(backupNow, 1 / 6),
     collect: false,
@@ -1217,7 +1217,7 @@ test("End-to-end S3 loop: VPS A auto-push -> Python MLP trainer --s3 -> VPS A ho
     dataset_push_interval_minutes: 0,
     snapshot_push_interval_minutes: 0,
   });
-  const strictStore = await new JsonlStore(vpsBDir).init();
+  const strictStore = await new SqliteStore(vpsBDir).init();
   // Re-upload bundle with a distinct gzip header/comment or slightly touched manifest timestamp? Easier: putRaw with same tar + trailing zero padding to produce a new ETag!
   const distinctTar = await packDirectoryToTarGz(path.join(seedWork, "bundle"), {
     compressionLevel: 1,
@@ -1389,7 +1389,7 @@ test("S3 hardening: streaming tar order, non-empty backup guard, S3_PREFIX valid
     },
   });
 
-  const storeA = await new JsonlStore(vpsADir).init();
+  const storeA = await new SqliteStore(vpsADir).init();
   await new FixtureProvider({
     items: generateDemoHistory({ now, days: 42 }),
     name: "demo",
@@ -1617,7 +1617,7 @@ test("S3 hardening: streaming tar order, non-empty backup guard, S3_PREFIX valid
   // 6. Publication stream 105 -> 100 -> new event 101 cursor rollback self-healing
   const pubDir = path.join(rootTmp, "pub-rollback-data");
   const pubBotDir = path.join(rootTmp, "pub-rollback-bot");
-  const pubStore = await new JsonlStore(pubDir).init();
+  const pubStore = await new SqliteStore(pubDir).init();
   const ledger = createPublicationLedger(pubStore);
 
   const makePubCandidate = (idx) => {
@@ -1910,7 +1910,7 @@ test("S3 final convergence: core-only non-empty backup guard, multi-target stage
   // 3. Scheduler: local 10m cadence never blocked by slow S3; single-flight skips
   //    overlapping S3 triggers; model activation re-projection serializes with main
   //    run; waitForIdle() waits for in-flight background S3 on SIGTERM.
-  const schedStore = await new JsonlStore(path.join(rootTmp, "sched-data")).init();
+  const schedStore = await new SqliteStore(path.join(rootTmp, "sched-data")).init();
   const schedConfig = await loadConfig({
     overrides: {
       runtime: {
@@ -1999,4 +1999,170 @@ test("S3 final convergence: core-only non-empty backup guard, multi-target stage
   assert.equal(reprojectCount, 1, "Model activation re-projection must complete cleanly");
   assert.equal(maxConcurrentRuns, 1, "Main round and model-activation re-projection must never overlap");
   assert.equal(scheduler.s3SyncRunning, false);
+});
+
+test("S3 online SQLite hot backup captures committed WAL writes cleanly with zero sidecars and restore rejects corrupt SQLite before swapping", async (t) => {
+  const rootTmp = await fs.mkdtemp(path.join(os.tmpdir(), "reset-s3-sqlite-hot-"));
+  t.after(() => fs.rm(rootTmp, { recursive: true, force: true }));
+
+  const mock = await startMockS3Server();
+  t.after(() => mock.close());
+
+  const credFile = path.join(rootTmp, "s3.creds");
+  await fs.writeFile(
+    credFile,
+    `access_key_id=AKIA_TEST_KEY\nsecret_access_key=SECRET_TEST_KEY_0123456789\n`,
+    { mode: 0o600 },
+  );
+
+  const liveDir = path.join(rootTmp, "live-data");
+  const restoreDir = path.join(rootTmp, "restored-data");
+  const inspectDir = path.join(rootTmp, "inspect-tar");
+  const now = new Date("2026-07-22T18:00:00.000Z");
+  const cfg = await loadConfig({
+    overrides: {
+      runtime: {
+        data_dir: liveDir,
+        s3_sync: {
+          enabled: true,
+          endpoint: mock.endpoint,
+          bucket: "hot-bucket",
+          prefix: "crf",
+          region: "auto",
+          credentials_file: credFile,
+          force_path_style: true,
+          snapshot_push_interval_minutes: 0,
+        },
+      },
+      model: { outcome_coverage_providers: ["demo"] },
+    },
+  });
+
+  // Open a live writable SqliteStore and keep it OPEN in WAL mode while writing
+  const liveStore = await new SqliteStore(liveDir, { logger: silentLogger() }).init();
+  t.after(() => liveStore.close());
+  await new FixtureProvider({
+    items: generateDemoHistory({ now, days: 28 }),
+    name: "demo",
+    now: () => now,
+  }).collect(liveStore);
+  await processRecords(liveStore, cfg, { now });
+  await liveStore.writeState("collector-runtime", {
+    last_status: "completed",
+    last_success_at: now.toISOString(),
+  });
+  await liveStore.writePublishedJson("serving-snapshot.json", {
+    schema_version: "serving-snapshot/2",
+    materialized_at: now.toISOString(),
+  });
+
+  // Confirm live WAL sidecar exists while writer stays open
+  const liveCanonicalFiles = await fs.readdir(path.join(liveDir, "canonical"));
+  assert.ok(liveCanonicalFiles.includes("canonical.sqlite"));
+  assert.ok(
+    liveCanonicalFiles.some((name) => name.endsWith("-wal")),
+    "Active WAL writer should have a live -wal sidecar during online hot backup",
+  );
+
+  const expectedRawCount = (await liveStore.all("raw_observation", { latestOnly: false })).length;
+  assert.ok(expectedRawCount > 0);
+
+  // Trigger online backup while liveStore remains open (with concurrent read/write pressure)
+  const backupResult = await backupSnapshotToS3(liveDir, cfg, {
+    now,
+  });
+  assert.equal(backupResult.ok, true);
+
+  // Inspect the uploaded tar.gz archive
+  const archiveObj = mock.objects.get("hot-bucket/crf/snapshots/state-latest.tar.gz");
+  assert.ok(archiveObj?.body);
+  const extractedEntries = await extractTarGzToDirectory(archiveObj.body, inspectDir);
+  const paths = extractedEntries.paths;
+
+  assert.ok(paths.includes("canonical/canonical.sqlite"), "Archive must include canonical/canonical.sqlite");
+  assert.equal(
+    paths.some((p) => /-wal$|-shm$|-journal$/.test(p)),
+    false,
+    "Archive must contain ZERO SQLite WAL/SHM/journal sidecar files",
+  );
+  // Streaming order preserved: state/ before canonical/ before published/
+  const firstState = paths.findIndex((p) => p.startsWith("state/"));
+  const firstCanonical = paths.findIndex((p) => p.startsWith("canonical/"));
+  const firstPublished = paths.findIndex((p) => p.startsWith("published/"));
+  assert.ok(firstState >= 0 && firstCanonical > firstState && firstPublished > firstCanonical);
+
+  // Extracted SQLite DB must be valid single-file DELETE-mode DB readable in 0o555 dir
+  const inspectCanonicalDir = path.join(inspectDir, "canonical");
+  const inspectDbPath = path.join(inspectCanonicalDir, "canonical.sqlite");
+  await fs.chmod(inspectDbPath, 0o444);
+  await fs.chmod(inspectCanonicalDir, 0o555);
+  try {
+    const inspectRo = await new SqliteStore(inspectDir, {
+      readOnly: true,
+      logger: silentLogger(),
+    }).init();
+    try {
+      assert.equal(inspectRo.quickCheck().ok, true);
+      assert.equal(
+        (await inspectRo.all("raw_observation", { latestOnly: false })).length,
+        expectedRawCount,
+      );
+    } finally {
+      inspectRo.close();
+    }
+  } finally {
+    await fs.chmod(inspectCanonicalDir, 0o755).catch(() => {});
+    await fs.chmod(inspectDbPath, 0o644).catch(() => {});
+  }
+
+  // Restore cleanly into restoreDir
+  const restoreRes = await restoreSnapshotFromS3(cfg, {
+    targetDir: restoreDir,
+    now,
+    logger: silentLogger(),
+  });
+  assert.equal(restoreRes.ok, true);
+  const restoredStore = await new SqliteStore(restoreDir, { logger: silentLogger() }).init();
+  t.after(() => restoredStore.close());
+  assert.equal(
+    (await restoredStore.all("raw_observation", { latestOnly: false })).length,
+    expectedRawCount,
+  );
+  restoredStore.close();
+
+  // Corrupt canonical.sqlite inside archive -> restoreSnapshotFromS3 MUST reject BEFORE touching live restoreDir!
+  const corruptStage = path.join(rootTmp, "corrupt-stage");
+  await extractTarGzToDirectory(archiveObj.body, corruptStage);
+  await fs.writeFile(
+    path.join(corruptStage, "canonical", "canonical.sqlite"),
+    "NOT A VALID SQLITE FILE CORRUPTED BYTES",
+    "utf8",
+  );
+  const corruptTar = await packDirectoryToTarGz(corruptStage);
+  mock.putRaw("hot-bucket", "crf/snapshots/state-latest.tar.gz", corruptTar);
+
+  await assert.rejects(
+    () =>
+      restoreSnapshotFromS3(cfg, {
+        targetDir: restoreDir,
+        now,
+        logger: silentLogger(),
+      }),
+    /SQLite|malformed|not a database|quick_check|corrupt|invalid/i,
+  );
+
+  // Verify original restoreDir remained 100% intact after failed restore
+  const stillIntact = await new SqliteStore(restoreDir, {
+    readOnly: true,
+    logger: silentLogger(),
+  }).init();
+  try {
+    assert.equal(stillIntact.quickCheck().ok, true);
+    assert.equal(
+      (await stillIntact.all("raw_observation", { latestOnly: false })).length,
+      expectedRawCount,
+    );
+  } finally {
+    stillIntact.close();
+  }
 });

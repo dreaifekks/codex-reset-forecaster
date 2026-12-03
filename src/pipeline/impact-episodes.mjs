@@ -1,5 +1,5 @@
-import { createRecord, producer, recordRef } from "../core/records.mjs";
-import { makeRecordId } from "../core/hash.mjs";
+import { recordRef } from "../core/records.mjs";
+import { hashLabel, makeRecordId } from "../core/hash.mjs";
 import {
   extractorContract,
   matchesExtractorContract,
@@ -439,7 +439,11 @@ function independentEvidence(signals, observationsByRef) {
       );
     const anchorSignal = updates[0].signal;
     const signal = updates.at(-1).signal;
-    const tokens = new Set();
+    const anchorTopicTokens = signalTopicTokens(
+      anchorSignal,
+      observationsByRef,
+    );
+    const tokens = new Set(anchorTopicTokens);
     for (const item of group) {
       for (const token of signalTopicTokens(item, observationsByRef)) {
         tokens.add(token);
@@ -450,6 +454,7 @@ function independentEvidence(signals, observationsByRef) {
       signal,
       anchorSignal,
       updates,
+      anchorTopicTokens,
       topicTokens: tokens,
       firstObservedAtMs: updates[0].observedAtMs,
       observedAtMs: updates.at(-1).observedAtMs,
@@ -735,99 +740,44 @@ function episodeEvidence(entries) {
   });
 }
 
-function updateKind(prior, next) {
-  if (!prior) return "opened";
+function projectedUpdateKind(timeline, state, peak, category) {
+  if (state === "reopened") return "reopened";
+  if (state === "resolved") return "resolved";
+  if (state === "mitigating") return "mitigated";
+  if (timeline.length <= 1) return "opened";
+  const earlierPeak = peakImpact(timeline.slice(0, -1), category);
   if (
-    prior.data.state === "resolved" &&
-    next.state === "reopened"
-  ) {
-    return "reopened";
-  }
-  if (
-    next.state === "resolved" &&
-    prior.data.state !== "resolved"
-  ) {
-    return "resolved";
-  }
-  if (
-    next.state === "mitigating" &&
-    prior.data.state !== "mitigating"
-  ) {
-    return "mitigated";
-  }
-  if (
-    severityRank(next.peak_impact) >
-      severityRank(prior.data.peak_impact) ||
-    affectedScopeRank(next.peak_impact) >
-      affectedScopeRank(prior.data.peak_impact)
+    severityRank(peak) > severityRank(earlierPeak) ||
+    affectedScopeRank(peak) > affectedScopeRank(earlierPeak)
   ) {
     return "escalated";
   }
-  const priorGroups = new Set(
-    prior.data.evidence.map((entry) => entry.independence_group_id),
+  const uniqueGroups = new Set(
+    timeline.map((entry) => entry.independenceGroupId),
   );
-  if (
-    next.evidence.some(
-      (entry) => !priorGroups.has(entry.independence_group_id),
-    )
-  ) {
-    return "evidence_added";
-  }
-  if (JSON.stringify(next.evidence) !== JSON.stringify(prior.data.evidence)) {
-    return "evidence_updated";
-  }
-  return "recomputed";
+  return uniqueGroups.size > 1 ? "evidence_added" : "evidence_updated";
 }
 
-function trend(prior, next) {
-  if (next.state === "resolved") return "resolved";
-  if (next.state === "unknown") return "unknown";
-  if (next.state === "reopened") return "rising";
-  if (next.state === "mitigating") return "falling";
-  if (!prior) return "rising";
-  const change = next.current_pressure - prior.data.current_pressure;
+function projectedTrend(entries, timeline, state, currentPressure, asOfMs, policy) {
+  if (state === "resolved") return "resolved";
+  if (state === "unknown") return "unknown";
+  if (state === "reopened") return "rising";
+  if (state === "mitigating") return "falling";
+  const firstMs = timeline[0].observedAtMs;
+  if (asOfMs <= firstMs) return "rising";
+  const lookbackMs = Math.max(firstMs, asOfMs - 6 * HOUR_MS);
+  const priorPressure = pressureAt(entries, lookbackMs, policy)?.pressure ?? 0;
+  const change = currentPressure - priorPressure;
   if (change >= MATERIAL_PRESSURE_DELTA) return "rising";
   if (change <= -MATERIAL_PRESSURE_DELTA) return "falling";
   return "stable";
 }
 
-function materialRevision(prior, next) {
-  if (!prior) return true;
-  const structuralFields = [
-    "state",
-    "scope",
-    "first_observed_at",
-    "last_independent_update_at",
-    "current_impact",
-    "peak_impact",
-    "official_acknowledged_at",
-    "mitigated_at",
-    "resolved_at",
-    "evidence",
-    "policy_config_hash",
-    "policy_parameters",
-    "taxonomy_version",
-    "deduplication_version",
-    "extractor_contract",
-  ];
-  if (
-    structuralFields.some(
-      (field) =>
-        JSON.stringify(prior.data[field]) !== JSON.stringify(next[field]),
-    )
-  ) {
-    return true;
-  }
-  return (
-    Math.abs(next.current_pressure - prior.data.current_pressure) >=
-      MATERIAL_PRESSURE_DELTA ||
-    next.peak_pressure > prior.data.peak_pressure
-  );
-}
-
 function clusterTopicKey(cluster) {
   const anchor = cluster.entries[0];
-  const informativeTokens = [...anchor.topicTokens].sort();
+  const informativeTokens = [
+    ...(anchor.anchorTopicTokens ?? anchor.topicTokens),
+  ].sort();
   const fingerprint =
     informativeTokens.length > 0
       ? informativeTokens.join(",")
@@ -861,38 +811,7 @@ function splitEpisodeIdentity(cluster) {
   ].join(":"));
 }
 
-function episodeIdentity(
-  cluster,
-  existing,
-  claimedEpisodeIds,
-  reservedIdentityOwners,
-) {
-  const groups = new Set(
-    cluster.entries.map((entry) => entry.independenceGroupId),
-  );
-  const prior = existing
-    .filter(
-      (episode) =>
-        !claimedEpisodeIds.has(episode.data.episode_id) &&
-        (
-          !reservedIdentityOwners.has(episode.data.episode_id) ||
-          reservedIdentityOwners.get(episode.data.episode_id) === cluster
-        ) &&
-        episode.data.evidence.some((entry) =>
-          groups.has(entry.independence_group_id)
-        ),
-    )
-    .sort(
-      (left, right) =>
-        left.data.first_observed_at.localeCompare(
-          right.data.first_observed_at,
-        ) ||
-        left.data.episode_id.localeCompare(right.data.episode_id),
-    )[0];
-  if (prior) {
-    claimedEpisodeIds.add(prior.data.episode_id);
-    return prior.data.episode_id;
-  }
+function projectedEpisodeIdentity(cluster, claimedEpisodeIds) {
   const defaultIdentity = defaultEpisodeIdentity(cluster);
   if (!claimedEpisodeIds.has(defaultIdentity)) {
     claimedEpisodeIds.add(defaultIdentity);
@@ -908,10 +827,10 @@ function episodeIdentity(
   return splitIdentity;
 }
 
-function buildEpisodeData({
+function buildProjectedEpisode({
   cluster,
   episodeId,
-  prior,
+  recordId,
   asOfMs,
   policy,
   semanticContract,
@@ -928,7 +847,6 @@ function buildEpisodeData({
   const timestamps = episodeTimestamps(timeline);
   const evidence = episodeEvidence(entries);
   const peakPressureValue = Math.max(
-    prior?.data.peak_pressure ?? 0,
     historicalPeakPressure(entries, asOfMs, policy),
     pressure.pressure,
   );
@@ -938,16 +856,20 @@ function buildEpisodeData({
     state === "resolved" && timestamps.resolved_at !== null
       ? Date.parse(timestamps.resolved_at) + 1
       : Math.max(asOfMs, cluster.lastObservedAtMs + 1);
-  const next = {
-    as_of: new Date(asOfMs).toISOString(),
+  return {
+    episode_ref: {
+      record_id: recordId,
+      revision: 1,
+    },
     episode_id: episodeId,
-    topic_key: prior?.data.topic_key ?? clusterTopicKey(cluster),
+    topic_key: clusterTopicKey(cluster),
     category,
     episode_interval: {
       start: new Date(cluster.firstObservedAtMs).toISOString(),
       end: new Date(intervalEndMs).toISOString(),
       boundary: "[start,end)",
     },
+    as_of: new Date(asOfMs).toISOString(),
     policy_version: policy.version,
     policy_config_hash: policyConfigHash,
     taxonomy_version: semanticContract.taxonomy_version,
@@ -960,7 +882,14 @@ function buildEpisodeData({
     },
     scope: structuredClone(currentSignal.data.claim.scope),
     state,
-    trend: "unknown",
+    trend: projectedTrend(
+      entries,
+      timeline,
+      state,
+      pressure.pressure,
+      asOfMs,
+      policy,
+    ),
     first_observed_at: new Date(
       cluster.firstObservedAtMs,
     ).toISOString(),
@@ -972,110 +901,69 @@ function buildEpisodeData({
     current_pressure: pressure.pressure,
     peak_pressure: clampProbability(peakPressureValue),
     pressure_components: pressure.components,
-    update_kind: "opened",
+    update_kind: projectedUpdateKind(timeline, state, peak, category),
     ...timestamps,
     evidence,
   };
-  next.update_kind = updateKind(prior, next);
-  next.trend = trend(prior, next);
-  return next;
 }
 
-export async function buildImpactEpisodes(
-  store,
-  config,
-  { asOf = new Date() } = {},
-) {
+/**
+ * Pure in-memory impact episode projection for display and evidence views.
+ * Episodes are never persisted to canonical storage; pressure decay, peak
+ * pressure, lifecycle state, and trend are deterministically computed as of
+ * `asOf` directly from current-extractor signals and observations.
+ */
+export function projectImpactEpisodes({
+  signals = [],
+  observations = [],
+  config = {},
+  asOf = new Date(),
+} = {}) {
   const asOfDate = new Date(asOf);
   if (Number.isNaN(asOfDate.getTime())) {
     throw new TypeError("Invalid impact episode as-of cutoff");
   }
   const semanticContract = impactEpisodeContract(config);
   const policy = semanticContract.impact_tracking;
+  const policyConfigHash = hashLabel(semanticContract);
   if (!policy.enabled) {
-    return { enabled: false, built: 0, records: [] };
+    return {
+      enabled: false,
+      policy_version: policy.version,
+      contract_hash: policyConfigHash,
+      episodes: [],
+    };
   }
-  const episodeProducer = producer(
-    "impact-episode-builder",
-    IMPACT_EPISODE_PRODUCER_VERSION,
-    semanticContract,
-  );
   const asOfMs = asOfDate.getTime();
-  const [allSignals, allObservations] = await Promise.all([
-    store.all("normalized_signal", { latestOnly: false }),
-    store.all("raw_observation", { latestOnly: false }),
-  ]);
-  const signals = selectSignalsAsOf(
-    allSignals,
+  const eligibleSignals = selectSignalsAsOf(
+    signals,
     asOfMs,
     semanticContract.extractor,
   );
-  const observationsByRef = observationTextByRef(
-    allObservations,
-    asOfMs,
-  );
+  const observationsByRef = observationTextByRef(observations, asOfMs);
   const clusters = clusterEvidence(
-    independentEvidence(signals, observationsByRef),
+    independentEvidence(eligibleSignals, observationsByRef),
     policy.cluster_gap_hours,
   );
-  const existing = await store.all("impact_episode");
   const claimedEpisodeIds = new Set();
-  const reservedIdentityOwners = new Map();
-  const existingEpisodeIds = new Set(
-    existing.map((episode) => episode.data.episode_id),
-  );
-  for (const cluster of clusters) {
-    const defaultIdentity = defaultEpisodeIdentity(cluster);
-    if (
-      existingEpisodeIds.has(defaultIdentity) &&
-      !reservedIdentityOwners.has(defaultIdentity)
-    ) {
-      reservedIdentityOwners.set(defaultIdentity, cluster);
-    }
-  }
-  const records = [];
-  for (const cluster of clusters) {
-    const episodeId = episodeIdentity(
-      cluster,
-      existing,
-      claimedEpisodeIds,
-      reservedIdentityOwners,
-    );
+  const episodes = clusters.map((cluster) => {
+    const episodeId = projectedEpisodeIdentity(cluster, claimedEpisodeIds);
     const naturalKey = `${policy.version}:${episodeId}`;
     const recordId = makeRecordId("imp", naturalKey);
-    const prior = existing.find(
-      (episode) => episode.record_id === recordId,
-    );
-    const data = buildEpisodeData({
+    return buildProjectedEpisode({
       cluster,
       episodeId,
-      prior,
+      recordId,
       asOfMs,
       policy,
       semanticContract,
-      policyConfigHash: episodeProducer.config_hash,
+      policyConfigHash,
     });
-    if (!materialRevision(prior, data)) continue;
-    records.push(
-      createRecord({
-        recordType: "impact_episode",
-        naturalKey,
-        createdAt: asOfDate,
-        revision: prior ? prior.revision + 1 : 1,
-        supersedes: prior ? recordRef(prior) : null,
-        producer: episodeProducer,
-        data,
-      }),
-    );
-  }
-  const plannedRecordIds = records.map((record) => record.record_id);
-  if (new Set(plannedRecordIds).size !== plannedRecordIds.length) {
-    throw new Error("Impact episode batch contains duplicate record identities");
-  }
-  const results = await store.appendMany(records);
+  });
   return {
     enabled: true,
-    built: results.filter((result) => result.inserted).length,
-    records,
+    policy_version: policy.version,
+    contract_hash: policyConfigHash,
+    episodes,
   };
 }

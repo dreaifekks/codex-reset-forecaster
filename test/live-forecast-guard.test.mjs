@@ -17,7 +17,7 @@ import { publishModelBundle } from "../src/model/batch-publish.mjs";
 import { processRecords } from "../src/pipeline/run.mjs";
 import { collectAndProject } from "../src/pipeline/collect-and-project.mjs";
 import { FixtureProvider } from "../src/providers/fixture-provider.mjs";
-import { JsonlStore } from "../src/store/jsonl-store.mjs";
+import { SqliteStore } from "../src/store/sqlite-store.mjs";
 
 function model({
   version,
@@ -361,7 +361,7 @@ test("publishModelBundle preserves the active model and collector preserves last
       },
     },
   } });
-  const store = await new JsonlStore(directory).init();
+  const store = await new SqliteStore(directory).init();
   const now = new Date("2026-07-29T04:00:00.000Z");
   await new FixtureProvider({
     items: generateDemoHistory({ now, days: 84 }),
@@ -479,7 +479,7 @@ test("cold bootstrap rejection never persists active-model.json or calibration-p
       },
     },
   } });
-  const store = await new JsonlStore(directory).init();
+  const store = await new SqliteStore(directory).init();
   const now = new Date("2026-07-29T04:00:00.000Z");
   await new FixtureProvider({
     items: generateDemoHistory({ now, days: 84 }),

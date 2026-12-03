@@ -6,7 +6,7 @@ import path from "node:path";
 import process from "node:process";
 import { loadConfig } from "./core/config.mjs";
 import { recordRef } from "./core/records.mjs";
-import { JsonlStore } from "./store/jsonl-store.mjs";
+import { SqliteStore } from "./store/sqlite-store.mjs";
 import { FixtureProvider } from "./providers/fixture-provider.mjs";
 import { XProvider } from "./providers/x-provider.mjs";
 import { XSearchGatewayProvider } from "./providers/x-search-gateway-provider.mjs";
@@ -26,6 +26,7 @@ import {
 import { getReadiness } from "./runtime/readiness.mjs";
 import { confirmManualPlatformReset } from "./operators/manual-reset.mjs";
 import { migrateV1ToV2 } from "./operators/migrate-v1.mjs";
+import { migrateV2ToSqlite } from "./operators/migrate-v2.mjs";
 import {
   backupSnapshotToS3,
   pullAndPublishModelFromS3,
@@ -86,7 +87,10 @@ Commands:
       Restore <prefix>snapshots/state-latest.tar.gz safely into DIR (and optional Bot dirs) with exact cursor continuity.
 
   migrate-v1 --source DIR --target DIR [--now ISO]
-      Losslessly migrate a v1 data directory into slim v2 layout (strictly read-only on source).
+      Losslessly migrate a v1 data directory into slim SQLite v2 layout (strictly read-only on source).
+
+  migrate-v2 --source DIR --target DIR [--now ISO]
+      Slim and migrate a v0.8.0 JSONL v2 data directory into canonical/canonical.sqlite (strictly read-only on source).
 
   collector-once [--no-collect] [--now ISO]
       Run a single Plane 2 collect -> process -> inference -> project round.
@@ -108,6 +112,7 @@ const knownCommands = new Set([
   "demo-seed",
   "batch",
   "migrate-v1",
+  "migrate-v2",
   "collector-once",
   "ingest-x",
   "ingest-gateway",
@@ -163,6 +168,7 @@ const storelessBatchSubcommands = new Set([
 ]);
 
 const needsStore = command !== "migrate-v1" &&
+  command !== "migrate-v2" &&
   !(command === "batch" && storelessBatchSubcommands.has(subcommand));
 
 const readOnlyStore = command === "status" ||
@@ -175,7 +181,7 @@ const readOnlyStore = command === "status" ||
   (command === "batch" && subcommand === "optimize" && !process.argv.includes("--publish"));
 
 const store = needsStore
-  ? await new JsonlStore(config.runtime.data_dir, { readOnly: readOnlyStore }).init()
+  ? await new SqliteStore(config.runtime.data_dir, { readOnly: readOnlyStore }).init()
   : null;
 
 try {
@@ -418,6 +424,13 @@ try {
       throw new TypeError("migrate-v1 requires --source DIR --target DIR");
     }
     output(await migrateV1ToV2({ sourceDir, targetDir, config, now }));
+  } else if (command === "migrate-v2") {
+    const sourceDir = argument("--source");
+    const targetDir = argument("--target");
+    if (!sourceDir || !targetDir) {
+      throw new TypeError("migrate-v2 requires --source DIR --target DIR");
+    }
+    output(await migrateV2ToSqlite({ sourceDir, targetDir, config, now }));
   } else if (command === "collector-once") {
     const result = await collectAndProject(store, config, {
       ...(nowArgument ? { now } : {}),
@@ -527,4 +540,6 @@ try {
 } catch (error) {
   process.stderr.write(`${error.stack ?? error.message}\n`);
   process.exitCode = 1;
+} finally {
+  store?.close?.();
 }

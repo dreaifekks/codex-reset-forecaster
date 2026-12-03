@@ -26,7 +26,7 @@ import { migrateV1ToV2 } from "../src/operators/migrate-v1.mjs";
 import { collectAndProject } from "../src/pipeline/collect-and-project.mjs";
 import { processRecords } from "../src/pipeline/run.mjs";
 import { FixtureProvider } from "../src/providers/fixture-provider.mjs";
-import { JsonlStore } from "../src/store/jsonl-store.mjs";
+import { SqliteStore } from "../src/store/sqlite-store.mjs";
 import { createPublishedReader } from "../src/store/published-reader.mjs";
 import { publicationDeliveryKey } from "../src/notifications/ledger.mjs";
 import { ForecasterClient } from "../src/telegram/client.mjs";
@@ -175,7 +175,7 @@ test("migrate-v1 handles real production v1 layout (records/, nested blob://, ba
   });
 
   // Seed authentic canonical facts + valid 0.3.2 challenger model
-  const seedStore = await new JsonlStore(seedDir).init();
+  const seedStore = await new SqliteStore(seedDir).init();
   await new FixtureProvider({
     items: generateDemoHistory({ now, days: 42 }),
     name: "x",
@@ -196,22 +196,20 @@ test("migrate-v1 handles real production v1 layout (records/, nested blob://, ba
   await fs.mkdir(path.join(v1Dir, "models", "artifacts"), { recursive: true });
   await fs.mkdir(path.join(v1Dir, "indexes"), { recursive: true });
 
-  // Copy canonical jsonls into <v1Dir>/records/<type>.jsonl (with truncated tail on raw_observation!)
+  // Dump canonical records into <v1Dir>/records/<type>.jsonl (with truncated tail on raw_observation!)
   for (const type of [
     "raw_observation",
     "normalized_signal",
     "event_candidate",
-    "impact_episode",
     "reset_outcome",
   ]) {
-    try {
-      let content = await fs.readFile(seedStore.recordPath(type), "utf8");
+    const records = await seedStore.all(type, { latestOnly: false });
+    if (records.length > 0 || type === "raw_observation") {
+      let content = records.map((rec) => `${JSON.stringify(rec)}\n`).join("");
       if (type === "raw_observation") {
         content += '{"record_id":"obs_power_loss_half_line","broken":true';
       }
       await fs.writeFile(path.join(v1Dir, "records", `${type}.jsonl`), content, "utf8");
-    } catch (error) {
-      if (error.code !== "ENOENT") throw error;
     }
   }
 
@@ -268,7 +266,8 @@ test("migrate-v1 handles real production v1 layout (records/, nested blob://, ba
   );
 
   // Append an extra coverage_assertion referencing the 3-level attestation blob:// chain
-  const covSeedText = await fs.readFile(seedStore.auditPath("coverage_assertion"), "utf8");
+  const covSeedRecords = await seedStore.allAudit("coverage_assertion");
+  const covSeedText = covSeedRecords.map((rec) => `${JSON.stringify(rec)}\n`).join("");
   const nestedCovAssertion = {
     assertion_id: "cov_nested_blob_chain",
     revision: 1,
@@ -465,7 +464,11 @@ test("migrate-v1 handles real production v1 layout (records/, nested blob://, ba
   assert.equal(report.active_model.source, "challenger.json");
   assert.equal(report.active_model.validation_status, "provisional");
 
-  const v2Store = await new JsonlStore(v2Dir).init();
+  const v2Store = await new SqliteStore(v2Dir).init();
+  t.after(() => {
+    seedStore.close();
+    v2Store.close();
+  });
   const activeModel = await v2Store.readActiveModel();
   assert.equal(activeModel.schema_version, PORTABLE_MODEL_SCHEMA_VERSION);
   assert.equal(activeModel.architecture, RIDGE_ARCHITECTURE);
@@ -631,7 +634,7 @@ test("migrate-v1 rejects mid-file corrupt JSON, missing required coverage blobs,
 
   // D. Legacy /1 notification-forecast-inputs.json + mismatched calibration model_release
   const seedDir = path.join(workDir, "seed-legacy");
-  const seedStore = await new JsonlStore(seedDir).init();
+  const seedStore = await new SqliteStore(seedDir).init();
   await new FixtureProvider({
     items: generateDemoHistory({ now, days: 42 }),
     name: "x",
@@ -646,14 +649,23 @@ test("migrate-v1 rejects mid-file corrupt JSON, missing required coverage blobs,
   await fs.mkdir(path.join(legacySrc, "audit"), { recursive: true });
   await fs.mkdir(path.join(legacySrc, "state"), { recursive: true });
   await fs.mkdir(path.join(legacySrc, "models"), { recursive: true });
-  for (const type of ["raw_observation", "normalized_signal", "event_candidate", "impact_episode", "reset_outcome"]) {
-    try {
-      await fs.copyFile(seedStore.recordPath(type), path.join(legacySrc, "records", `${type}.jsonl`));
-    } catch (error) {
-      if (error.code !== "ENOENT") throw error;
+  for (const type of ["raw_observation", "normalized_signal", "event_candidate", "reset_outcome"]) {
+    const records = await seedStore.all(type, { latestOnly: false });
+    if (records.length > 0) {
+      await fs.writeFile(
+        path.join(legacySrc, "records", `${type}.jsonl`),
+        records.map((rec) => `${JSON.stringify(rec)}\n`).join(""),
+        "utf8",
+      );
     }
   }
-  await fs.copyFile(seedStore.auditPath("coverage_assertion"), path.join(legacySrc, "audit", "coverage_assertion.jsonl"));
+  const legacyCovRecords = await seedStore.allAudit("coverage_assertion");
+  await fs.writeFile(
+    path.join(legacySrc, "audit", "coverage_assertion.jsonl"),
+    legacyCovRecords.map((rec) => `${JSON.stringify(rec)}\n`).join(""),
+    "utf8",
+  );
+  seedStore.close();
   await fs.cp(seedStore.blobsDir, path.join(legacySrc, "blobs"), { recursive: true });
   await writeJson(path.join(legacySrc, "models", "challenger.json"), trained.model);
   await writeJson(

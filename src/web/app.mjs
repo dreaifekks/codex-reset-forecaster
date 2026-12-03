@@ -408,7 +408,7 @@ function emptyLedger() {
 /**
  * Plane 1 (forecaster-web) strictly read-only HTTP request handler.
  * Reads ONLY pre-projected <data_dir>/published/* files through publishedReader
- * (or injected test providers). Zero JsonlStore, zero pipeline/model/provider
+ * (or injected test providers). Zero SqliteStore, zero node:sqlite, zero pipeline/model/provider
  * imports, zero worker_threads, zero writes outside delivery/.
  */
 export function createRequestHandler({

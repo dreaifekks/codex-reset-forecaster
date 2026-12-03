@@ -1,0 +1,663 @@
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { promisify } from "node:util";
+import { loadConfig, projectRoot } from "../src/core/config.mjs";
+import { extractorContract } from "../src/core/extractor-contract.mjs";
+import { sha256, stableStringify } from "../src/core/hash.mjs";
+import { createRecord, producer } from "../src/core/records.mjs";
+import { addHours } from "../src/core/time.mjs";
+import { generateDemoHistory } from "../src/demo/history.mjs";
+import { exportTrainingBundle } from "../src/model/dataset-export.mjs";
+import { trainModelBundleFromDataset } from "../src/model/batch-train.mjs";
+import { publishModelBundle } from "../src/model/batch-publish.mjs";
+import { modelContractHash } from "../src/model/contract.mjs";
+import { migrateV2ToSqlite } from "../src/operators/migrate-v2.mjs";
+import { collectAndProject } from "../src/pipeline/collect-and-project.mjs";
+import { normalizationVersionKey } from "../src/pipeline/extract.mjs";
+import { processRecords } from "../src/pipeline/run.mjs";
+import { FixtureProvider } from "../src/providers/fixture-provider.mjs";
+import { rawObservationFromItem } from "../src/providers/raw.mjs";
+import { SqliteStore } from "../src/store/sqlite-store.mjs";
+
+const execFileAsync = promisify(execFile);
+const CLI_PATH = path.join(projectRoot, "src", "cli.mjs");
+
+async function writeJson(filePath, value) {
+  await fs.mkdir(path.dirname(filePath), { recursive: true });
+  await fs.writeFile(filePath, `${JSON.stringify(value, null, 2)}\n`, "utf8");
+}
+
+async function writeJsonl(filePath, records) {
+  await fs.mkdir(path.dirname(filePath), { recursive: true });
+  await fs.writeFile(
+    filePath,
+    records.map((rec) => `${JSON.stringify(rec)}\n`).join(""),
+    "utf8",
+  );
+}
+
+async function copyDir(src, dst) {
+  let entries;
+  try {
+    entries = await fs.readdir(src, { withFileTypes: true });
+  } catch (error) {
+    if (error.code === "ENOENT") return;
+    throw error;
+  }
+  await fs.mkdir(dst, { recursive: true });
+  for (const entry of entries) {
+    const s = path.join(src, entry.name);
+    const d = path.join(dst, entry.name);
+    if (entry.isDirectory()) await copyDir(s, d);
+    else if (entry.isFile()) await fs.copyFile(s, d);
+  }
+}
+
+async function snapshotDirHashes(rootDir) {
+  const out = {};
+  async function walk(dir) {
+    const entries = await fs.readdir(dir, { withFileTypes: true });
+    for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+      const full = path.join(dir, entry.name);
+      const rel = path.relative(rootDir, full);
+      if (entry.isDirectory()) await walk(full);
+      else if (entry.isFile()) {
+        const buf = await fs.readFile(full);
+        out[rel] = crypto.createHash("sha256").update(buf).digest("hex");
+      }
+    }
+  }
+  await walk(rootDir);
+  return out;
+}
+
+/**
+ * Builds a realistic v0.8.0 JSONL v2 data directory populated from a real trained
+ * pipeline plus production-like bloat:
+ * - provider health probe raw_observations + health blobs
+ * - retired-extractor dead normalized_signals (both unreferenced and referenced)
+ * - retired deduplication_version event_candidates (both unreferenced and referenced)
+ * - bloated impact_episode.jsonl
+ * - multi-generation state/normalization.json + state/corrupt-tails/
+ * - transitive nested coverage evidence blobs + orphan blobs
+ * - active model + published/ + delivery/
+ */
+async function buildRealisticLegacyV2Dir(t) {
+  const workDir = await fs.mkdtemp(path.join(os.tmpdir(), "reset-v2-seed-"));
+  t.after(() => fs.rm(workDir, { recursive: true, force: true }));
+
+  const seedDir = path.join(workDir, "seed");
+  const legacyDir = path.join(workDir, "legacy-v2");
+  const now = new Date("2026-07-22T18:00:00.000Z");
+  const seedConfig = await loadConfig({
+    overrides: {
+      runtime: {
+        data_dir: seedDir,
+        publication: { enabled: true },
+        provisional_bootstrap: { enabled: true, minimum_outcomes: 3 },
+      },
+      model: { outcome_coverage_providers: ["demo"] },
+    },
+  });
+
+  // Seed canonical history, train & publish active model, project notifications
+  const seedStore = await new SqliteStore(seedDir).init();
+  await new FixtureProvider({
+    items: generateDemoHistory({ now, days: 42 }),
+    name: "demo",
+    now: () => now,
+  }).collect(seedStore);
+  await processRecords(seedStore, seedConfig, { now });
+
+  const datasetDir = path.join(workDir, "dataset");
+  const bundleDir = path.join(workDir, "bundle");
+  await exportTrainingBundle(seedStore, seedConfig, {
+    outputDir: datasetDir,
+    now,
+  });
+  await trainModelBundleFromDataset({
+    datasetDir,
+    outputDir: bundleDir,
+    now,
+  });
+  await publishModelBundle(seedStore, seedConfig, {
+    bundleDir,
+    now,
+    forceProvisional: true,
+    skipLiveGuard: true,
+  });
+  await collectAndProject(seedStore, seedConfig, {
+    now,
+    collect: false,
+    process: false,
+    projectNotifications: true,
+    s3Sync: false,
+  });
+
+  // Extract real canonical records to reconstruct v0.8.0 JSONL layout
+  const rawRecords = await seedStore.all("raw_observation", { latestOnly: false });
+  const signalRecords = await seedStore.all("normalized_signal", { latestOnly: false });
+  const candidateRecords = await seedStore.all("event_candidate", { latestOnly: false });
+  const outcomeRecords = await seedStore.all("reset_outcome", { latestOnly: false });
+  const coverageRecords = await seedStore.allAudit("coverage_assertion");
+  const activeModel = await seedStore.readActiveModel();
+  seedStore.close();
+
+  // Copy blobs, models, published, delivery, state into legacyDir
+  await copyDir(path.join(seedDir, "canonical", "blobs"), path.join(legacyDir, "canonical", "blobs"));
+  await copyDir(path.join(seedDir, "models"), path.join(legacyDir, "models"));
+  await copyDir(path.join(seedDir, "published"), path.join(legacyDir, "published"));
+  await copyDir(path.join(seedDir, "delivery"), path.join(legacyDir, "delivery"));
+  await copyDir(path.join(seedDir, "state"), path.join(legacyDir, "state"));
+
+  // Add realistic v0.8.0 bloat:
+  // 1) Health probe observations + health blobs
+  const healthBlobName = `${sha256("health-probe-1")}.json`;
+  await writeJson(
+    path.join(legacyDir, "canonical", "blobs", "rsshub-health", healthBlobName),
+    { ok: true, delay_seconds: 12 },
+  );
+  const healthObs = [];
+  for (let i = 0; i < 12; i += 1) {
+    const ts = addHours(now, -i).toISOString();
+    healthObs.push(
+      rawObservationFromItem(
+        {
+          provider_item_id: `health-probe-${i}`,
+          canonical_url: `https://rsshub.example/health/${i}`,
+          published_at: ts,
+          content: {
+            media_type: "application/vnd.reset-provider-health+json",
+            text: JSON.stringify({ ok: true, seq: i }),
+          },
+        },
+        {
+          providerName: "rsshub_x_timeline",
+          providerVersion: "0.8.0",
+          config: { test: true },
+          firstSeenAt: ts,
+          fetchedAt: ts,
+          rawPayloadRef: `blob://rsshub-health/${healthBlobName}`,
+        },
+      ),
+    );
+  }
+
+  // 2) Orphan unreferenced archive blobs
+  const orphanBlobName = `${sha256("orphan-archive-html")}.json`;
+  await writeJson(
+    path.join(legacyDir, "canonical", "blobs", "historical-archive", orphanBlobName),
+    { html: "x".repeat(4096), fetched_at: "2026-07-01T00:00:00Z" },
+  );
+
+  // 3) Transitive nested coverage evidence blob (coverage -> outer blob -> inner blob)
+  const innerSnapshotName = `${sha256("nested-inner-snapshot")}.json`;
+  await writeJson(
+    path.join(legacyDir, "canonical", "blobs", "historical-archive", innerSnapshotName),
+    { html: "<html>nested authoritative archive</html>" },
+  );
+  const outerCoverageName = `${sha256("outer-coverage-evidence")}.json`;
+  await writeJson(
+    path.join(legacyDir, "canonical", "blobs", "coverage-evidence", outerCoverageName),
+    {
+      schema_version: "coverage-evidence/1",
+      archive_snapshot_ref: `blob://historical-archive/${innerSnapshotName}`,
+    },
+  );
+  const extraCoverage = {
+    assertion_id: "cov_nested_test",
+    revision: 1,
+    supersedes: null,
+    created_at: "2026-07-21T00:00:00.000Z",
+    provider_id: "archive_reference",
+    adequacy: "outcome_only",
+    revoked: false,
+    evidence_ref: `blob://coverage-evidence/${outerCoverageName}`,
+  };
+
+  // 4) Retired-extractor signals:
+  //    - 4 dead unreferenced signals (must be pruned)
+  //    - 1 retired signal referenced by published/publication-events.jsonl (must be retained!)
+  //    - 1 retired signal referenced by a retired event_candidate which is referenced by a reset_outcome (both must be retained!)
+  const sampleSignal = signalRecords[0];
+  const makeRetiredSignal = (id) => ({
+    ...structuredClone(sampleSignal),
+    record_id: id,
+    revision: 1,
+    supersedes: null,
+    producer: { name: "rule-claim-extractor", version: "0.0.1-retired" },
+    data: {
+      ...structuredClone(sampleSignal.data),
+      extraction: {
+        ...structuredClone(sampleSignal.data.extraction),
+        model_version: "0.0.1-retired",
+        prompt_version: "rules-retired",
+        semantic_policy_hash: `sha256:${"9".repeat(64)}`,
+      },
+    },
+  });
+  const deadRetiredSignals = [
+    makeRetiredSignal("sig_retired_dead_1"),
+    makeRetiredSignal("sig_retired_dead_2"),
+    makeRetiredSignal("sig_retired_dead_3"),
+    makeRetiredSignal("sig_retired_dead_4"),
+  ];
+  const pubRefRetiredSignal = makeRetiredSignal("sig_retired_pub_ref");
+  const outcomeRefRetiredSignal = makeRetiredSignal("sig_retired_outcome_ref");
+
+  // Reference pubRefRetiredSignal via reset-review.json and pubOnlyRetiredSignal via a valid publication-event/1 row
+  await writeJson(path.join(legacyDir, "state", "reset-review.json"), {
+    reviews: {
+      "sig_retired_pub_ref@1": {
+        decision: "rejected",
+        signal_ref: { record_id: pubRefRetiredSignal.record_id, revision: 1 },
+      },
+    },
+  });
+  const pubOnlyRetiredSignal = makeRetiredSignal("sig_retired_pub_only");
+  const pubEventsPath = path.join(legacyDir, "published", "publication-events.jsonl");
+  const pubMetaPath = path.join(legacyDir, "published", "publication-events-meta.json");
+  const existingPubLines = await fs.readFile(pubEventsPath, "utf8").catch(() => "");
+  const examplePubEvent = JSON.parse(
+    await fs.readFile(path.join(projectRoot, "examples", "publication-event.json"), "utf8"),
+  );
+  if (existingPubLines.trim().length > 0) {
+    const parsedLines = existingPubLines
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    parsedLines[0].source = {
+      ...(parsedLines[0].source ?? {}),
+      signal_ref: { record_id: pubOnlyRetiredSignal.record_id, revision: 1 },
+    };
+    await writeJsonl(pubEventsPath, parsedLines);
+  } else {
+    const validEvent = {
+      ...examplePubEvent,
+      sequence: 1,
+      source: {
+        ...examplePubEvent.source,
+        signal_ref: { record_id: pubOnlyRetiredSignal.record_id, revision: 1 },
+      },
+    };
+    await writeJsonl(pubEventsPath, [validEvent]);
+    await writeJson(pubMetaPath, {
+      schema_version: "publication-events-meta/1",
+      cursor: 1,
+      count: 1,
+      updated_at: now.toISOString(),
+    });
+  }
+
+  // 5) Retired deduplication_version candidates:
+  //    - 1 unreferenced retired candidate (must be pruned)
+  //    - 1 retired candidate referenced by an outcome (must be retained along with its signal!)
+  const sampleCandidate = candidateRecords[0];
+  const retiredProducer = producer("event-linker", "0.3.1", {
+    deduplication_version: "dedup-retired-0.1",
+  });
+  const deadRetiredCandidate = {
+    ...structuredClone(sampleCandidate),
+    record_id: "cand_retired_dead_1",
+    revision: 1,
+    supersedes: null,
+    producer: retiredProducer,
+    data: {
+      ...structuredClone(sampleCandidate.data),
+      evidence: [],
+    },
+  };
+  const outcomeRefRetiredCandidate = {
+    ...structuredClone(sampleCandidate),
+    record_id: "cand_retired_outcome_ref",
+    revision: 1,
+    supersedes: null,
+    producer: retiredProducer,
+    data: {
+      ...structuredClone(sampleCandidate.data),
+      evidence: [
+        {
+          signal_ref: { record_id: outcomeRefRetiredSignal.record_id, revision: 1 },
+          role: "supporting",
+        },
+      ],
+    },
+  };
+  // Link an existing outcome revision to outcomeRefRetiredCandidate (or add a historical rejected outcome referencing it)
+  const extraOutcome = createRecord({
+    recordType: "reset_outcome",
+    naturalKey: "legacy-retired-outcome-check",
+    createdAt: "2026-07-10T00:00:00.000Z",
+    producer: outcomeRecords[0].producer,
+    data: {
+      ...structuredClone(outcomeRecords[0].data),
+      status: "rejected",
+      event_identity: "evt_legacy_retired_check",
+      occurred_time_range: null,
+      known_at: "2026-07-10T00:00:00.000Z",
+      replay_available_at: null,
+      candidate_refs: [{ record_id: outcomeRefRetiredCandidate.record_id, revision: 1 }],
+    },
+  });
+
+  // Write canonical/*.jsonl
+  await writeJsonl(path.join(legacyDir, "canonical", "raw_observation.jsonl"), [
+    ...rawRecords,
+    ...healthObs,
+  ]);
+  await writeJsonl(path.join(legacyDir, "canonical", "normalized_signal.jsonl"), [
+    ...signalRecords,
+    ...deadRetiredSignals,
+    pubRefRetiredSignal,
+    pubOnlyRetiredSignal,
+    outcomeRefRetiredSignal,
+  ]);
+  await writeJsonl(path.join(legacyDir, "canonical", "event_candidate.jsonl"), [
+    ...candidateRecords,
+    deadRetiredCandidate,
+    outcomeRefRetiredCandidate,
+  ]);
+  await writeJsonl(path.join(legacyDir, "canonical", "reset_outcome.jsonl"), [
+    ...outcomeRecords,
+    extraOutcome,
+  ]);
+  await writeJsonl(path.join(legacyDir, "canonical", "audit", "coverage_assertion.jsonl"), [
+    ...coverageRecords,
+    extraCoverage,
+  ]);
+
+  // 6) Large legacy impact_episode.jsonl (must be ignored!)
+  await fs.writeFile(
+    path.join(legacyDir, "canonical", "impact_episode.jsonl"),
+    `${JSON.stringify({ record_type: "impact_episode", pad: "z".repeat(8192) })}\n`.repeat(10),
+    "utf8",
+  );
+
+  // 7) Multi-generation state/normalization.json + state/corrupt-tails/
+  const versionKey = normalizationVersionKey(seedConfig);
+  const processedCurrent = Object.fromEntries(
+    [...rawRecords, ...healthObs].map((r) => [`${r.record_id}@${r.revision}`, true]),
+  );
+  const sigsCurrent = Object.fromEntries(
+    rawRecords.map((r) => [`${r.record_id}@${r.revision}`, "resolved"]),
+  );
+  await writeJson(path.join(legacyDir, "state", "normalization.json"), {
+    versions: {
+      "old-gen-1": { processed: processedCurrent, context_signatures: sigsCurrent },
+      "old-gen-2": { processed: processedCurrent, context_signatures: sigsCurrent },
+      [versionKey]: {
+        processed: processedCurrent,
+        context_signatures: sigsCurrent,
+        updated_at: now.toISOString(),
+      },
+    },
+  });
+  await writeJson(path.join(legacyDir, "state", "corrupt-tails", "old-tail.json"), {
+    corrupt: true,
+  });
+  await writeJson(path.join(legacyDir, "delivery", "web-push-subscriptions.json"), {
+    subscriptions: [],
+  });
+
+  return {
+    workDir,
+    legacyDir,
+    now,
+    seedConfig,
+    expectedCounts: {
+      raw: rawRecords.length,
+      health: healthObs.length,
+      currentSignals: signalRecords.length,
+      deadSignals: deadRetiredSignals.length,
+      retainedSignals: signalRecords.length + 3,
+      currentCandidates: candidateRecords.length,
+      retainedCandidates: candidateRecords.length + 1,
+      outcomes: outcomeRecords.length + 1,
+      coverage: coverageRecords.length + 1,
+      activeModelHash: activeModel.artifact_hash,
+      activeModelContractHash: activeModel.model_contract_hash,
+    },
+    specialIds: {
+      pubRefRetiredSignal: pubRefRetiredSignal.record_id,
+      pubOnlyRetiredSignal: pubOnlyRetiredSignal.record_id,
+      outcomeRefRetiredSignal: outcomeRefRetiredSignal.record_id,
+      outcomeRefRetiredCandidate: outcomeRefRetiredCandidate.record_id,
+      innerSnapshotName,
+      outerCoverageName,
+      healthBlobName,
+      orphanBlobName,
+    },
+  };
+}
+
+test("migrate-v2 slims v0.8.0 JSONL into SQLite read-only, preserves referential integrity and model contract, and emits zero duplicate notifications", async (t) => {
+  const fixture = await buildRealisticLegacyV2Dir(t);
+  const targetDir = path.join(fixture.workDir, "migrated-sqlite");
+  const targetConfig = await loadConfig({
+    overrides: {
+      runtime: {
+        data_dir: targetDir,
+        publication: { enabled: true },
+        provisional_bootstrap: { enabled: true, minimum_outcomes: 3 },
+      },
+      model: { outcome_coverage_providers: ["demo"] },
+    },
+  });
+
+  const sourceBefore = await snapshotDirHashes(fixture.legacyDir);
+
+  const report = await migrateV2ToSqlite({
+    sourceDir: fixture.legacyDir,
+    targetDir,
+    config: targetConfig,
+    now: fixture.now,
+    logger: { info() {}, warn() {}, error() {} },
+  });
+
+  // 1. Source directory strictly untouched
+  const sourceAfter = await snapshotDirHashes(fixture.legacyDir);
+  assert.deepEqual(sourceAfter, sourceBefore, "migrate-v2 must never mutate sourceDir");
+
+  // 2. Slimming and exact retention counts
+  assert.equal(report.schema_version, "migration-v2-to-sqlite-report/1");
+  assert.equal(report.canonical.raw_observation.dropped_health, fixture.expectedCounts.health);
+  assert.equal(report.canonical.raw_observation.migrated, fixture.expectedCounts.raw);
+  assert.equal(report.canonical.normalized_signal.dropped_obsolete, fixture.expectedCounts.deadSignals);
+  assert.equal(report.canonical.normalized_signal.migrated, fixture.expectedCounts.retainedSignals);
+  assert.equal(report.canonical.event_candidate.dropped_obsolete, 1);
+  assert.equal(report.canonical.event_candidate.migrated, fixture.expectedCounts.retainedCandidates);
+  assert.equal(report.canonical.reset_outcome.migrated, fixture.expectedCounts.outcomes);
+  assert.equal(report.canonical.coverage_assertion.migrated, fixture.expectedCounts.coverage);
+  assert.ok(report.ignored_impact_episode_bytes > 50_000);
+  assert.ok(report.ignored_normalization_state_bytes > 0);
+  assert.ok(report.blobs_skipped_orphans >= 2, "Health blob and orphan archive blob must be skipped");
+  assert.equal(report.offline_projection.status, "completed");
+  assert.ok(report.offline_projection.prediction_id);
+  assert.equal(report.offline_projection.forecast_status, "fresh");
+  assert.equal(report.offline_projection.notifications_emitted, 0);
+
+  // 3. Target directory structure: canonical.sqlite present, NO JSONL / normalization.json / corrupt-tails
+  const canonicalEntries = await fs.readdir(path.join(targetDir, "canonical"));
+  assert.ok(canonicalEntries.includes("canonical.sqlite"));
+  assert.ok(!canonicalEntries.some((name) => name.endsWith(".jsonl")));
+  await assert.rejects(() => fs.stat(path.join(targetDir, "state", "normalization.json")), { code: "ENOENT" });
+  await assert.rejects(() => fs.stat(path.join(targetDir, "state", "corrupt-tails")), { code: "ENOENT" });
+  assert.ok(await fs.stat(path.join(targetDir, "delivery", "web-push-subscriptions.json")));
+
+  // 4. Transitive blobs preserved with exact filenames; orphan/health blobs omitted
+  assert.ok(
+    await fs.stat(
+      path.join(targetDir, "canonical", "blobs", "coverage-evidence", fixture.specialIds.outerCoverageName),
+    ),
+  );
+  assert.ok(
+    await fs.stat(
+      path.join(targetDir, "canonical", "blobs", "historical-archive", fixture.specialIds.innerSnapshotName),
+    ),
+  );
+  await assert.rejects(
+    () =>
+      fs.stat(
+        path.join(targetDir, "canonical", "blobs", "rsshub-health", fixture.specialIds.healthBlobName),
+      ),
+    { code: "ENOENT" },
+  );
+  await assert.rejects(
+    () =>
+      fs.stat(
+        path.join(targetDir, "canonical", "blobs", "historical-archive", fixture.specialIds.orphanBlobName),
+      ),
+    { code: "ENOENT" },
+  );
+
+  // 5. Referential integrity in target SQLite + active model compatibility
+  const store = await new SqliteStore(targetDir).init();
+  t.after(() => store.close());
+  assert.equal(store.quickCheck().ok, true);
+
+  const migratedSignals = await store.all("normalized_signal", { latestOnly: false });
+  const signalIds = new Set(migratedSignals.map((s) => s.record_id));
+  assert.ok(signalIds.has(fixture.specialIds.pubRefRetiredSignal));
+  assert.ok(signalIds.has(fixture.specialIds.pubOnlyRetiredSignal));
+  assert.ok(signalIds.has(fixture.specialIds.outcomeRefRetiredSignal));
+  assert.ok(!signalIds.has("sig_retired_dead_1"));
+
+  const migratedCandidates = await store.all("event_candidate", { latestOnly: false });
+  const candidateIds = new Set(migratedCandidates.map((c) => c.record_id));
+  assert.ok(candidateIds.has(fixture.specialIds.outcomeRefRetiredCandidate));
+  assert.ok(!candidateIds.has("cand_retired_dead_1"));
+
+  const activeModel = await store.readActiveModel();
+  assert.equal(activeModel.artifact_hash, fixture.expectedCounts.activeModelHash);
+  assert.equal(activeModel.model_contract_hash, modelContractHash(targetConfig));
+
+  // 6. Normalization cursors pre-warmed -> next live collector round (process: true)
+  //    normalizes 0 historical observations and emits 0 duplicate notifications!
+  const nextTick = await collectAndProject(store, targetConfig, {
+    now: addHours(fixture.now, 1 / 6),
+    collect: false,
+    process: true,
+    projectNotifications: true,
+    s3Sync: false,
+    logger: { info() {}, warn() {}, error() {} },
+  });
+  assert.equal(nextTick.status, "completed");
+  assert.equal(nextTick.processing.normalized.normalized, 0);
+  assert.equal(nextTick.notifications.events.length, 0);
+
+  // 7. CLI migrate-v2 command works end-to-end without ExperimentalWarning on stderr
+  const cliTargetDir = path.join(fixture.workDir, "cli-migrated");
+  const cliConfigFile = path.join(fixture.workDir, "cli-config.json");
+  await writeJson(cliConfigFile, {
+    runtime: {
+      publication: { enabled: true },
+      provisional_bootstrap: { enabled: true, minimum_outcomes: 3 },
+    },
+    model: { outcome_coverage_providers: ["demo"] },
+  });
+  const { stdout, stderr } = await execFileAsync(
+    "node",
+    [
+      "--disable-warning=ExperimentalWarning",
+      CLI_PATH,
+      "migrate-v2",
+      "--source",
+      fixture.legacyDir,
+      "--target",
+      cliTargetDir,
+      "--now",
+      fixture.now.toISOString(),
+    ],
+    {
+      cwd: projectRoot,
+      env: { ...process.env, RESET_CONFIG: cliConfigFile },
+    },
+  );
+  assert.equal(stderr.includes("ExperimentalWarning"), false);
+  const cliReport = JSON.parse(stdout);
+  assert.equal(cliReport.canonical.raw_observation.migrated, fixture.expectedCounts.raw);
+  assert.equal(cliReport.offline_projection.notifications_emitted, 0);
+});
+
+test("migrate-v2 fails closed on invalid paths, existing target DB, corrupt JSONL, and missing required coverage blobs", async (t) => {
+  const workDir = await fs.mkdtemp(path.join(os.tmpdir(), "reset-v2-fail-"));
+  t.after(() => fs.rm(workDir, { recursive: true, force: true }));
+  const config = await loadConfig({ overrides: { runtime: { data_dir: workDir } } });
+
+  // Same source & target
+  await assert.rejects(
+    () => migrateV2ToSqlite({ sourceDir: workDir, targetDir: workDir, config }),
+    /must differ/,
+  );
+
+  // Missing source
+  await assert.rejects(
+    () =>
+      migrateV2ToSqlite({
+        sourceDir: path.join(workDir, "missing"),
+        targetDir: path.join(workDir, "out1"),
+        config,
+      }),
+    /does not exist/,
+  );
+
+  // Corrupt mid-file JSONL line
+  const corruptSrc = path.join(workDir, "corrupt-src");
+  await fs.mkdir(path.join(corruptSrc, "canonical"), { recursive: true });
+  await fs.writeFile(
+    path.join(corruptSrc, "canonical", "raw_observation.jsonl"),
+    '{"broken": true\n{"ok": true}\n',
+    "utf8",
+  );
+  await assert.rejects(
+    () =>
+      migrateV2ToSqlite({
+        sourceDir: corruptSrc,
+        targetDir: path.join(workDir, "out-corrupt"),
+        config,
+      }),
+    /invalid JSON in complete line/,
+  );
+
+  // Missing required active negative_label_eligible coverage blob
+  const missingBlobSrc = path.join(workDir, "missing-blob-src");
+  await writeJsonl(
+    path.join(missingBlobSrc, "canonical", "audit", "coverage_assertion.jsonl"),
+    [
+      {
+        assertion_id: "cov_missing_blob",
+        revision: 1,
+        supersedes: null,
+        created_at: "2026-07-20T00:00:00.000Z",
+        adequacy: "negative_label_eligible",
+        revoked: false,
+        evidence_ref: `blob://coverage-evidence/${"a".repeat(64)}.json`,
+      },
+    ],
+  );
+  await assert.rejects(
+    () =>
+      migrateV2ToSqlite({
+        sourceDir: missingBlobSrc,
+        targetDir: path.join(workDir, "out-missing-blob"),
+        config,
+      }),
+    /Required coverage evidence blob\(s\) missing/,
+  );
+
+  // Existing target canonical.sqlite rejected
+  const validSrc = path.join(workDir, "valid-src");
+  await fs.mkdir(path.join(validSrc, "canonical"), { recursive: true });
+  const existingTarget = path.join(workDir, "existing-target");
+  const existingStore = await new SqliteStore(existingTarget).init();
+  existingStore.close();
+  await assert.rejects(
+    () => migrateV2ToSqlite({ sourceDir: validSrc, targetDir: existingTarget, config }),
+    /already contains canonical\/canonical\.sqlite/,
+  );
+});

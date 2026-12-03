@@ -71,6 +71,10 @@ uses `direct_source_publication` only after the X oEmbed response confirms the
 configured author and source ID and the X snowflake independently agrees with the
 publication timestamp. Unattested imports use their real fetch time.
 
+Provider health probes are not stored as canonical `raw_observation` records. Live
+adapter health diagnostics (`ok`, `delay_seconds`, `error`, `observed_at`) are
+persisted in each adapter's mutable `<provider>-provider.json` state file instead.
+
 ### `normalized_signal`
 
 A structured claim extracted from one or more observations. It carries the subject,
@@ -79,21 +83,6 @@ source role, evidence root, independence group, extraction version, and extracti
 confidence. Codex experience claims may additionally carry structured `impact`;
 competitor release claims may carry `competitive_context`. These semantic fields
 remain separate from extraction confidence and forecast probability.
-
-### `impact_episode`
-
-An append-only projection of related Codex experience issue and recovery signals.
-Each revision binds a versioned impact-tracking policy together with the active
-taxonomy, extractor semantic contract, and deduplication version in its producer
-configuration hash. It records its stable topic key, half-open episode interval,
-exact signal/evidence references, current lifecycle and impact summary, and a
-bounded freshness-decayed pressure. Independent evidence roots contribute at most
-once; quotes, reposts, and derivative summaries cannot amplify the episode.
-
-The pressure describes observed issue impact and persistence. It is not extraction
-confidence, epistemic uncertainty, data quality, or reset probability. A later
-follow-up appends a superseding episode revision rather than mutating the prior
-state, so every historical view remains reproducible at its own cutoff.
 
 ### `event_candidate`
 
@@ -122,26 +111,22 @@ not from the day on which the collector happened to observe it. A later completi
 statement revises or supersedes the same outcome instead of creating a second
 event.
 
-### v2 directory layout (`0.8.0`)
+### v2 directory layout (SQLite canonical store)
 
 ```text
 <data_dir>/
-├── canonical/                 # Plane 2 append-only fact store (tail self-healed on open)
-│   ├── raw_observation.jsonl
-│   ├── normalized_signal.jsonl
-│   ├── event_candidate.jsonl
-│   ├── impact_episode.jsonl
-│   ├── reset_outcome.jsonl
-│   ├── audit/
-│   │   └── coverage_assertion.jsonl
-│   └── blobs/<namespace>/<sha256>.json
-├── state/                     # Plane 2 mutable cursors & collector runtime
+├── canonical/                 # Plane 2 append-only SQLite fact store + content-addressed blobs
+│   ├── canonical.sqlite       # WAL-mode SQLite DB: canonical_records (4 types),
+│   │                          # audit_events (coverage_assertion), normalization_cursors, store_meta
+│   └── blobs/<namespace>/<sha256>.json   # Content-addressed immutable payload blobs
+├── state/                     # Plane 2 small mutable cursors & collector runtime
 │   ├── collector-runtime.json
 │   ├── <provider>-provider.json
-│   ├── normalization.json
 │   ├── reset-review.json
 │   ├── publication-projection.json
-│   └── corrupt-tails/         # Backups of power-loss truncated JSONL tails
+│   ├── s3-sync.json
+│   ├── historical-monitor-coverage-candidates.json
+│   └── corrupt-tails/         # Backups of power-loss truncated published/*.jsonl tails
 ├── models/                    # Plane 3 deployed portable models (hot-reloaded by Plane 2)
 │   ├── active-model.json
 │   └── artifacts/<sha256>.json
@@ -158,12 +143,34 @@ event.
     └── web-push.json
 ```
 
+`canonical/canonical.sqlite` persists the 4 canonical record types
+(`raw_observation`, `normalized_signal`, `event_candidate`, `reset_outcome`) with
+append-only revision enforcement, immutable `audit_events` (`coverage_assertion`),
+incremental `normalization_cursors` (replacing legacy `state/normalization.json`),
+and `store_meta` (processing watermark and cursor generation). Payload blobs under
+`canonical/blobs/<namespace>/<sha256>.json` are content-addressed by
+`sha256(stableStringify(payload))` so identical snapshots deduplicate automatically.
+
 Persisted `feature_snapshot.jsonl`, sidecar indexes, unbounded `prediction.jsonl`,
-`prediction_settlement.jsonl`, and `blobs/issued-evaluation/` are removed in v2.
-The latest `prediction` record is embedded directly inside `published/serving-snapshot.json`
+`prediction_settlement.jsonl`, `impact_episode.jsonl`, `state/normalization.json`,
+and `blobs/issued-evaluation/` are not written. The latest `prediction` record and
+projected `impact_episodes` are embedded directly inside `published/serving-snapshot.json`,
 with an inline `feature_summary` (`feature_vector_digest`, `slot_count`,
 `feature_count`, `config_hash`, `extractor_semantic_policy_hash`,
 `source_record_count`, `coverage_assertion_refs`).
+
+### Non-canonical `impact_episode` display projection
+
+`impact_episode` is a pure in-memory display projection computed deterministically
+at snapshot materialization time (`projectImpactEpisodes`) from current
+extractor-compatible `normalized_signal` and `raw_observation` records. It is not
+persisted to `canonical.sqlite` and does not enter model training features. Each
+projected episode binds the versioned impact-tracking policy, taxonomy, extractor
+semantic contract, and deduplication version, collapses independent evidence roots,
+and computes bounded freshness-decayed `current_pressure` and historical
+`peak_pressure` as of the projection timestamp. The pressure describes observed
+issue impact and persistence; it is not extraction confidence, epistemic
+uncertainty, data quality, or reset probability.
 
 ### `prediction`
 
@@ -198,7 +205,8 @@ a confirmed outcome.
 ## Non-canonical publication events
 
 `publication-event/1` is a delivery projection, not a canonical record type. It is
-stored append-only with `store.appendAudit("publication-event", event)` and follows
+stored append-only in `published/publication-events.jsonl` (consumed read-only by
+Plane 1) and follows
 `schemas/publication-event.schema.json`, not the canonical
 `reset-intel/0.2` envelope. It must never enter training, feature construction,
 outcome adjudication, settlement, or coverage calculations.

@@ -27,12 +27,6 @@
         },
         {
           "properties": {
-            "record_type": { "const": "impact_episode" },
-            "data": { "$ref": "#/$defs/impactEpisode" }
-          }
-        },
-        {
-          "properties": {
             "record_type": { "const": "reset_outcome" },
             "data": { "$ref": "#/$defs/resetOutcome" }
           }
@@ -206,7 +200,6 @@
             "raw_observation",
             "normalized_signal",
             "event_candidate",
-            "impact_episode",
             "reset_outcome",
             "prediction"
           ]
@@ -760,6 +753,7 @@
       }
     },
     "impactEpisode": {
+      "description": "In-memory projected impact episode surfaced in published/serving-snapshot.json (never persisted as a canonical record).",
       "type": "object",
       "additionalProperties": false,
       "required": [

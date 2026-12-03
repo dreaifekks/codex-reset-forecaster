@@ -192,6 +192,9 @@ if (
 ) {
   fail("schemas/reset-intel.schema.json is missing core definitions");
 }
+if (schema.$defs.envelope.properties?.record_type?.enum?.includes("impact_episode")) {
+  fail("schemas/reset-intel.schema.json must not include impact_episode as a canonical record type");
+}
 const providerSchema = readJson(providerSchemaPath);
 const publicationSchema = readJson(publicationSchemaPath);
 const trainingBundleSchema = readJson(trainingBundleSchemaPath);

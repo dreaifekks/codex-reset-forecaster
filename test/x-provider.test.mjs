@@ -11,7 +11,7 @@ import {
   coverageAssertions,
 } from "../src/pipeline/coverage.mjs";
 import { getProviderFreshness } from "../src/runtime/readiness.mjs";
-import { JsonlStore } from "../src/store/jsonl-store.mjs";
+import { SqliteStore } from "../src/store/sqlite-store.mjs";
 
 function json(payload) {
   return new Response(JSON.stringify(payload), {
@@ -23,7 +23,7 @@ function json(payload) {
 test("X provider paginates timelines, normalizes relations, persists cursors, and stays idempotent", async (t) => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "reset-x-provider-"));
   t.after(() => fs.rm(directory, { recursive: true, force: true }));
-  const store = await new JsonlStore(directory).init();
+  const store = await new SqliteStore(directory).init();
   const config = await loadConfig({ overrides: {
     runtime: { data_dir: directory },
     providers: { x: {
@@ -96,13 +96,14 @@ test("X provider paginates timelines, normalizes relations, persists cursors, an
   assert.deepEqual(await adequateCoverageIntervals(store, ["x"]), []);
   const second = await provider.collect(store);
   assert.equal(second.collected, 0);
-  assert.equal((await store.all("raw_observation")).length, 4);
+  assert.equal((await store.all("raw_observation")).length, 3);
+  assert.equal((await store.readState("x-provider")).last_health.ok, true);
 });
 
 test("incomplete confirmation pagination degrades health without advancing cursor or coverage", async (t) => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "reset-x-provider-incomplete-"));
   t.after(() => fs.rm(directory, { recursive: true, force: true }));
-  const store = await new JsonlStore(directory).init();
+  const store = await new SqliteStore(directory).init();
   const config = await loadConfig({ overrides: {
     runtime: { data_dir: directory },
     providers: { x: {
@@ -179,7 +180,7 @@ test("incomplete confirmation pagination degrades health without advancing curso
 test("confirmation coverage stops at poll start while exhaustion evidence uses fetch completion", async (t) => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "reset-x-provider-watermark-"));
   t.after(() => fs.rm(directory, { recursive: true, force: true }));
-  const store = await new JsonlStore(directory).init();
+  const store = await new SqliteStore(directory).init();
   const config = await loadConfig({ overrides: {
     runtime: { data_dir: directory },
     providers: { x: {
@@ -237,7 +238,7 @@ test("confirmation coverage stops at poll start while exhaustion evidence uses f
 test("context failures use a separate degraded clock without invalidating confirmation freshness", async (t) => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "reset-x-context-health-"));
   t.after(() => fs.rm(directory, { recursive: true, force: true }));
-  const store = await new JsonlStore(directory).init();
+  const store = await new SqliteStore(directory).init();
   const config = await loadConfig({ overrides: {
     runtime: { data_dir: directory },
     providers: { x: {
@@ -360,7 +361,7 @@ test("X_ENABLED with X_BEARER_TOKEN_FILE enables direct X collection without put
 test("a pinned independent outcome-exhaustiveness attestation can upgrade X coverage", async (t) => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "reset-x-attested-coverage-"));
   t.after(() => fs.rm(directory, { recursive: true, force: true }));
-  const store = await new JsonlStore(directory).init();
+  const store = await new SqliteStore(directory).init();
   const baseConfig = await loadConfig();
   const attestation = {
     attestation_version: "x-outcome-exhaustiveness-attestation/1",
@@ -435,7 +436,7 @@ test("a pinned independent outcome-exhaustiveness attestation can upgrade X cove
 test("an expired X outcome-exhaustiveness attestation fails closed to outcome-only", async (t) => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "reset-x-expired-attestation-"));
   t.after(() => fs.rm(directory, { recursive: true, force: true }));
-  const store = await new JsonlStore(directory).init();
+  const store = await new SqliteStore(directory).init();
   const baseConfig = await loadConfig();
   const attestation = {
     attestation_version: "x-outcome-exhaustiveness-attestation/1",

@@ -1,5 +1,5 @@
 import { loadConfig } from "./core/config.mjs";
-import { JsonlStore } from "./store/jsonl-store.mjs";
+import { SqliteStore } from "./store/sqlite-store.mjs";
 import { collectAndProject } from "./pipeline/collect-and-project.mjs";
 import { startScheduler } from "./runtime/scheduler.mjs";
 
@@ -14,24 +14,28 @@ function parseArgs(argv) {
 async function main() {
   const options = parseArgs(process.argv);
   const config = await loadConfig();
-  const store = new JsonlStore(config.runtime.data_dir);
+  const store = new SqliteStore(config.runtime.data_dir);
   await store.init();
 
   if (options.once) {
-    const result = await collectAndProject(store, config, {
-      collect: !options.noCollect,
-      process: true,
-      projectNotifications: true,
-      s3Sync: config.runtime?.s3_sync?.enabled === true,
-    });
-    console.log(JSON.stringify({
-      ok: true,
-      status: result.status,
-      prediction_id: result.forecast?.prediction?.record_id ?? null,
-      model_version: result.runtime_state?.last_model_version ?? null,
-      duration_ms: result.runtime_state?.last_run_duration_ms ?? null,
-      s3_sync: result.s3_sync ?? null,
-    }, null, 2));
+    try {
+      const result = await collectAndProject(store, config, {
+        collect: !options.noCollect,
+        process: true,
+        projectNotifications: true,
+        s3Sync: config.runtime?.s3_sync?.enabled === true,
+      });
+      console.log(JSON.stringify({
+        ok: true,
+        status: result.status,
+        prediction_id: result.forecast?.prediction?.record_id ?? null,
+        model_version: result.runtime_state?.last_model_version ?? null,
+        duration_ms: result.runtime_state?.last_run_duration_ms ?? null,
+        s3_sync: result.s3_sync ?? null,
+      }, null, 2));
+    } finally {
+      store.close();
+    }
     return;
   }
 
@@ -55,6 +59,7 @@ async function main() {
     console.log(`forecaster-collector received ${signal}, shutting down...`);
     scheduler.stop();
     await scheduler.waitForIdle().catch(() => {});
+    store.close();
     process.exit(0);
   }
 

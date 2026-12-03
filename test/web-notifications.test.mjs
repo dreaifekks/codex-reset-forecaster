@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { createPublicationLedger, PUBLICATION_EVENT_SCHEMA_VERSION } from "../src/notifications/ledger.mjs";
-import { JsonlStore } from "../src/store/jsonl-store.mjs";
+import { SqliteStore } from "../src/store/sqlite-store.mjs";
 import { createRequestHandler } from "../src/web/app.mjs";
 
 function publicationId(value) {
@@ -21,7 +21,7 @@ const POLICY = {
 test("notification API, Atom feeds, manifest, and Web Push routes share one ledger", async (t) => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "reset-notifications-web-"));
   t.after(() => fs.rm(directory, { recursive: true, force: true }));
-  const store = await new JsonlStore(directory).init();
+  const store = await new SqliteStore(directory).init();
   const ledger = createPublicationLedger(store);
   await ledger.append({
     schema_version: PUBLICATION_EVENT_SCHEMA_VERSION,

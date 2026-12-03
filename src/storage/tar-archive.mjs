@@ -466,8 +466,37 @@ export function createTarGzPacker({
     }
   }
 
+  async function addSingleFile(fullPath, archivePath) {
+    if (finished) {
+      throw new Error("Tar packer has already finished");
+    }
+    const safeArchivePath = sanitizeArchiveEntryPath(archivePath);
+    if (!safeArchivePath) {
+      throw new Error(`Invalid tar archive file path: ${archivePath}`);
+    }
+    const stats = await fs.stat(fullPath).catch((error) => {
+      if (error.code === "ENOENT") return null;
+      throw error;
+    });
+    if (!stats || !stats.isFile()) {
+      return { files: 0, uncompressedBytes: 0 };
+    }
+    const parentDir = path.posix.dirname(safeArchivePath);
+    if (parentDir && parentDir !== ".") {
+      await emitPrefixDirs(parentDir, Math.floor(stats.mtimeMs / 1000));
+    }
+    const startFiles = files;
+    const startBytes = uncompressedBytes;
+    await addFile(fullPath, safeArchivePath);
+    return {
+      files: files - startFiles,
+      uncompressedBytes: uncompressedBytes - startBytes,
+    };
+  }
+
   return {
     addDirectory,
+    addFile: addSingleFile,
     finish,
     abort,
     get stats() {

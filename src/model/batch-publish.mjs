@@ -7,7 +7,7 @@ import {
   NOTIFICATION_THRESHOLD_CALIBRATION_VERSION,
   UI_NOTIFICATION_HORIZON_HOURS,
 } from "../core/calibration-contract.mjs";
-import { JsonlStore } from "../store/jsonl-store.mjs";
+import { SqliteStore } from "../store/sqlite-store.mjs";
 import { FEATURE_NAMES, buildInMemoryForecastFeatures } from "./features.mjs";
 import { evaluationContractHash, modelContractHash } from "./contract.mjs";
 import { assessEvaluationSampleGate } from "./evaluation.mjs";
@@ -689,18 +689,6 @@ export async function publishModelBundle(store, config, {
   };
 }
 
-async function copyIfExists(src, dst) {
-  try {
-    await fs.mkdir(path.dirname(dst), { recursive: true });
-    await fs.copyFile(src, dst);
-    await fs.chmod(dst, 0o644);
-    return true;
-  } catch (error) {
-    if (error.code === "ENOENT") return false;
-    throw error;
-  }
-}
-
 async function copyDirRecursiveIfExists(src, dst) {
   let entries;
   try {
@@ -739,15 +727,13 @@ export async function reprocessCanonical(store, config, {
   if (apply) {
     const beforeCounts = {
       signals: (await store.all("normalized_signal", { latestOnly: false })).length,
-      impact_episodes: (await store.all("impact_episode", { latestOnly: false })).length,
       event_candidates: (await store.all("event_candidate", { latestOnly: false })).length,
       outcomes: (await store.all("reset_outcome", { latestOnly: false })).length,
     };
-    await store.writeState("normalization", { versions: {} });
+    await store.clearNormalizationCursors();
     const processing = await processRecords(store, config, { now: reprocessAt });
     const afterCounts = {
       signals: (await store.all("normalized_signal", { latestOnly: false })).length,
-      impact_episodes: (await store.all("impact_episode", { latestOnly: false })).length,
       event_candidates: (await store.all("event_candidate", { latestOnly: false })).length,
       outcomes: (await store.all("reset_outcome", { latestOnly: false })).length,
     };
@@ -757,48 +743,37 @@ export async function reprocessCanonical(store, config, {
       reprocessed_at: reprocessAt.toISOString(),
       revisions_appended: {
         normalized_signal: afterCounts.signals - beforeCounts.signals,
-        impact_episode: afterCounts.impact_episodes - beforeCounts.impact_episodes,
         event_candidate: afterCounts.event_candidates - beforeCounts.event_candidates,
         reset_outcome: afterCounts.outcomes - beforeCounts.outcomes,
       },
       processing_summary: {
         normalized: processing.normalized?.normalized ?? 0,
-        outcomes_appended: processing.outcomes?.created ?? processing.outcomes?.appended ?? 0,
+        outcomes_appended: processing.outcomes?.adjudicated ?? 0,
       },
     };
   }
 
   // Dry-run shadow replay in an isolated temp directory (real store is strictly read-only)
   const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), "reset-reprocess-"));
+  let shadowStore = null;
   try {
-    const shadowStore = new JsonlStore(tempRoot);
-    const canonicalTypes = [
-      "raw_observation",
-      "normalized_signal",
-      "impact_episode",
-      "event_candidate",
-      "reset_outcome",
-    ];
-    for (const type of canonicalTypes) {
-      await copyIfExists(store.recordPath(type), shadowStore.recordPath(type));
+    shadowStore = new SqliteStore(tempRoot);
+    await fs.mkdir(shadowStore.canonicalDir, { recursive: true });
+    if (typeof store.backupTo === "function") {
+      await store.backupTo(shadowStore.dbPath);
     }
-    await copyIfExists(
-      store.auditPath("coverage_assertion"),
-      shadowStore.auditPath("coverage_assertion"),
-    );
     await copyDirRecursiveIfExists(store.blobsDir, shadowStore.blobsDir);
     await shadowStore.init();
+    await shadowStore.clearNormalizationCursors();
 
     const beforeCounts = {
       signals: (await shadowStore.all("normalized_signal", { latestOnly: false })).length,
-      impact_episodes: (await shadowStore.all("impact_episode", { latestOnly: false })).length,
       event_candidates: (await shadowStore.all("event_candidate", { latestOnly: false })).length,
       outcomes: (await shadowStore.all("reset_outcome", { latestOnly: false })).length,
     };
     const processing = await processRecords(shadowStore, config, { now: reprocessAt });
     const afterCounts = {
       signals: (await shadowStore.all("normalized_signal", { latestOnly: false })).length,
-      impact_episodes: (await shadowStore.all("impact_episode", { latestOnly: false })).length,
       event_candidates: (await shadowStore.all("event_candidate", { latestOnly: false })).length,
       outcomes: (await shadowStore.all("reset_outcome", { latestOnly: false })).length,
     };
@@ -808,7 +783,6 @@ export async function reprocessCanonical(store, config, {
       reprocessed_at: reprocessAt.toISOString(),
       would_append_revisions: {
         normalized_signal: afterCounts.signals - beforeCounts.signals,
-        impact_episode: afterCounts.impact_episodes - beforeCounts.impact_episodes,
         event_candidate: afterCounts.event_candidates - beforeCounts.event_candidates,
         reset_outcome: afterCounts.outcomes - beforeCounts.outcomes,
       },
@@ -817,6 +791,7 @@ export async function reprocessCanonical(store, config, {
       },
     };
   } finally {
+    shadowStore?.close();
     await fs.rm(tempRoot, { recursive: true, force: true });
   }
 }

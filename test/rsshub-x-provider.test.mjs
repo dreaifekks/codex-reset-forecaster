@@ -11,7 +11,7 @@ import {
   RSSHUB_X_REPLY_CONTEXT_PROVIDER_NAME,
   rsshubXFeedUrl,
 } from "../src/providers/rsshub-x-provider.mjs";
-import { JsonlStore } from "../src/store/jsonl-store.mjs";
+import { SqliteStore } from "../src/store/sqlite-store.mjs";
 import { loadConfig } from "../src/core/config.mjs";
 import { processRecords } from "../src/pipeline/run.mjs";
 import { latestSignalsAsOf } from "../src/model/as-of.mjs";
@@ -108,7 +108,7 @@ function conversationResponse(payload, headers = {}) {
 async function temporaryStore(t, prefix) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
   t.after(() => fs.rm(directory, { recursive: true, force: true }));
-  return await new JsonlStore(directory).init();
+  return await new SqliteStore(directory).init();
 }
 
 function providerConfig(overrides = {}) {
@@ -707,17 +707,18 @@ test("RSSHub collection quarantines one ambiguous relation without promoting it 
   assert.match(quarantine.source_text, /^Re @theo They shipped it one day early/);
   assert.doesNotMatch(quarantine.source_text, /See what needs you next/);
   assert.ok(quarantined.data.content.raw_payload_ref);
-  const healthObservation = (await store.all("raw_observation"))
-    .find((record) =>
+  assert.equal(
+    (await store.all("raw_observation")).some((record) =>
       record.data.content.media_type ===
         "application/vnd.reset-provider-health+json"
-    );
-  assert.equal(
-    JSON.parse(healthObservation.data.content.text).quarantined_item_count,
-    1,
+    ),
+    false,
+    "provider health probes must not be persisted into canonical raw_observation",
   );
 
   const state = await store.readState("rsshub-x-timeline-provider");
+  assert.equal(state.last_health.ok, true);
+  assert.equal(state.last_health.quarantined_item_count, 1);
   assert.equal(state.last_error, null);
   assert.equal(state.context_status, "fresh");
   assert.equal(state.current_quarantined_item_count, 1);
@@ -985,12 +986,9 @@ test("RSSHub provider treats an HTTP 200 empty timeline as unhealthy and records
   assert.equal(state.last_failure_at, "2026-07-28T06:00:00.000Z");
   assert.equal(state.context_status, "error");
   assert.match(state.last_error, /too few items/);
-  const [health] = await store.all("raw_observation");
-  assert.equal(
-    health.data.content.media_type,
-    "application/vnd.reset-provider-health+json",
-  );
-  assert.equal(JSON.parse(health.data.content.text).ok, false);
+  assert.equal(state.last_health.ok, false);
+  assert.equal(state.last_health.observed_at, "2026-07-28T06:00:00.000Z");
+  assert.deepEqual(await store.all("raw_observation"), []);
 });
 
 test("RSSHub exact authority text respects first-seen cutoffs and only completion can settle an outcome", async (t) => {

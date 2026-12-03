@@ -6,8 +6,13 @@ import {
   UI_NOTIFICATION_HORIZON_HOURS,
 } from "../core/calibration-contract.mjs";
 import { sha256, stableStringify } from "../core/hash.mjs";
-import { immutableModelPayload, JsonlStore } from "../store/jsonl-store.mjs";
+import { primaryEvidenceAllowed } from "../core/sources.mjs";
+import { immutableModelPayload, SqliteStore } from "../store/sqlite-store.mjs";
 import { DeliveryStore } from "../store/delivery-store.mjs";
+import {
+  computeObservationContextSignatures,
+  normalizationVersionKey,
+} from "../pipeline/extract.mjs";
 import {
   assertPortableModel,
   buildPortableRidgeModel,
@@ -41,7 +46,6 @@ const CANONICAL_FILES = [
   "raw_observation",
   "normalized_signal",
   "event_candidate",
-  "impact_episode",
   "reset_outcome",
 ];
 const IGNORED_BLOB_NAMESPACES = new Set([
@@ -49,11 +53,11 @@ const IGNORED_BLOB_NAMESPACES = new Set([
   "walk-forward-evaluation",
 ]);
 const KEEP_EXACT_STATES = new Set([
-  "normalization.json",
   "reset-review.json",
   "publication-projection.json",
   "historical-monitor-coverage-candidates.json",
 ]);
+const PROVIDER_HEALTH_MEDIA_TYPE = "application/vnd.reset-provider-health+json";
 
 async function isDirectory(dirPath) {
   try {
@@ -662,11 +666,12 @@ export async function migrateV1ToV2({
 
   const sourceBytes = await directorySizeBytes(absSource);
 
-  const targetStore = new JsonlStore(absTarget);
+  const targetStore = new SqliteStore(absTarget);
   await targetStore.init();
   const deliveryStore = new DeliveryStore(absTarget);
   await deliveryStore.init();
 
+  try {
   const report = {
     schema_version: "migration-v1-to-v2-report/1",
     migrated_at: nowIso,
@@ -680,6 +685,7 @@ export async function migrateV1ToV2({
     missing_blobs: [],
     provider_states_copied: [],
     other_states_copied: [],
+    normalization_cursors_seeded: 0,
     active_model: null,
     skipped_models: [],
     evaluation_summary_migrated: false,
@@ -710,38 +716,70 @@ export async function migrateV1ToV2({
     for (const rel of refs) enqueueBlobRef(rel, required);
   }
 
-  // 1. Copy canonical fact JSONL files from <source>/records/<type>.jsonl
+  // 1. Load canonical fact JSONL files into canonical/canonical.sqlite (dropping health probes & impact_episode)
   let totalCanonicalRecords = 0;
+  let migratedObservations = [];
   for (const type of CANONICAL_FILES) {
     const srcPath = await resolveCanonicalRecordPath(absSource, type);
     const parsed = await readCompleteJsonlLines(srcPath);
-    if (parsed.rawLines.length > 0) {
-      await writeTextAtomic(
-        targetStore.recordPath(type),
-        `${parsed.rawLines.join("\n")}\n`,
-      );
-      for (const rec of parsed.records) enqueueBlobsFromValue(rec, false);
+    let droppedHealth = 0;
+    const records = type === "raw_observation"
+      ? parsed.records.filter((rec) => {
+          if (rec?.data?.content?.media_type === PROVIDER_HEALTH_MEDIA_TYPE) {
+            droppedHealth += 1;
+            return false;
+          }
+          return true;
+        })
+      : parsed.records;
+    if (records.length > 0) {
+      await targetStore.appendMany(records);
+      for (const rec of records) enqueueBlobsFromValue(rec, false);
     }
-    totalCanonicalRecords += parsed.records.length;
+    if (type === "raw_observation") migratedObservations = records;
+    totalCanonicalRecords += records.length;
     report.canonical[type] = {
-      records: parsed.records.length,
+      records: records.length,
+      ...(type === "raw_observation" ? { dropped_health: droppedHealth } : {}),
       dropped_trailing_bytes: parsed.droppedTrailingBytes,
     };
   }
 
-  // 2. Copy canonical/audit/coverage_assertion.jsonl + enqueue required coverage blobs
+  // Seed SQLite normalization_cursors so retained historical observations do not
+  // re-run extraction or overwrite available_at on the first post-migration tick.
+  if (migratedObservations.length > 0 && config?.extractor) {
+    const versionKey = normalizationVersionKey(config);
+    const contextSignatures = computeObservationContextSignatures(
+      migratedObservations,
+      config,
+    );
+    const cursorEntries = migratedObservations
+      .filter((observation) => primaryEvidenceAllowed(observation, config))
+      .map((observation) => ({
+        record_id: observation.record_id,
+        revision: observation.revision,
+        context_signature:
+          contextSignatures.get(`${observation.record_id}@${observation.revision}`) ??
+          null,
+      }));
+    if (cursorEntries.length > 0) {
+      report.normalization_cursors_seeded =
+        await targetStore.upsertNormalizationCursors(
+          versionKey,
+          cursorEntries,
+          nowIso,
+        );
+    }
+  }
+
+  // 2. Load coverage_assertion.jsonl into SQLite audit_events + enqueue required coverage blobs
   const covSrc = await resolveAuditPath(absSource, "coverage_assertion.jsonl");
   const covParsed = await readCompleteJsonlLines(covSrc);
-  if (covParsed.rawLines.length > 0) {
-    await writeTextAtomic(
-      targetStore.auditPath("coverage_assertion"),
-      `${covParsed.rawLines.join("\n")}\n`,
-    );
-    for (const rec of covParsed.records) {
-      const isActiveNegativeCoverage =
-        rec?.adequacy === "negative_label_eligible" && rec?.revoked !== true;
-      enqueueBlobsFromValue(rec, isActiveNegativeCoverage);
-    }
+  for (const rec of covParsed.records) {
+    await targetStore.appendAudit("coverage_assertion", rec);
+    const isActiveNegativeCoverage =
+      rec?.adequacy === "negative_label_eligible" && rec?.revoked !== true;
+    enqueueBlobsFromValue(rec, isActiveNegativeCoverage);
   }
   report.canonical.coverage_assertion = {
     records: covParsed.records.length,
@@ -1101,6 +1139,10 @@ export async function migrateV1ToV2({
     forecast_status: projection.snapshot?.readiness?.current_forecast?.status ?? null,
   };
 
+  targetStore.close();
   report.target_bytes = await directorySizeBytes(absTarget);
   return report;
+  } finally {
+    targetStore.close();
+  }
 }

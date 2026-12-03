@@ -3,7 +3,6 @@ import { hashLabel } from "../core/hash.mjs";
 import {
   appendRawObservationRevision,
   canonicalXStatusUrl,
-  rawObservationFromItem,
   timestampFromXSnowflake,
   xStatusIdentity,
 } from "./raw.mjs";
@@ -205,28 +204,6 @@ export class XSearchGatewayProvider {
     };
   }
 
-  healthObservation({ ok, at, delaySeconds, error = null }) {
-    return rawObservationFromItem({
-      provider_item_id: `health-${at.toISOString()}-${ok ? "ok" : "error"}`,
-      canonical_url: null,
-      published_at: null,
-      author: {},
-      native_relations: [],
-      content: {
-        media_type: "application/vnd.reset-provider-health+json",
-        text: JSON.stringify({ ok, delay_seconds: delaySeconds, error }),
-        language: null,
-      },
-    }, {
-      providerName: this.providerName,
-      providerVersion: PROVIDER_VERSION,
-      config: this.config,
-      firstSeenAt: at,
-      fetchedAt: at,
-      rawPayloadRef: null,
-    });
-  }
-
   async collect(store) {
     const startedAt = this.now();
     const stateKey = "x-search-gateway-provider";
@@ -358,14 +335,9 @@ export class XSearchGatewayProvider {
       const partialError = queryErrors.length > 0
         ? `${queryErrors.length} gateway query(s) failed`
         : null;
-      await store.append(this.healthObservation({
-        ok: queryErrors.length === 0,
-        at: fetchedAt,
-        delaySeconds,
-        error: partialError,
-      }));
       await store.writeState(stateKey, {
         ...previousState,
+        provider: this.providerName,
         upstream_provider: this.upstreamProvider,
         provider_config_hash: providerConfigHash,
         last_success_at:
@@ -379,6 +351,12 @@ export class XSearchGatewayProvider {
             : null,
         last_failure_at: queryErrors.length > 0 ? fetchedAt.toISOString() : null,
         last_error: partialError,
+        last_health: {
+          ok: queryErrors.length === 0,
+          delay_seconds: delaySeconds,
+          error: partialError,
+          observed_at: fetchedAt.toISOString(),
+        },
         query_errors: queryErrors,
         quota_exhausted_at:
           skippedQueries.length > 0 ? fetchedAt.toISOString() : null,
@@ -412,22 +390,20 @@ export class XSearchGatewayProvider {
       };
     } catch (error) {
       const failedAt = this.now();
-      try {
-        await store.append(this.healthObservation({
-          ok: false,
-          at: failedAt,
-          delaySeconds: Math.max(0, Math.round((failedAt - startedAt) / 1000)),
-          error: error.message,
-        }));
-      } catch {
-        // Preserve the original provider error.
-      }
+      const delaySeconds = Math.max(0, Math.round((failedAt - startedAt) / 1000));
       await store.writeState(stateKey, {
         ...previousState,
+        provider: this.providerName,
         upstream_provider: this.upstreamProvider,
         provider_config_hash: providerConfigHash,
         last_failure_at: failedAt.toISOString(),
         last_error: error.message,
+        last_health: {
+          ok: false,
+          delay_seconds: delaySeconds,
+          error: error.message,
+          observed_at: failedAt.toISOString(),
+        },
         query_errors: currentQueryErrors,
         quota_exhausted_at: null,
         quota_retry_at: null,

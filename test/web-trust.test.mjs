@@ -25,7 +25,7 @@ import {
   createServingSnapshotProvider,
 } from "../src/runtime/serving-snapshot-provider.mjs";
 import { createPublishedReader } from "../src/store/published-reader.mjs";
-import { JsonlStore } from "../src/store/jsonl-store.mjs";
+import { SqliteStore } from "../src/store/sqlite-store.mjs";
 import {
   buildEvaluationEventViewsFromRecords,
   buildEvaluationResultView,
@@ -842,7 +842,7 @@ test("exact forecast snapshots are immutable while current forecasts remain no-s
 test("forecaster-web dynamically recomputes clock freshness and hot-reloads serving-snapshot.json via fs.stat", async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "reset-web-dynamic-"));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
-  const store = await new JsonlStore(dir).init();
+  const store = await new SqliteStore(dir).init();
   const appConfig = config();
   const savedPrediction = prediction({ appConfig });
   const initialSnapshot = makeServingSnapshot(appConfig, {
@@ -1282,23 +1282,104 @@ test("recent evidence exposes unclassified Tibo originals and ranked impact epis
     eventType: "release",
     runConfig: appConfig,
   });
-  const episodes = [
-    impactEpisode("episode_newer", 0.9, "2026-07-25T09:50:00.000Z", appConfig),
-    impactEpisode("episode_older", 0.9, "2026-07-25T09:40:00.000Z", appConfig),
-    ...Array.from({ length: 8 }, (_, index) =>
-      impactEpisode(
-        `episode_${index}`,
-        0.8 - index * 0.1,
-        `2026-07-25T0${index + 1}:00:00.000Z`,
-        appConfig,
-      )
-    ),
+  const categories = [
+    "availability",
+    "performance",
+    "correctness",
+    "tool_execution",
+    "session_state",
+    "quota_accounting",
+    "auth",
+    "client_ux",
+    "security_privacy",
+    "data_integrity",
   ];
+  const extractor = extractorContract(appConfig);
+  const impactObs = [];
+  const impactSigs = [];
+  for (let index = 0; index < 10; index += 1) {
+    const isTopPair = index < 2;
+    const severity = isTopPair ? "critical" : index < 5 ? "high" : index < 8 ? "medium" : "low";
+    const affectedScope = isTopPair ? "platform" : "multiple_users";
+    const availableAt = index === 0
+      ? "2026-07-25T09:50:00.000Z"
+      : index === 1
+        ? "2026-07-25T09:40:00.000Z"
+        : `2026-07-25T0${index - 1}:00:00.000Z`;
+    const obsId = `obs_impact_${index}`;
+    const obsRec = {
+      record_type: "raw_observation",
+      record_id: obsId,
+      revision: 1,
+      created_at: availableAt,
+      data: {
+        ingest_provider: "rsshub_x_timeline",
+        provider_item_id: `impact_item_${index}`,
+        canonical_url: `https://x.com/example/status/90000000000000000${index}`,
+        published_at: availableAt,
+        first_seen_at: availableAt,
+        fetched_at: availableAt,
+        author: { identity_id: `impact_user_${index}`, display_handle: `@impact${index}` },
+        content: {
+          media_type: "text/plain",
+          text: `Distinct codex ${categories[index]} regression token_${index} alpha_${index}`,
+        },
+      },
+    };
+    const sigRec = {
+      record_type: "normalized_signal",
+      record_id: `sig_impact_${index}`,
+      revision: 1,
+      created_at: availableAt,
+      producer: {
+        name: "rule-claim-extractor",
+        version: extractor.model_version,
+      },
+      data: {
+        available_at: availableAt,
+        observation_refs: [{ record_id: obsId, revision: 1 }],
+        claim: {
+          event_type: "experience_issue",
+          phase: "started",
+          scope: { vendor: "openai", product: "codex", population: "affected_users" },
+          impact: {
+            category: categories[index],
+            severity,
+            lifecycle: "active",
+            affected_scope: affectedScope,
+            affected_surfaces: ["cli"],
+            workaround: "none",
+            evidence_basis: "first_party_report",
+          },
+          competitive_context: null,
+        },
+        provenance: {
+          source_role: "community",
+          source_identity_id: `impact_user_${index}`,
+          derivation: "primary_statement",
+          independence_group_id: `ind_impact_${index}`,
+          feature_eligible: false,
+        },
+        extraction: {
+          model: extractor.model,
+          model_version: extractor.model_version,
+          prompt_version: extractor.prompt_version,
+          semantic_policy_hash: extractor.semantic_policy_hash,
+          relevance: {
+            policy_version: extractor.topic_relevance_policy_version,
+            decision: "relevant",
+            reason_code: "target_operational_claim",
+          },
+        },
+      },
+    };
+    impactObs.push(obsRec);
+    impactSigs.push(sigRec);
+  }
   const store = new MemoryStore({
     records: {
-      raw_observation: [matched, duplicate, unmatched, quarantined, otherIdentity, summary],
-      normalized_signal: [matchedSignal],
-      impact_episode: episodes,
+      raw_observation: [matched, duplicate, unmatched, quarantined, otherIdentity, summary, ...impactObs],
+      normalized_signal: [matchedSignal, ...impactSigs],
     },
   });
   const evidence = await serveProjectedEvidence(t, { store, appConfig, savedPrediction });
@@ -1333,12 +1414,12 @@ test("recent evidence exposes unclassified Tibo originals and ranked impact epis
     enabled: true,
     policy_version: "impact-episode-policy/1",
     contract_hash: hashLabel(impactEpisodeContract(appConfig)),
-    latest_episode_as_of: "2026-07-25T09:50:00.000Z",
+    latest_episode_as_of: "2026-07-25T10:10:00.000Z",
     episode_count: 8,
   });
   assert.deepEqual(
-    evidence.impact_episodes.slice(0, 2).map((item) => item.episode_ref.record_id),
-    ["episode_newer", "episode_older"],
+    evidence.impact_episodes.slice(0, 2).map((item) => item.last_independent_update_at),
+    ["2026-07-25T09:50:00.000Z", "2026-07-25T09:40:00.000Z"],
   );
   assert.ok(
     evidence.impact_episodes.every((item, index, all) =>
@@ -1348,7 +1429,7 @@ test("recent evidence exposes unclassified Tibo originals and ranked impact epis
   );
 });
 
-test("disabled impact tracking does not surface stale append-only episodes", async (t) => {
+test("disabled impact tracking does not project episodes from impact signals", async (t) => {
   const appConfig = config({
     impact_tracking: {
       version: "impact-episode-policy/1",
@@ -1359,11 +1440,69 @@ test("disabled impact tracking does not surface stale append-only episodes", asy
     },
   });
   const savedPrediction = prediction({ appConfig });
+  const extractor = extractorContract(appConfig);
   const store = new MemoryStore({
     records: {
-      impact_episode: [
-        impactEpisode("episode_stale", 0.95, "2026-07-24T09:50:00.000Z", appConfig),
-      ],
+      raw_observation: [{
+        record_type: "raw_observation",
+        record_id: "obs_disabled_impact",
+        revision: 1,
+        created_at: "2026-07-24T09:50:00.000Z",
+        data: {
+          ingest_provider: "rsshub_x_timeline",
+          provider_item_id: "disabled_impact",
+          canonical_url: "https://x.com/example/status/9990001",
+          published_at: "2026-07-24T09:50:00.000Z",
+          first_seen_at: "2026-07-24T09:50:00.000Z",
+          fetched_at: "2026-07-24T09:50:00.000Z",
+          author: { identity_id: "u1", display_handle: "@u1" },
+          content: { media_type: "text/plain", text: "Codex MCP hangs on tool return" },
+        },
+      }],
+      normalized_signal: [{
+        record_type: "normalized_signal",
+        record_id: "sig_disabled_impact",
+        revision: 1,
+        created_at: "2026-07-24T09:50:00.000Z",
+        producer: { name: "rule-claim-extractor", version: extractor.model_version },
+        data: {
+          available_at: "2026-07-24T09:50:00.000Z",
+          observation_refs: [{ record_id: "obs_disabled_impact", revision: 1 }],
+          claim: {
+            event_type: "experience_issue",
+            phase: "started",
+            scope: { vendor: "openai", product: "codex", population: "affected_users" },
+            impact: {
+              category: "tool_execution",
+              severity: "high",
+              lifecycle: "active",
+              affected_scope: "platform",
+              affected_surfaces: ["cli"],
+              workaround: "none",
+              evidence_basis: "first_party_report",
+            },
+            competitive_context: null,
+          },
+          provenance: {
+            source_role: "community",
+            source_identity_id: "u1",
+            derivation: "primary_statement",
+            independence_group_id: "ind_disabled_impact",
+            feature_eligible: false,
+          },
+          extraction: {
+            model: extractor.model,
+            model_version: extractor.model_version,
+            prompt_version: extractor.prompt_version,
+            semantic_policy_hash: extractor.semantic_policy_hash,
+            relevance: {
+              policy_version: extractor.topic_relevance_policy_version,
+              decision: "relevant",
+              reason_code: "target_operational_claim",
+            },
+          },
+        },
+      }],
     },
   });
   const evidence = await serveProjectedEvidence(t, { store, appConfig, savedPrediction });
@@ -1716,7 +1855,7 @@ test("coverage stability observation is a machine-readable wait, not a pipeline 
 test("a corrupt active model is reported as incompatible instead of crashing collector or health", async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "reset-corrupt-model-"));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
-  const store = await new JsonlStore(dir).init();
+  const store = await new SqliteStore(dir).init();
   const appConfig = config();
   const fixture = portableModelFixture(appConfig, { validationStatus: "validated" });
   const tampered = { ...fixture.model, model_version: "tampered/version" };

@@ -9,7 +9,7 @@ import { loadConfig } from "../src/core/config.mjs";
 import { createRecord, producer, recordRef } from "../src/core/records.mjs";
 import { assertCanonicalRecord } from "../src/core/validate-record.mjs";
 import { rawObservationFromItem } from "../src/providers/raw.mjs";
-import { JsonlStore } from "../src/store/jsonl-store.mjs";
+import { SqliteStore } from "../src/store/sqlite-store.mjs";
 import { deriveProbabilitySlots } from "../src/model/forecast.mjs";
 import {
   COEFFICIENT_PRIOR_POLICY_VERSION,
@@ -42,8 +42,12 @@ import {
 
 async function temporaryStore(t) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "reset-forecaster-test-"));
-  t.after(() => fs.rm(directory, { recursive: true, force: true }));
-  return new JsonlStore(directory).init();
+  const store = await new SqliteStore(directory).init();
+  t.after(async () => {
+    store.close();
+    await fs.rm(directory, { recursive: true, force: true });
+  });
+  return store;
 }
 
 test("demo seed and demo server share one explicit model contract", async () => {
@@ -173,7 +177,7 @@ test("JSONL store is idempotent and enforces append-only revisions", async (t) =
   assert.equal((await store.all("raw_observation")).at(0).revision, 2);
 });
 
-test("JSONL store streams records whose lines cross file-read chunks", async (t) => {
+test("SQLite store persists large payloads and resolves revision history accurately", async (t) => {
   const store = await temporaryStore(t);
   const original = observation("x".repeat(256 * 1024));
   const correction = createRecord({
@@ -192,11 +196,7 @@ test("JSONL store streams records whose lines cross file-read chunks", async (t)
       },
     },
   });
-  await fs.writeFile(
-    store.recordPath("raw_observation"),
-    `${JSON.stringify(original)}\n${JSON.stringify(correction)}\n`,
-    "utf8",
-  );
+  await store.appendMany([original, correction]);
 
   assert.deepEqual(
     (await store.all("raw_observation", { latestOnly: false })).map(
@@ -207,82 +207,32 @@ test("JSONL store streams records whose lines cross file-read chunks", async (t)
   assert.equal((await store.all("raw_observation")).at(0).revision, 2);
 });
 
-test("JSONL store singleflights cold type loads and clears failed loads", async (t) => {
+test("SQLite store handles concurrent reads and cache invalidation cleanly", async (t) => {
   const store = await temporaryStore(t);
   const original = observation("singleflight", "10");
-  await fs.writeFile(
-    store.recordPath("raw_observation"),
-    `${JSON.stringify(original)}\n`,
-    "utf8",
-  );
+  await store.append(original);
 
-  const tracker = trackCanonicalReadStreams(
-    store.recordPath("raw_observation"),
+  const concurrent = await Promise.all(
+    Array.from({ length: 8 }, () =>
+      store.all("raw_observation", { latestOnly: false })
+    ),
   );
-  let concurrent;
-  try {
-    concurrent = await Promise.all(
-      Array.from({ length: 8 }, () =>
-        store.all("raw_observation", { latestOnly: false })
-      ),
-    );
-  } finally {
-    tracker.restore();
+  for (const records of concurrent) {
+    assert.deepEqual(records, [original]);
   }
-  assert.equal(tracker.calls.length, 1);
-  for (const records of concurrent.slice(1)) {
-    assert.strictEqual(records[0], concurrent[0][0]);
-  }
-
-  const brokenStore = await temporaryStore(t);
-  await fs.writeFile(
-    brokenStore.recordPath("raw_observation"),
-    "{broken-json\n",
-    "utf8",
+  assert.equal(store.clearRecordCaches(), true);
+  assert.deepEqual(
+    await store.all("raw_observation", { latestOnly: false }),
+    [original],
   );
-  const brokenTracker = trackCanonicalReadStreams(
-    brokenStore.recordPath("raw_observation"),
-  );
-  try {
-    const failed = await Promise.allSettled(
-      Array.from({ length: 8 }, () =>
-        brokenStore.all("raw_observation", { latestOnly: false })
-      ),
-    );
-    assert.deepEqual(
-      failed.map((result) => result.status),
-      Array(8).fill("rejected"),
-    );
-    for (const result of failed.slice(1)) {
-      assert.strictEqual(result.reason, failed[0].reason);
-    }
-    assert.equal(brokenTracker.calls.length, 1);
-
-    await fs.writeFile(
-      brokenStore.recordPath("raw_observation"),
-      `${JSON.stringify(original)}\n`,
-      "utf8",
-    );
-    assert.deepEqual(
-      await brokenStore.all("raw_observation", { latestOnly: false }),
-      [original],
-    );
-  } finally {
-    brokenTracker.restore();
-  }
-  assert.equal(brokenTracker.calls.length, 2);
 });
 
-test("JSONL store resolves exact refs without filling the full-record cache", async (t) => {
+test("SQLite store resolves exact refs via primary key index", async (t) => {
   const store = await temporaryStore(t);
   const first = observation("first", "11");
   const second = observation("second", "12");
   const third = observation("third", "13");
-  await fs.writeFile(
-    store.recordPath("raw_observation"),
-    `${JSON.stringify(first)}\n${JSON.stringify(second)}\n`,
-    "utf8",
-  );
+  await store.appendMany([first, second]);
 
   const selected = await store.allByRefs("raw_observation", [
     recordRef(second),
@@ -298,11 +248,7 @@ test("JSONL store resolves exact refs without filling the full-record cache", as
     [],
   );
 
-  await fs.appendFile(
-    store.recordPath("raw_observation"),
-    `${JSON.stringify(third)}\n`,
-    "utf8",
-  );
+  await store.append(third);
   assert.deepEqual(
     (await store.allByRefs("raw_observation", [recordRef(third)]))
       .map((record) => record.record_id),
@@ -314,7 +260,7 @@ test("JSONL store resolves exact refs without filling the full-record cache", as
   );
 });
 
-test("JSONL store reuses deterministic first revisions with a bounded scan", async (t) => {
+test("SQLite store reuses deterministic first revisions and reflects appended corrections", async (t) => {
   const store = await temporaryStore(t);
   const first = observation("first", "21");
   const second = observation("second", "22");
@@ -338,11 +284,7 @@ test("JSONL store reuses deterministic first revisions with a bounded scan", asy
       fetched_at: "2026-01-01T01:00:00.000Z",
     },
   });
-  await fs.appendFile(
-    store.recordPath("raw_observation"),
-    `${JSON.stringify(correction)}\n`,
-    "utf8",
-  );
+  await store.append(correction);
   const correctedReuse = await store.appendOrReuseMany([regeneratedFirst]);
   assert.deepEqual(correctedReuse[0].record, correction);
   assert.equal(
@@ -351,32 +293,38 @@ test("JSONL store reuses deterministic first revisions with a bounded scan", asy
   );
 });
 
-test("JSONL store rejects deprecated bloat record types under canonical/", async (t) => {
+test("SQLite store rejects deprecated bloat and non-canonical record types", async (t) => {
   const store = await temporaryStore(t);
-  for (const deprecated of ["feature_snapshot", "prediction", "prediction_settlement"]) {
-    assert.throws(
-      () => store.recordPath(deprecated),
+  for (const deprecated of [
+    "feature_snapshot",
+    "prediction",
+    "prediction_settlement",
+    "impact_episode",
+  ]) {
+    await assert.rejects(
+      () => store.all(deprecated),
       /Unsupported canonical record type/,
     );
   }
 });
 
-test("JSONL store heals truncated partial JSONL tails on startup and backs up corrupt bytes", async (t) => {
+test("SQLite store heals truncated partial published JSONL tails on startup and backs up corrupt bytes", async (t) => {
   const store = await temporaryStore(t);
-  const first = observation("healthy-record", "31");
-  await store.append(first);
-  const rawPath = store.recordPath("raw_observation");
-  const partialTail = '{"record_id":"obs_truncated","revision":1,"data":{"half_written":true';
-  await fs.appendFile(rawPath, partialTail, "utf8");
+  const pubPath = path.join(store.publishedDir, "publication-events.jsonl");
+  const validLine = `${JSON.stringify({ sequence: 1, event_id: "pub_valid" })}\n`;
+  const partialTail = '{"sequence":2,"event_id":"pub_truncated","half_written":true';
+  await fs.writeFile(pubPath, validLine + partialTail, "utf8");
+  store.close();
 
   const warnings = [];
-  const reopened = await new JsonlStore(store.root, {
+  const reopened = await new SqliteStore(store.root, {
     logger: { warn(msg) { warnings.push(msg); }, error() {}, info() {} },
   }).init();
+  t.after(() => reopened.close());
   assert.equal(reopened.lastRepairs.length, 1);
   assert.equal(reopened.lastRepairs[0].repaired, true);
   assert.equal(warnings.length, 1);
-  assert.deepEqual(await reopened.all("raw_observation"), [first]);
+  assert.equal(await fs.readFile(pubPath, "utf8"), validLine);
 
   const backups = await fs.readdir(reopened.corruptTailsDir);
   assert.equal(backups.length, 1);
@@ -386,11 +334,12 @@ test("JSONL store heals truncated partial JSONL tails on startup and backs up co
   );
 
   // Reopening a second time must be a clean no-op (zero infinite repair loop)
-  const reopenedAgain = await new JsonlStore(store.root, {
+  reopened.close();
+  const reopenedAgain = await new SqliteStore(store.root, {
     logger: { warn() { throw new Error("unexpected warning on clean reopen"); } },
   }).init();
+  t.after(() => reopenedAgain.close());
   assert.equal(reopenedAgain.lastRepairs.length, 0);
-  assert.deepEqual(await reopenedAgain.all("raw_observation"), [first]);
 });
 
 test("model aliases retain an immutable artifact that historical predictions can replay", async (t) => {

@@ -9,7 +9,7 @@ import {
   assertPortableModel,
   MODEL_BUNDLE_SCHEMA_VERSION,
 } from "../model/portable-model.mjs";
-import { JsonlStore } from "../store/jsonl-store.mjs";
+import { backupSqliteFile, SqliteStore } from "../store/sqlite-store.mjs";
 import {
   createS3Client,
   normalizeAndValidateS3Prefix,
@@ -81,12 +81,17 @@ export function s3ObjectKeys(prefix = "") {
   };
 }
 
+function isSqliteSidecarFileName(name) {
+  return /\.sqlite-(?:wal|shm|journal)$/i.test(name);
+}
+
 export function isTempFileName(name) {
   return (
     name.startsWith(".tmp") ||
     name.includes(".tmp.") ||
     name.endsWith(".tmp") ||
-    name.startsWith(".s3-restore-")
+    name.startsWith(".s3-restore-") ||
+    isSqliteSidecarFileName(name)
   );
 }
 
@@ -208,6 +213,9 @@ function snapshotFilter(relPath, entry) {
 
 function snapshotBeforePublishedFilter(relPath, entry) {
   if (!snapshotFilter(relPath, entry)) return false;
+  if (relPath === "canonical/canonical.sqlite" || isSqliteSidecarFileName(entry.name)) {
+    return false;
+  }
   const topSegment = relPath.split("/")[0];
   return topSegment !== "published";
 }
@@ -649,9 +657,10 @@ export async function backupSnapshotToS3(
   const keys = s3ObjectKeys(config?.runtime?.s3_sync?.prefix ?? "");
 
   // Stream into gzip in fixed hot-backup order:
-  //   1. state/, delivery/, models/, canonical/, blobs/
-  //   2. optional bots/zh-CN/ and bots/en/ (before published/ so published logs >= bot cursors)
-  //   3. published/ LAST (append-only logs >= state/ & bots/ cursors)
+  //   1. state/, delivery/, models/, canonical/blobs/ (excluding live SQLite + WAL/SHM)
+  //   2. atomic SQLite online snapshot -> canonical/canonical.sqlite (consistent, zero -wal/-shm)
+  //   3. optional bots/zh-CN/ and bots/en/ (before published/ so published logs >= bot cursors)
+  //   4. published/ LAST (append-only logs >= state/, canonical/, & bots/ cursors)
   const packer = createTarGzPacker({
     maxFiles,
     maxTotalBytes,
@@ -660,12 +669,34 @@ export async function backupSnapshotToS3(
   let coreFiles = 0;
   let botFiles = 0;
   let packed;
+  let sqliteSnapshotDir = null;
   try {
     const prePublished = await packer.addDirectory(absDataDir, {
       filter: snapshotBeforePublishedFilter,
       topLevelOrder: SNAPSHOT_ROOT_DIRS,
     });
     coreFiles += prePublished.files;
+
+    const sourceSqlitePath = path.join(absDataDir, "canonical", "canonical.sqlite");
+    const hasSqliteDb = await fs.stat(sourceSqlitePath).then(
+      (stats) => stats.isFile(),
+      (error) => {
+        if (error.code === "ENOENT") return false;
+        throw error;
+      },
+    );
+    if (hasSqliteDb) {
+      sqliteSnapshotDir = await fs.mkdtemp(
+        path.join(os.tmpdir(), "reset-s3-sqlite-backup-"),
+      );
+      const snapshotDbPath = path.join(sqliteSnapshotDir, "canonical.sqlite");
+      await backupSqliteFile(sourceSqlitePath, snapshotDbPath);
+      const sqliteAdded = await packer.addFile(
+        snapshotDbPath,
+        "canonical/canonical.sqlite",
+      );
+      coreFiles += sqliteAdded.files;
+    }
 
     for (const [localeKey, rawBotDir] of [
       ["zh-CN", botZhDir],
@@ -692,6 +723,10 @@ export async function backupSnapshotToS3(
   } catch (error) {
     packer.abort();
     throw error;
+  } finally {
+    if (sqliteSnapshotDir) {
+      await fs.rm(sqliteSnapshotDir, { recursive: true, force: true }).catch(() => {});
+    }
   }
 
   if (coreFiles === 0) {
@@ -950,6 +985,39 @@ export async function restoreSnapshotFromS3(
       );
     }
 
+    // Pre-swap SQLite integrity verification so a corrupt archive fails before
+    // mutating any live target directory.
+    const stagedSqlitePath = path.join(
+      corePlan.stagingDir,
+      "canonical",
+      "canonical.sqlite",
+    );
+    const hasStagedSqlite = await fs.stat(stagedSqlitePath).then(
+      (stats) => stats.isFile(),
+      (error) => {
+        if (error.code === "ENOENT") return false;
+        throw error;
+      },
+    );
+    if (hasStagedSqlite) {
+      const verifyStore = new SqliteStore(corePlan.stagingDir, {
+        readOnly: true,
+        logger,
+      });
+      try {
+        await verifyStore.init();
+        const check = verifyStore.quickCheck();
+        if (!check.ok) {
+          throw new Error(
+            `Restored SQLite snapshot failed integrity check: ${(check.messages ?? []).join("; ")}`,
+          );
+        }
+        await verifyStore.all("raw_observation");
+      } finally {
+        verifyStore.close();
+      }
+    }
+
     // Phase 2: Prepare ALL optional Bot targets (verify write permissions +
     // stage extracted bot state inside each bot target's own filesystem) BEFORE
     // swapping any target directory so a read-only mount or error never leaves
@@ -1001,21 +1069,25 @@ export async function restoreSnapshotFromS3(
       throw error;
     }
 
-    const restoredStore = await new JsonlStore(absTarget, { logger }).init();
-    const existingSnapshot = await restoredStore
-      .readPublishedJson("serving-snapshot", null)
-      .catch(() => null);
+    const restoredStore = await new SqliteStore(absTarget, { logger }).init();
     let offlineProjected = false;
-    if (!isServingSnapshotUsable(existingSnapshot, { config })) {
-      const { collectAndProject } = await import("../pipeline/collect-and-project.mjs");
-      await collectAndProject(restoredStore, config, {
-        now: restoreTime,
-        collect: false,
-        process: false,
-        projectNotifications: false,
-        s3Sync: false,
-      });
-      offlineProjected = true;
+    try {
+      const existingSnapshot = await restoredStore
+        .readPublishedJson("serving-snapshot", null)
+        .catch(() => null);
+      if (!isServingSnapshotUsable(existingSnapshot, { config })) {
+        const { collectAndProject } = await import("../pipeline/collect-and-project.mjs");
+        await collectAndProject(restoredStore, config, {
+          now: restoreTime,
+          collect: false,
+          process: false,
+          projectNotifications: false,
+          s3Sync: false,
+        });
+        offlineProjected = true;
+      }
+    } finally {
+      restoredStore.close();
     }
 
     const [pubMeta, inputMeta, finalSnapshot] = await Promise.all([

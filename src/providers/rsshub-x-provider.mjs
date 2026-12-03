@@ -5,7 +5,6 @@ import { isFirstPersonFutureResetReply } from "../core/authority-reply.mjs";
 import {
   appendRawObservationRevision,
   canonicalXStatusUrl,
-  rawObservationFromItem,
   rawObservationMaterialHash,
   timestampFromXSnowflake,
   xStatusIdentity,
@@ -830,44 +829,6 @@ export class RsshubXProvider {
     }
   }
 
-  healthObservation({
-    ok,
-    at,
-    delaySeconds,
-    error = null,
-    feedCount = 0,
-    itemCount = 0,
-    quarantinedItemCount = 0,
-  }) {
-    return rawObservationFromItem({
-      provider_item_id: `health-${at.toISOString()}-${ok ? "ok" : "error"}`,
-      canonical_url: null,
-      published_at: null,
-      author: {},
-      native_relations: [],
-      content: {
-        media_type: "application/vnd.reset-provider-health+json",
-        text: JSON.stringify({
-          ok,
-          delay_seconds: delaySeconds,
-          error,
-          feed_count: feedCount,
-          item_count: itemCount,
-          quarantined_item_count: quarantinedItemCount,
-          coverage_created: false,
-        }),
-        language: null,
-      },
-    }, {
-      providerName: this.providerName,
-      providerVersion: PROVIDER_VERSION,
-      config: this.config,
-      firstSeenAt: at,
-      fetchedAt: at,
-      rawPayloadRef: null,
-    });
-  }
-
   async readFeedResponse(response, label) {
     if (!response.ok) {
       const body = await readResponseText(response, this.maximumResponseBytes);
@@ -1273,13 +1234,6 @@ export class RsshubXProvider {
         delay_seconds: boundedDelaySeconds(startedAt, completedAt),
         error: null,
       };
-      await store.append(this.healthObservation({
-        ...health,
-        at: completedAt,
-        feedCount: feeds.length,
-        itemCount: records,
-        quarantinedItemCount: quarantined,
-      }));
       const nextFeeds = { ...(priorState.feeds ?? {}) };
       for (const feed of feeds) {
         const key = feed.identity.username.toLowerCase();
@@ -1337,6 +1291,13 @@ export class RsshubXProvider {
         last_success_at: completedAt.toISOString(),
         last_failure_at: null,
         last_error: null,
+        last_health: {
+          ...health,
+          observed_at: completedAt.toISOString(),
+          feed_count: feeds.length,
+          item_count: records,
+          quarantined_item_count: quarantined,
+        },
         last_warning: warnings.length > 0 ? warnings.join("; ") : null,
         last_quarantine_at: quarantined > 0
           ? completedAt.toISOString()
@@ -1369,16 +1330,7 @@ export class RsshubXProvider {
     } catch (error) {
       const failedAt = new Date(this.now());
       const errorMessage = String(error?.message ?? error);
-      try {
-        await store.append(this.healthObservation({
-          ok: false,
-          at: failedAt,
-          delaySeconds: boundedDelaySeconds(startedAt, failedAt),
-          error: errorMessage,
-        }));
-      } catch {
-        // Preserve the original provider error.
-      }
+      const delaySeconds = boundedDelaySeconds(startedAt, failedAt);
       await store.writeState(this.stateKey, {
         ...priorState,
         schema_version: STATE_VERSION,
@@ -1386,6 +1338,15 @@ export class RsshubXProvider {
         format_version: FORMAT_VERSION,
         last_failure_at: failedAt.toISOString(),
         last_error: errorMessage,
+        last_health: {
+          ok: false,
+          delay_seconds: delaySeconds,
+          error: errorMessage,
+          observed_at: failedAt.toISOString(),
+          feed_count: 0,
+          item_count: 0,
+          quarantined_item_count: 0,
+        },
         context_status: "error",
         last_context_failure_at: failedAt.toISOString(),
         last_context_error: errorMessage,

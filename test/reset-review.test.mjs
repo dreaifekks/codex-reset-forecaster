@@ -4,7 +4,7 @@ import test from "node:test";
 import { loadConfig } from "../src/core/config.mjs";
 import { recordRef } from "../src/core/records.mjs";
 import { rawObservationFromItem } from "../src/providers/raw.mjs";
-import { JsonlStore } from "../src/store/jsonl-store.mjs";
+import { SqliteStore } from "../src/store/sqlite-store.mjs";
 import { buildResetReviewBundle, reviewResetClaims, pendingResetReviewRanges, resetReviewEvidenceValid } from "../src/semantic-assistance/reset-review.mjs";
 import { linkEventCandidates } from "../src/pipeline/link.mjs";
 import { adjudicateOutcomes, buildOutcomeEligibilityContext, isEligibleConfirmedOutcome } from "../src/pipeline/outcomes.mjs";
@@ -54,7 +54,7 @@ async function setup(t) {
   const config = await loadConfig({ configPath: "config/tibo-authority-live.json", overrides: {
     runtime: { data_dir: directory }, extractor: { semantic_assistance: { enabled: true, token_file: "/unused-test-token" } },
   } });
-  const store = await new JsonlStore(directory).init();
+  const store = await new SqliteStore(directory).init();
   const obs = (id, content, at, relations = [], overrides = {}) => rawObservationFromItem({
     provider_item_id: id, canonical_url: `https://x.com/thsottiaux/status/${id}`,
     published_at: at, author: { identity_id: "person_tibo_sottiaux", provider_author_id: "thsottiaux", display_handle: "@thsottiaux" },

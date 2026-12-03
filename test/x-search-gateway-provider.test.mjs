@@ -7,7 +7,7 @@ import { loadConfig } from "../src/core/config.mjs";
 import { processRecords } from "../src/pipeline/run.mjs";
 import { selectCurrentSignals } from "../src/pipeline/signal-selection.mjs";
 import { XSearchGatewayProvider } from "../src/providers/x-search-gateway-provider.mjs";
-import { JsonlStore } from "../src/store/jsonl-store.mjs";
+import { SqliteStore } from "../src/store/sqlite-store.mjs";
 
 function gatewayResponse(provider) {
   return new Response(JSON.stringify({
@@ -68,7 +68,7 @@ async function setup(t, upstreamProvider, queries = [{
       queries,
     } },
   } });
-  return { directory, config, store: await new JsonlStore(directory).init() };
+  return { directory, config, store: await new SqliteStore(directory).init() };
 }
 
 for (const upstreamProvider of ["grokbuild", "hermes"]) {
@@ -104,7 +104,9 @@ for (const upstreamProvider of ["grokbuild", "hermes"]) {
     assert.equal(summary.data.published_at, "2026-07-10T19:03:50.601Z");
     assert.deepEqual(await store.readState("coverage", { providers: {} }), { providers: {} });
     assert.equal((await provider.collect(store)).collected, 0);
-    assert.equal((await store.all("raw_observation")).length, 2, "event plus idempotent health record");
+    assert.equal((await store.all("raw_observation")).length, 1, "only event record, no health probe observation");
+    const providerState = await store.readState("x-search-gateway-provider");
+    assert.equal(providerState.last_health.ok, true);
   });
 }
 
@@ -498,13 +500,11 @@ test("gateway failure diagnostics never become reset signals", async (t) => {
     /All X Search Gateway queries failed/,
   );
   const observations = await store.all("raw_observation");
-  assert.equal(observations.length, 1);
-  assert.equal(
-    observations[0].data.content.media_type,
-    "application/vnd.reset-provider-health+json",
-  );
+  assert.equal(observations.length, 0, "provider failure must not append health probe observations");
+  const failedState = await store.readState("x-search-gateway-provider", {});
+  assert.equal(failedState.last_health.ok, false);
   assert.deepEqual(
-    (await store.readState("x-search-gateway-provider", {})).query_errors,
+    failedState.query_errors,
     [{
       query: "tibo",
       error: "X Search Gateway 502: usage limit reset search is temporarily unavailable",

@@ -29,7 +29,7 @@ import {
 import { collectAndProject } from "../src/pipeline/collect-and-project.mjs";
 import { processRecords } from "../src/pipeline/run.mjs";
 import { FixtureProvider } from "../src/providers/fixture-provider.mjs";
-import { JsonlStore } from "../src/store/jsonl-store.mjs";
+import { SqliteStore } from "../src/store/sqlite-store.mjs";
 import { createPublishedReader } from "../src/store/published-reader.mjs";
 import { createRequestHandler } from "../src/web/app.mjs";
 
@@ -60,7 +60,7 @@ async function seedDemoCanonicalStore(t, days = 42) {
       },
     },
   });
-  const store = await new JsonlStore(dir).init();
+  const store = await new SqliteStore(dir).init();
   const now = new Date("2026-07-22T18:00:00.000Z");
   await new FixtureProvider({
     items: generateDemoHistory({ now, days }),
@@ -74,9 +74,9 @@ async function seedDemoCanonicalStore(t, days = 42) {
 test("Plane 3 compute-agnostic protocol: Node CPU, Python NumPy linear, Python stdlib linear, and Python MLP ensemble produce cross-validated portable bundles", async (t) => {
   const { dir, store, config, now } = await seedDemoCanonicalStore(t, 42);
 
-  // Snapshot canonical directory before export to prove strictly read-only export
-  const canonicalFilesBefore = await fs.readdir(path.join(dir, "canonical"));
-  const rawObsBefore = await fs.readFile(store.recordPath("raw_observation"), "utf8");
+  // Snapshot canonical watermark before export to prove strictly read-only export
+  const rawObsBefore = await store.all("raw_observation", { latestOnly: false });
+  const rawWatermarkBefore = await store.recordWatermark("raw_observation");
 
   const datasetDir = path.join(dir, "training-bundle");
   const exported = await exportTrainingBundle(store, config, {
@@ -88,8 +88,8 @@ test("Plane 3 compute-agnostic protocol: Node CPU, Python NumPy linear, Python s
   assert.equal(exported.manifest.calibration_horizons.length, 28);
   assert.ok(exported.manifest.counts.event_intervals >= 3);
   assert.ok(exported.manifest.counts.negative_examples > 100);
-  assert.deepEqual(await fs.readdir(path.join(dir, "canonical")), canonicalFilesBefore);
-  assert.equal(await fs.readFile(store.recordPath("raw_observation"), "utf8"), rawObsBefore);
+  assert.deepEqual(await store.recordWatermark("raw_observation"), rawWatermarkBefore);
+  assert.deepEqual(await store.all("raw_observation", { latestOnly: false }), rawObsBefore);
 
   // 1. Node CPU trainer -> validate -> publish -> live inference
   const nodeBundleDir = path.join(dir, "bundle-node");
@@ -250,12 +250,14 @@ test("Plane 3 compute-agnostic protocol: Node CPU, Python NumPy linear, Python s
 
 test("reprocessCanonical dry-run never mutates canonical/ and --apply runs idempotently", async (t) => {
   const { store, config, now } = await seedDemoCanonicalStore(t, 28);
-  const beforeSignals = await fs.readFile(store.recordPath("normalized_signal"), "utf8");
+  const beforeSignals = await store.all("normalized_signal", { latestOnly: false });
+  const beforeWatermark = await store.recordWatermark("normalized_signal");
 
   const dryRun = await reprocessCanonical(store, config, { apply: false, now });
   assert.equal(dryRun.mode, "dry_run");
   assert.equal(dryRun.applied, false);
-  assert.equal(await fs.readFile(store.recordPath("normalized_signal"), "utf8"), beforeSignals);
+  assert.deepEqual(await store.recordWatermark("normalized_signal"), beforeWatermark);
+  assert.deepEqual(await store.all("normalized_signal", { latestOnly: false }), beforeSignals);
 
   const applied = await reprocessCanonical(store, config, { apply: true, now });
   assert.equal(applied.mode, "apply");

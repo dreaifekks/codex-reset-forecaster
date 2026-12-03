@@ -50,7 +50,7 @@ import { rawObservationFromItem } from "../src/providers/raw.mjs";
 import { assessOfflineEvaluationCompatibility } from "../src/runtime/readiness.mjs";
 import { DeliveryStore } from "../src/store/delivery-store.mjs";
 import { repairJsonlTail } from "../src/store/jsonl-repair.mjs";
-import { JsonlStore } from "../src/store/jsonl-store.mjs";
+import { SqliteStore } from "../src/store/sqlite-store.mjs";
 import { createPublishedReader } from "../src/store/published-reader.mjs";
 import { ForecasterClient } from "../src/telegram/client.mjs";
 import { createRequestHandler } from "../src/web/app.mjs";
@@ -101,7 +101,7 @@ async function seedTrainedStore(t, { days = 42, extraOverrides = {} } = {}) {
       ...(extraOverrides.providers ? { providers: extraOverrides.providers } : {}),
     },
   });
-  const store = await new JsonlStore(dir).init();
+  const store = await new SqliteStore(dir).init();
   await new FixtureProvider({
     items: generateDemoHistory({ now, days }),
     name: "demo",
@@ -364,7 +364,7 @@ test("Item 3: Web Push initializes cleanly when passed full config (as web-serve
     },
   });
 
-  const store = await new JsonlStore(dir).init();
+  const store = await new SqliteStore(dir).init();
   const deliveryStore = await new DeliveryStore(dir).init();
   const publishedReader = createPublishedReader(dir);
 
@@ -452,36 +452,37 @@ test("Item 3: Web Push initializes cleanly when passed full config (as web-serve
 });
 
 // ---------------------------------------------------------------------------
-// Item 4: JsonlStore({ readOnly: true }) & read-only CLI commands on RO data_dir
+// Item 4: SqliteStore({ readOnly: true }) & read-only CLI commands on RO data_dir
 // ---------------------------------------------------------------------------
-test("Item 4: JsonlStore readOnly mode and read-only CLI commands never mutate disk and tolerate trailing half-lines in memory", async (t) => {
+test("Item 4: SqliteStore readOnly mode and read-only CLI commands never mutate disk on 0o555 canonical/", async (t) => {
   const { dir, store, config, now, datasetDir } = await seedTrainedStore(t);
-  const rawPath = store.recordPath("raw_observation");
-  const originalRaw = await fs.readFile(rawPath, "utf8");
-  const partialTail = '{"record_id":"obs_unflushed_half_line","broken":';
-  await fs.appendFile(rawPath, partialTail, "utf8");
+  const dbPath = store.dbPath;
+  store.close();
+  const originalDbBytes = await fs.readFile(dbPath);
 
-  // Lock down canonical/ & root read-only at OS level
+  // Lock down canonical/ & db file read-only at OS level
   const restorePerms = async () => {
     await fs.chmod(dir, 0o755).catch(() => {});
     await fs.chmod(path.join(dir, "canonical"), 0o755).catch(() => {});
-    await fs.chmod(rawPath, 0o644).catch(() => {});
+    await fs.chmod(dbPath, 0o644).catch(() => {});
   };
-  await fs.chmod(rawPath, 0o444);
+  await fs.chmod(dbPath, 0o444);
   await fs.chmod(path.join(dir, "canonical"), 0o555);
   try {
-    const warnings = [];
-    const roStore = await new JsonlStore(dir, {
+    const roStore = await new SqliteStore(dir, {
       readOnly: true,
-      logger: { warn: (msg) => warnings.push(msg), info() {}, error() {} },
+      logger: { warn() {}, info() {}, error() {} },
     }).init();
-    const obs = await roStore.all("raw_observation");
-    assert.ok(obs.length > 0);
-    assert.ok(warnings.some((m) => m.includes("incomplete trailing byte")));
-    await assert.rejects(roStore.writeState("should-fail", {}), /read-only/);
+    try {
+      const obs = await roStore.all("raw_observation");
+      assert.ok(obs.length > 0);
+      await assert.rejects(roStore.writeState("should-fail", {}), /read-only/);
+    } finally {
+      roStore.close();
+    }
 
-    // Disk file must remain untouched (partial tail still present on disk!)
-    assert.equal(await fs.readFile(rawPath, "utf8"), originalRaw + partialTail);
+    // Disk database must remain completely untouched
+    assert.deepEqual(await fs.readFile(dbPath), originalDbBytes);
 
     // CLI `status`, `batch export-dataset`, `batch reprocess` (dry-run) all succeed on RO dir
     const cliExportOut = path.join(os.tmpdir(), `reset-ro-export-${process.pid}-${Date.now()}`);
@@ -562,7 +563,7 @@ test("Item 4: JsonlStore readOnly mode and read-only CLI commands never mutate d
       },
     );
     assert.equal(JSON.parse(trainOut).ok, true);
-    assert.equal(await fs.readFile(rawPath, "utf8"), originalRaw + partialTail);
+    assert.deepEqual(await fs.readFile(dbPath), originalDbBytes);
   } finally {
     await restorePerms();
   }
@@ -581,7 +582,7 @@ test("Item 9: collector updates and persists outcome_revision_gate even when cur
       model: { outcome_coverage_providers: ["demo"] },
     },
   });
-  const store = await new JsonlStore(dir).init();
+  const store = await new SqliteStore(dir).init();
 
   // Seed canonical history (with confirmed outcomes), but DO NOT publish any active model!
   await new FixtureProvider({
@@ -616,7 +617,7 @@ test("Item 10: forecast-inputs reader and writer recover cleanly when crash repa
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "reset-rev-tail-"));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   const config = await loadConfig({ overrides: { runtime: { data_dir: dir } } });
-  const store = await new JsonlStore(dir).init();
+  const store = await new SqliteStore(dir).init();
   const stream = createForecastInputStream(store, { retainedInputs: 64 });
 
   const probs = Array.from({ length: 168 }, (_, i) => Math.min(0.99, (i + 1) / 200));
@@ -659,8 +660,8 @@ test("Item 10: forecast-inputs reader and writer recover cleanly when crash repa
     "utf8",
   );
 
-  // Reopen writer (repaired by JsonlStore.init -> 10 lines remain, meta.next_sequence === 12)
-  const store2 = await new JsonlStore(dir, {
+  // Reopen writer (repaired by SqliteStore.init -> 10 lines remain, meta.next_sequence === 12)
+  const store2 = await new SqliteStore(dir, {
     logger: { warn() {}, info() {}, error() {} },
   }).init();
   const stream2 = createForecastInputStream(store2, { retainedInputs: 64 });
@@ -727,7 +728,7 @@ test("Item 11: authority announcements deduplicate across signal_ref changes for
       },
     },
   });
-  const store = await new JsonlStore(dir).init();
+  const store = await new SqliteStore(dir).init();
   const ledger = createPublicationLedger(store);
 
   const range1 = halfOpenRange(
@@ -1468,49 +1469,11 @@ test("Round-2 Item 1: explicit X_ENABLED prevents X_BEARER_TOKEN_FILE from diver
 // ---------------------------------------------------------------------------
 // Round-2 Item 2: Strict '\n' commit boundary across read-only scan and writer repair
 // ---------------------------------------------------------------------------
-test("Round-2 Item 2: valid JSON without trailing newline is ignored by read-only JsonlStore identically to repairJsonlTail", async (t) => {
+test("Round-2 Item 2: valid JSON without trailing newline is ignored by published-reader identically to repairJsonlTail", async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "reset-r2-nl-"));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
-  const now = new Date("2026-07-22T18:00:00.000Z");
-  const store = await new JsonlStore(dir).init();
-  await new FixtureProvider({
-    items: generateDemoHistory({ now, days: 14 }),
-    name: "demo",
-    now: () => now,
-  }).collect(store);
-  const rawPath = store.recordPath("raw_observation");
-  const initialRecords = await store.all("raw_observation", { latestOnly: false });
-  assert.ok(initialRecords.length > 0);
 
-  // Append a syntactically valid JSON record WITHOUT a trailing '\n'
-  const extraValidRecord = structuredClone(initialRecords[0]);
-  extraValidRecord.record_id = "obs_uncommitted_no_newline";
-  extraValidRecord.revision = 1;
-  await fs.appendFile(rawPath, JSON.stringify(extraValidRecord), "utf8");
-
-  // Read-only store must ignore the uncommitted line without mutating disk
-  const roStore = await new JsonlStore(dir, {
-    readOnly: true,
-    logger: { warn() {}, info() {}, error() {} },
-  }).init();
-  const roRecords = await roStore.all("raw_observation", { latestOnly: false });
-  assert.equal(roRecords.length, initialRecords.length);
-  assert.equal(
-    roRecords.some((r) => r.record_id === "obs_uncommitted_no_newline"),
-    false,
-  );
-
-  // Writer tail repair truncates the exact same uncommitted line
-  const repairResult = await repairJsonlTail(rawPath, {
-    backupDir: path.join(dir, "corrupt-tails"),
-    logger: { warn() {}, info() {}, error() {} },
-  });
-  assert.equal(repairResult.repaired, true);
-  const rwStore = await new JsonlStore(dir).init();
-  const rwRecords = await rwStore.all("raw_observation", { latestOnly: false });
-  assert.equal(rwRecords.length, roRecords.length);
-
-  // published-reader also treats '\n' as the commit boundary on published/*.jsonl
+  // published-reader treats '\n' as the commit boundary on published/*.jsonl
   const pubEventsPath = path.join(dir, "published", "publication-events.jsonl");
   await fs.mkdir(path.dirname(pubEventsPath), { recursive: true });
   await fs.writeFile(
@@ -1521,6 +1484,15 @@ test("Round-2 Item 2: valid JSON without trailing newline is ignored by read-onl
   const pubReader = createPublishedReader(dir);
   const pubEvents = await pubReader.publicationLedger.all();
   assert.deepEqual(pubEvents.map((e) => e.sequence), [1]);
+
+  // Writer tail repair truncates the exact same uncommitted line
+  const repairResult = await repairJsonlTail(pubEventsPath, {
+    backupDir: path.join(dir, "corrupt-tails"),
+    logger: { warn() {}, info() {}, error() {} },
+  });
+  assert.equal(repairResult.repaired, true);
+  const repairedEvents = await createPublishedReader(dir).publicationLedger.all();
+  assert.deepEqual(repairedEvents.map((e) => e.sequence), [1]);
 });
 
 // ---------------------------------------------------------------------------
@@ -1935,7 +1907,7 @@ test("tzdata cross-environment stability: default/system resolves to utc, RESET_
     modelContractHash(v2HostConfig),
   );
 
-  const seedStore = await new JsonlStore(seedDir).init();
+  const seedStore = await new SqliteStore(seedDir).init();
   await new FixtureProvider({
     items: generateDemoHistory({ now, days: 42 }),
     name: "x",
@@ -1955,14 +1927,23 @@ test("tzdata cross-environment stability: default/system resolves to utc, RESET_
   await fs.mkdir(path.join(v1Dir, "audit"), { recursive: true });
   await fs.mkdir(path.join(v1Dir, "state"), { recursive: true });
   await fs.mkdir(path.join(v1Dir, "models"), { recursive: true });
-  for (const type of ["raw_observation", "normalized_signal", "event_candidate", "impact_episode", "reset_outcome"]) {
-    try {
-      await fs.copyFile(seedStore.recordPath(type), path.join(v1Dir, "records", `${type}.jsonl`));
-    } catch (error) {
-      if (error.code !== "ENOENT") throw error;
+  for (const type of ["raw_observation", "normalized_signal", "event_candidate", "reset_outcome"]) {
+    const records = await seedStore.all(type, { latestOnly: false });
+    if (records.length > 0) {
+      await fs.writeFile(
+        path.join(v1Dir, "records", `${type}.jsonl`),
+        records.map((rec) => `${JSON.stringify(rec)}\n`).join(""),
+        "utf8",
+      );
     }
   }
-  await fs.copyFile(seedStore.auditPath("coverage_assertion"), path.join(v1Dir, "audit", "coverage_assertion.jsonl"));
+  const seedCov = await seedStore.allAudit("coverage_assertion");
+  await fs.writeFile(
+    path.join(v1Dir, "audit", "coverage_assertion.jsonl"),
+    seedCov.map((rec) => `${JSON.stringify(rec)}\n`).join(""),
+    "utf8",
+  );
+  seedStore.close();
   await fs.cp(seedStore.blobsDir, path.join(v1Dir, "blobs"), { recursive: true });
   await writeJson(path.join(v1Dir, "models", "challenger.json"), legacyTrained.model);
   await writeJson(path.join(v1Dir, "state", "x-provider.json"), {
@@ -1998,7 +1979,7 @@ test("tzdata cross-environment stability: default/system resolves to utc, RESET_
   assert.ok(report.active_model);
   assert.equal(report.evaluation_summary_migrated, true);
 
-  const v2Store = await new JsonlStore(v2Dir).init();
+  const v2Store = await new SqliteStore(v2Dir).init();
   const migratedModel = await v2Store.readActiveModel();
   assert.equal(
     migratedModel.model_contract_hash,
@@ -2050,7 +2031,7 @@ test("walk-forward fold label_fingerprint matches across Node and Python and han
       },
     },
   });
-  const store = await new JsonlStore(dir).init();
+  const store = await new SqliteStore(dir).init();
   await new FixtureProvider({
     items: generateDemoHistory({ now, days: 42 }),
     name: "demo",

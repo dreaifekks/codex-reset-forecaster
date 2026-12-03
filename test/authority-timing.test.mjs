@@ -25,7 +25,7 @@ import {
 } from "../src/model/features.mjs";
 import { deriveProbabilitySlots } from "../src/model/forecast.mjs";
 import { modelContractHash } from "../src/model/contract.mjs";
-import { JsonlStore } from "../src/store/jsonl-store.mjs";
+import { SqliteStore } from "../src/store/sqlite-store.mjs";
 import {
   isResetTimingSignalActiveAt,
   isResetTimingSignalConsumed,
@@ -703,7 +703,7 @@ test("a confirmed reset consumes its announcement and anchors the next cycle", a
     configPath: "config/tibo-authority-live.json",
     overrides: { runtime: { data_dir: directory } },
   });
-  const store = await new JsonlStore(directory).init();
+  const store = await new SqliteStore(directory).init();
   const scheduled = observation(config, {
     id: "2079609157934886979",
     text:

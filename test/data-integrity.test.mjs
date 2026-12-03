@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { hashLabel, makeRecordId } from "../src/core/hash.mjs";
 import { loadConfig } from "../src/core/config.mjs";
@@ -36,14 +37,14 @@ import {
 } from "../src/providers/raw.mjs";
 import { XSearchGatewayProvider } from "../src/providers/x-search-gateway-provider.mjs";
 import { XProvider } from "../src/providers/x-provider.mjs";
-import { JsonlStore } from "../src/store/jsonl-store.mjs";
+import { SqliteStore } from "../src/store/sqlite-store.mjs";
 
 async function temporaryStore(t, prefix) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
   t.after(() => fs.rm(directory, { recursive: true, force: true }));
   return {
     directory,
-    store: await new JsonlStore(directory).init(),
+    store: await new SqliteStore(directory).init(),
   };
 }
 
@@ -206,13 +207,23 @@ test("coverage evidence is reverified and immutable blob collisions fail closed"
   };
   const manifestHash = hashLabel(manifest);
   const manifestRef = await store.writeBlob("coverage-reverify", "fixed-id", manifest);
+  // Content-addressed deduplication: identical payload with different idHint yields the same blob ref
+  const dedupRef = await store.writeBlob("coverage-reverify", "other-timestamp-hint", manifest);
+  assert.equal(dedupRef, manifestRef);
+  // On-disk tamper at the content-addressed blob path fails closed on rewrite
+  const [tamperNs, tamperFile] = manifestRef.slice("blob://".length).split("/");
+  const tamperPath = path.join(store.blobsDir, tamperNs, tamperFile);
+  await fs.writeFile(
+    tamperPath,
+    `${JSON.stringify({ ...manifest, records: ["tampered"] })}\n`,
+    "utf8",
+  );
   await assert.rejects(
-    store.writeBlob("coverage-reverify", "fixed-id", {
-      ...manifest,
-      records: ["tampered"],
-    }),
+    store.writeBlob("coverage-reverify", "fixed-id", manifest),
     /collision or corruption/,
   );
+  // Restore clean blob before continuing coverage verification
+  await fs.writeFile(tamperPath, `${JSON.stringify(manifest)}\n`, "utf8");
   const assertion = await addCoverageAssertion(store, {
     provider: "verified-source",
     start: "2026-07-02T00:00:00Z",
@@ -1018,11 +1029,34 @@ test("outcome revisions preserve a legacy record ID after a natural-key migratio
     data: legacyData,
   });
   assert.notEqual(legacyOutcome.record_id, currentOutcome.record_id);
-  await fs.appendFile(
-    store.recordPath("reset_outcome"),
-    `${JSON.stringify(legacyOutcome)}\n`,
-    "utf8",
-  );
+  const rawDb = new DatabaseSync(store.dbPath);
+  try {
+    rawDb.prepare(`
+      INSERT INTO canonical_records (
+        record_type, record_id, revision, seq,
+        supersedes_record_id, supersedes_revision, created_at, is_latest,
+        available_at, published_at, ingest_provider, provider_item_id,
+        author_identity_id, producer_name, producer_version,
+        producer_config_hash, semantic_policy_hash, event_type, payload_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, NULL, NULL, NULL, NULL, ?, ?, NULL, NULL, ?, ?)
+    `).run(
+      "reset_outcome",
+      legacyOutcome.record_id,
+      legacyOutcome.revision,
+      999999,
+      null,
+      null,
+      legacyOutcome.created_at,
+      legacyOutcome.data.known_at,
+      legacyOutcome.producer.name,
+      legacyOutcome.producer.version,
+      legacyOutcome.data.event_type,
+      JSON.stringify(legacyOutcome),
+    );
+  } finally {
+    rawDb.close();
+  }
+  store.clearRecordCaches();
 
   const migrated = await adjudicateOutcomes(store, config, {
     now: new Date("2026-07-20T10:10:00Z"),

@@ -160,11 +160,13 @@ export async function appendRawObservationRevision(store, item, {
   rawPayload = item.raw ?? item,
 }) {
   const providerItemId = String(item.provider_item_id);
-  const previous = (await store.all("raw_observation"))
-    .find((record) =>
-      record.data.ingest_provider === providerName &&
-      record.data.provider_item_id === providerItemId
-    ) ?? null;
+  const previous = typeof store.findLatestByProviderItem === "function"
+    ? await store.findLatestByProviderItem(providerName, providerItemId)
+    : (await store.all("raw_observation"))
+        .find((record) =>
+          record.data.ingest_provider === providerName &&
+          record.data.provider_item_id === providerItemId
+        ) ?? null;
   const materialHash = rawObservationMaterialHash(item);
   const previousMaterialHash = previous?.data.material_hash ??
     (previous ? rawObservationMaterialHash(previous) : null);

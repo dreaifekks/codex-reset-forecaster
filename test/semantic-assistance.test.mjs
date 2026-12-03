@@ -19,7 +19,7 @@ import {
 import {
   semanticTimingPhaseHasWrapperSupport,
 } from "../src/semantic-assistance/phase-policy.mjs";
-import { JsonlStore } from "../src/store/jsonl-store.mjs";
+import { SqliteStore } from "../src/store/sqlite-store.mjs";
 
 function response(payload, { status = 200 } = {}) {
   return Response.json(payload, { status });
@@ -268,7 +268,7 @@ test("semantic quote assistance creates only a primary started signal with exact
   const tokenFile = path.join(directory, "token");
   await fs.writeFile(tokenFile, "tokenflux-test-key\n", { mode: 0o600 });
   const config = await enabledConfig(tokenFile, directory);
-  const store = await new JsonlStore(directory).init();
+  const store = await new SqliteStore(directory).init();
   const quoted = observation(
     "Codex usage limits were reset for all paid users.",
     "semantic-source",
@@ -373,7 +373,7 @@ test("semantic assistance errors and completion attempts fall back without promo
     const tokenFile = path.join(directory, "token");
     await fs.writeFile(tokenFile, "tokenflux-test-key\n", { mode: 0o600 });
     const config = await enabledConfig(tokenFile, directory);
-    const store = await new JsonlStore(directory).init();
+    const store = await new SqliteStore(directory).init();
     const quoted = observation(
       "Codex usage limits were reset for all paid users.",
       `fallback-source-${mode}`,
@@ -472,7 +472,7 @@ test("semantic assistance candidate gate rejects inherited, narrow, banked, comm
     const tokenFile = path.join(directory, "token");
     await fs.writeFile(tokenFile, "tokenflux-test-key\n", { mode: 0o600 });
     const config = await enabledConfig(tokenFile, directory);
-    const store = await new JsonlStore(directory).init();
+    const store = await new SqliteStore(directory).init();
     const sourceId = `gate-source-${entry.name}`;
     const quoted = observation(
       "Codex usage limits were reset for all paid users.",

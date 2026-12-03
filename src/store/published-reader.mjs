@@ -146,7 +146,7 @@ function parseCalibrationProfilesJson(raw) {
 /**
  * Strictly read-only, fs.stat-cached reader over <data_dir>/published/
  * (and versioned read-only model bundles under <data_dir>/models/bundles/<hash>/)
- * for forecaster-web. Zero JsonlStore, zero writes, zero canonical scans.
+ * for forecaster-web. Zero SqliteStore, zero node:sqlite, zero writes, zero canonical scans.
  */
 export function createPublishedReader(dataDir) {
   const resolvedDataDir = path.resolve(dataDir);

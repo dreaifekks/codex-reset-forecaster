@@ -3,7 +3,10 @@
 ## Local verification
 
 The runtime has no third-party package dependencies and requires Node.js 22 or
-newer.
+newer (using built-in `node:sqlite` in Plane 2 / Plane 3; npm scripts and
+`compose.yaml`'s `COLLECTOR_NODE_OPTIONS` pass
+`--disable-warning=ExperimentalWarning` to suppress Node 22's SQLite experimental
+warning).
 
 ```bash
 npm test
@@ -1288,12 +1291,14 @@ three fixed object keys:
 - `<prefix>datasets/latest.tar.gz` — exported `training-bundle/1` directory.
 - `<prefix>models/latest.tar.gz` — trained `model-bundle/1` directory.
 - `<prefix>snapshots/state-latest.tar.gz` — full runtime backup covering
-  `canonical/`, `blobs/`, `models/`, `published/`, `delivery/`, `state/`, plus
-  optional `bots/zh-CN/` and `bots/en/` Telegram bot state directories
-  (streamed directly through gzip in fixed order `state/` → `delivery/` /
-  `models/` / `canonical/` / `blobs/` / `bots/` → `published/` last, excluding
-  `.tmp*` files while preserving exact notification cursors and `/watch`
-  subscribers).
+  `canonical/` (with `canonical/canonical.sqlite` produced online via `node:sqlite`
+  `backup()` and switched to single-file `DELETE` journal mode so zero
+  `-wal`/`-shm`/`-journal` sidecars enter the archive), `canonical/blobs/`,
+  `models/`, `published/`, `delivery/`, `state/`, plus optional `bots/zh-CN/` and
+  `bots/en/` Telegram bot state directories (streamed directly through gzip in
+  fixed order `state/` → `delivery/` / `models/` / `canonical/` / `bots/` →
+  `published/` last, excluding `.tmp*` and SQLite sidecar files while preserving
+  exact notification cursors and `/watch` subscribers).
 
 ### Credentials and collector configuration
 
@@ -1447,7 +1452,9 @@ docker compose -f compose.yaml -f compose.cloudflare.yaml \
 docker compose -f compose.yaml -f compose.cloudflare.yaml up -d
 ```
 
-`batch s3-restore` stages extraction and verifies write permissions inside
+`batch s3-restore` stages extraction, verifies SQLite integrity (`PRAGMA quick_check`
+and canonical read smoke check on staged `canonical/canonical.sqlite`), and verifies
+write permissions inside
 *every* target directory (`/data` and any configured Bot volumes) before
 swapping any live target—guaranteeing same-filesystem renames without `EXDEV`
 and rolling back already-swapped sibling directories if a later target fails
@@ -1461,6 +1468,60 @@ publication cursor, `GET /api/notifications/events` returns HTTP `409`
 (`publication_cursor_reset_required`, `reason: "ahead_of_tail"`,
 `tail_sequence`), and the bot silently realigns its cursor to `tail_sequence`
 while keeping all subscribers intact.
+
+## Migrating a v0.8.0 JSONL v2 volume to SQLite (`migrate-v2`)
+
+`migrate-v2` performs a strictly read-only, slimming migration from an existing
+v0.8.0 JSONL v2 data directory (`canonical/*.jsonl` + `state/normalization.json`)
+into a fresh SQLite v2 data directory (`canonical/canonical.sqlite` +
+`canonical/blobs/`).
+
+What it strips:
+
+- `application/vnd.reset-provider-health+json` probe observations;
+- `canonical/impact_episode.jsonl` (now computed purely in memory at snapshot
+  materialization time);
+- unreferenced dead `normalized_signal` records from retired extractors and
+  unreferenced `event_candidate` records from retired deduplication versions
+  (while retaining 100% of records referenced by any `reset_outcome`,
+  `published/publication-events.jsonl`, or `state/reset-review.json`);
+- unreferenced orphan blobs under `canonical/blobs/` (copying only transitively
+  reachable blobs with their exact original filenames);
+- `state/normalization.json` (replaced by SQLite `normalization_cursors` pre-warmed
+  for the current extractor version) and `state/corrupt-tails/`.
+
+What it preserves verbatim:
+
+- all non-health `raw_observation`, `reset_outcome`, and `coverage_assertion`
+  records, plus all current-contract and referenced `normalized_signal` and
+  `event_candidate` revision chains;
+- `models/`, `published/`, `delivery/`, and non-normalization `state/*.json`
+  files (so `model_contract_hash`, active models, and notification cursors remain
+  unchanged);
+- verified offline projection (`collectAndProject(..., { collect: false, process: false, projectNotifications: true })`)
+  emitting zero duplicate notifications against the migrated baseline.
+
+```bash
+# 1. Stop the running v0.8.0 stack so the source volume is quiescent
+docker compose stop
+
+# 2. Create the new SQLite data volume and initialize ownership for UID/GID 1000
+docker volume create codex-reset-forecaster-data-v2-sqlite
+docker run --rm -u 0:0 -v codex-reset-forecaster-data-v2-sqlite:/v2-sqlite \
+  node:22-alpine chown 1000:1000 /v2-sqlite
+
+# 3. Run the strictly read-only slimming migration
+docker compose run --rm --no-deps \
+  -v codex-reset-forecaster-data-v2:/v2-jsonl:ro \
+  -v codex-reset-forecaster-data-v2-sqlite:/v2-sqlite \
+  forecaster-collector \
+  npm run migrate:v2 -- --source /v2-jsonl --target /v2-sqlite
+
+# 4. Point .env RESET_DATA_VOLUME=codex-reset-forecaster-data-v2-sqlite and start
+docker compose up --build -d --remove-orphans
+```
+
+Outside Docker, run directly with `npm run migrate:v2 -- --source /path/to/old-v2 --target /path/to/new-sqlite`.
 
 ## Migrating a v1 data volume to v2 (lossless, zero duplicate alerts)
 

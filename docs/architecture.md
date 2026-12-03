@@ -25,11 +25,13 @@ Each adapter implements the conceptual interface:
 ```text
 poll(cursor) -> RawItem[]
 normalize(raw) -> raw_observation
-health() -> source-health observation
+health() -> mutable provider state diagnostics (<provider>-provider.json)
 ```
 
 Adapters own cursors, network retries, idempotent collection, canonical URLs, and
-raw payload references. They do not decide whether a reset is likely.
+raw payload references. They do not decide whether a reset is likely, and routine
+provider health checks stay in mutable provider state rather than appending
+canonical `raw_observation` rows.
 
 Initial provider classes may include:
 
@@ -104,10 +106,12 @@ expiry.
 
 ### 2. Append-only intelligence log
 
-Every collection, extraction, event hypothesis, outcome, feature snapshot,
-prediction, and prediction settlement is written as an immutable, versioned
-record. This permits exact as-of replay and prevents a late backfill from silently
-changing an old forecast.
+Every persisted canonical fact (`raw_observation`, `normalized_signal`,
+`event_candidate`, `reset_outcome`) and immutable coverage assertion is written as
+an append-only, versioned record inside `<data_dir>/canonical/canonical.sqlite`
+(using Node 22 built-in `node:sqlite` in WAL mode) together with content-addressed
+raw payload blobs under `<data_dir>/canonical/blobs/`. This permits exact as-of
+replay and prevents a late backfill from silently changing an old forecast.
 
 ### 3. Claim extraction
 
@@ -178,16 +182,16 @@ summarized, supporting, or contradicting. Event-candidate evidence uses
 `provenance_relation: "reply"` for the parent-bound reply case. Twenty derivative
 reports from one original post remain one independent evidence root.
 
-Experience issues and recoveries are additionally folded into versioned,
-append-only `impact_episode` revisions before event-candidate linking; the
-projection does not depend on a candidate becoming a confirmed event. Episode
-construction operates on current extractor-compatible normalized revisions and
-independent evidence roots, applies a bounded temporal clustering gap, and binds
-its policy, taxonomy, extractor, and deduplication contracts. Its
-freshness-decayed pressure preserves severity, scope, persistence, and lifecycle
-movement without turning copied-post volume into impact. The pressure is a
-display/audit measurement for follow-up tracking; it is not an estimate of reset
-probability and is not part of the current champion feature vector.
+Experience issues and recoveries are folded in memory into projected
+`impact_episodes` during serving-snapshot materialization rather than persisted as
+canonical records; the projection does not depend on a candidate becoming a
+confirmed event. Episode construction operates on current extractor-compatible
+normalized revisions and independent evidence roots, applies a bounded temporal
+clustering gap, and binds its policy, taxonomy, extractor, and deduplication
+contracts. Its freshness-decayed pressure preserves severity, scope, persistence,
+and lifecycle movement without turning copied-post volume into impact. The pressure
+is a display/audit measurement for follow-up tracking; it is not an estimate of
+reset probability and is not part of the current champion feature vector.
 
 ### 5. As-of feature builder
 
@@ -499,8 +503,9 @@ physically decoupled planes sharing one compact v2 data root:
 
 1. **Plane 1 — `forecaster-web` (`src/web-server.mjs` + `src/web/app.mjs`)**
    - Strictly read-only HTTP server (< 80 MB target RSS, `mem_limit: 256m`).
-   - Zero transitive imports of `JsonlStore`, `src/providers/*`, `src/pipeline/*`,
-     `src/model/training.mjs`, `src/model/evaluation.mjs`, or `node:worker_threads`.
+   - Zero static or transitive imports of `node:sqlite`, `SqliteStore`,
+     `src/providers/*`, `src/pipeline/*`, `src/model/training.mjs`,
+     `src/model/evaluation.mjs`, or `node:worker_threads`.
    - Reads only pre-materialized files under `<data_dir>/published/` via `fs.stat`
      caching (`serving-snapshot.json`, `calibration-profiles.json`,
      `evaluation-summary.json`, `publication-events.jsonl`, bounded
@@ -510,26 +515,39 @@ physically decoupled planes sharing one compact v2 data root:
      (`traffic-monitor.json`, optional `web-push.json`). Never writes to
      `canonical/` or `published/`.
 2. **Plane 2 — `forecaster-collector` (`src/collector.mjs` + `src/pipeline/collect-and-project.mjs`)**
-   - Single online canonical writer (~100–150 MB target RSS, `mem_limit: 512m`).
+   - Single online canonical writer (~100–150 MB target RSS, `mem_limit: 512m`)
+     backed by `SqliteStore` (`<data_dir>/canonical/canonical.sqlite`, Node 22
+     built-in `node:sqlite` in WAL mode) plus content-addressed
+     `<data_dir>/canonical/blobs/`.
    - Runs every 10 minutes (`scheduler_interval_minutes`) and on startup
-     (`run_on_start`): collects online providers, extracts/reviews/links/adjudicates
-     canonical records, hot-reloads `<data_dir>/models/active-model.json` without
-     restart, computes 168-slot features in memory, runs portable inference plus
-     post-outcome refractory and authority-timing conditioning, atomically writes
-     `<data_dir>/published/serving-snapshot.json`, appends to
-     `published/publication-events.jsonl` and bounded `published/forecast-inputs.jsonl`
-     (default 2,016 entries ≈ 14 days), and maintains `<data_dir>/state/collector-runtime.json`
-     for container health checks (`src/collector-healthcheck.mjs`).
-   - Startup JSONL tail self-healing (`src/store/jsonl-repair.mjs`): detects
-     power-loss partial trailing JSONL lines, backs them up under
-     `<data_dir>/state/corrupt-tails/`, truncates cleanly to the last newline, and
-     `fsync`s so recovery never loops.
-   - Never persists `feature_snapshot.jsonl`, unbounded `prediction.jsonl`,
+     (`run_on_start`): collects online providers (keeping routine health diagnostics
+     in `<provider>-provider.json` state), runs `processRecords` with an
+     incremental watermark short-circuit (skipping full canonical scans on idle
+     rounds when canonical watermarks, config contract, `normalization_cursors`
+     generation, future-observation checks, and due `reset-review` retries are
+     unchanged), hot-reloads `<data_dir>/models/active-model.json` without
+     restart, computes 168-slot features and ranked `impact_episodes` in memory,
+     runs portable inference plus post-outcome refractory and authority-timing
+     conditioning, atomically writes `<data_dir>/published/serving-snapshot.json`,
+     appends to `published/publication-events.jsonl` and bounded
+     `published/forecast-inputs.jsonl` (default 2,016 entries ≈ 14 days), and
+     maintains `<data_dir>/state/collector-runtime.json` for container health
+     checks (`src/collector-healthcheck.mjs`).
+   - Startup JSONL tail self-healing (`src/store/jsonl-repair.mjs`): applies to
+     `<data_dir>/published/*.jsonl`, detecting power-loss partial trailing lines,
+     backing them up under `<data_dir>/state/corrupt-tails/`, truncating cleanly
+     to the last newline, and `fsync`ing so recovery never loops.
+   - S3/R2 online hot backups use `node:sqlite` `backup()` to copy a consistent
+     single-file `DELETE`-mode `canonical/canonical.sqlite` (zero `-wal`/`-shm`
+     sidecars) without pausing live WAL writes.
+   - Never persists `feature_snapshot.jsonl`, `impact_episode.jsonl`,
+     `state/normalization.json`, unbounded `prediction.jsonl`,
      `prediction_settlement.jsonl`, or `blobs/issued-evaluation/`, and never runs
      online training or walk-forward evaluation.
 3. **Plane 3 — Compute-agnostic offline `batch` (`training-bundle/1` ↔ `model-bundle/1`)**
    - `batch export-dataset` exports a self-contained `training-bundle/1` directory
-     from `<data_dir>/canonical/` (read-only).
+     from `<data_dir>/canonical/canonical.sqlite` strictly read-only (`readOnly: true`,
+     safe against `0o555` read-only mounts).
    - Any compute backend (Node CPU `batch train`, local GPU, or Colab GPU/TPU via
      `scripts/train_external.py`) consumes only `training-bundle/1` and emits a
      hash-verified `model-bundle/1` containing `model.json` (`portable-model/1`:

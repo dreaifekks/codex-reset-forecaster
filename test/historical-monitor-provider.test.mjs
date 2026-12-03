@@ -20,7 +20,7 @@ import {
   coverageAssertions,
   verifyCoverageAssertionEvidence,
 } from "../src/pipeline/coverage.mjs";
-import { JsonlStore } from "../src/store/jsonl-store.mjs";
+import { SqliteStore } from "../src/store/sqlite-store.mjs";
 
 const ITEMS = [
   {
@@ -131,7 +131,7 @@ async function authoritativeHarness(t) {
     } },
     model: { outcome_coverage_providers: ["historical_monitor"] },
   } });
-  const store = await new JsonlStore(directory).init();
+  const store = await new SqliteStore(directory).init();
   const provider = new HistoricalMonitorProvider({
     config: config.providers.historical_monitor,
     target: config.target,
@@ -235,7 +235,7 @@ test("historical monitor preserves source evidence without treating its date gri
       headers: { "content-type": "application/json" },
     });
   };
-  const store = await new JsonlStore(directory).init();
+  const store = await new SqliteStore(directory).init();
   const provider = new HistoricalMonitorProvider({
     config: config.providers.historical_monitor,
     fetchFn,
