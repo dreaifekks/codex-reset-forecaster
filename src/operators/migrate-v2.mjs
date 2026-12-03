@@ -242,30 +242,6 @@ async function directorySizeBytes(rootDir) {
 }
 
 /**
- * Orders records by revision ascending within each identity while preserving
- * the original relative order of first appearance, so append-only chains always
- * insert rev 1 before rev 2..N.
- */
-function orderRevisionChains(records, identityFn = (rec) => rec.record_id) {
-  const groups = new Map();
-  for (const rec of records) {
-    const id = identityFn(rec);
-    let list = groups.get(id);
-    if (!list) {
-      list = [];
-      groups.set(id, list);
-    }
-    list.push(rec);
-  }
-  const ordered = [];
-  for (const list of groups.values()) {
-    list.sort((left, right) => Number(left.revision) - Number(right.revision));
-    ordered.push(...list);
-  }
-  return ordered;
-}
-
-/**
  * Slimming, strictly read-only migration from v0.8.0 JSONL v2 layout into
  * SQLite v2 layout (`canonical/canonical.sqlite` + `canonical/blobs/`).
  *
@@ -362,20 +338,18 @@ export async function migrateV2ToSqlite({
     countFilesRecursive(srcBlobsDir),
   ]);
 
-  // 1. Filter raw_observation: drop health probe noise
+  // 1. Filter raw_observation: drop health probe noise (preserving file order)
   let droppedHealthObservations = 0;
-  const retainedRaw = orderRevisionChains(
-    rawParsed.records.filter((record) => {
-      if (record?.data?.content?.media_type === PROVIDER_HEALTH_MEDIA_TYPE) {
-        droppedHealthObservations += 1;
-        return false;
-      }
-      return true;
-    }),
-  );
+  const retainedRaw = rawParsed.records.filter((record) => {
+    if (record?.data?.content?.media_type === PROVIDER_HEALTH_MEDIA_TYPE) {
+      droppedHealthObservations += 1;
+      return false;
+    }
+    return true;
+  });
 
-  // 2. Retain all reset_outcome records & collect referenced candidates
-  const retainedOutcomes = orderRevisionChains(outcomeParsed.records);
+  // 2. Retain all reset_outcome records (preserving file order) & collect referenced candidates
+  const retainedOutcomes = outcomeParsed.records;
   const referencedCandidateIds = new Set();
   for (const outcome of retainedOutcomes) {
     for (const ref of outcome?.data?.candidate_refs ?? []) {
@@ -405,7 +379,6 @@ export async function migrateV2ToSqlite({
           candidate?.producer?.config_hash === expectedLinkerConfigHash,
       );
     if (!keep) continue;
-    versions.sort((left, right) => Number(left.revision) - Number(right.revision));
     retainedCandidates.push(...versions);
   }
 
@@ -446,14 +419,8 @@ export async function migrateV2ToSqlite({
       referencedSignalIds.has(recordId) ||
       versions.some((signal) => matchesCurrentSignalContract(signal));
     if (!keep) continue;
-    versions.sort((left, right) => Number(left.revision) - Number(right.revision));
     retainedSignals.push(...versions);
   }
-
-  const orderedCoverage = orderRevisionChains(
-    coverageParsed.records,
-    (rec) => rec.assertion_id ?? rec.event_id,
-  );
 
   // Initialize target store
   const targetStore = new SqliteStore(absTarget, { logger });
@@ -470,34 +437,40 @@ export async function migrateV2ToSqlite({
       source_bytes: sourceBytes,
       target_bytes: 0,
       bytes_saved: 0,
+      deduplicated_same_revision: 0,
       canonical: {
         raw_observation: {
           source: rawParsed.records.length,
-          migrated: retainedRaw.length,
+          migrated: 0,
           dropped_health: droppedHealthObservations,
+          deduplicated_same_revision: 0,
           dropped_trailing_bytes: rawParsed.droppedTrailingBytes,
         },
         normalized_signal: {
           source: signalParsed.records.length,
-          migrated: retainedSignals.length,
+          migrated: 0,
           dropped_obsolete: signalParsed.records.length - retainedSignals.length,
+          deduplicated_same_revision: 0,
           dropped_trailing_bytes: signalParsed.droppedTrailingBytes,
         },
         event_candidate: {
           source: candidateParsed.records.length,
-          migrated: retainedCandidates.length,
+          migrated: 0,
           dropped_obsolete:
             candidateParsed.records.length - retainedCandidates.length,
+          deduplicated_same_revision: 0,
           dropped_trailing_bytes: candidateParsed.droppedTrailingBytes,
         },
         reset_outcome: {
           source: outcomeParsed.records.length,
-          migrated: retainedOutcomes.length,
+          migrated: 0,
+          deduplicated_same_revision: 0,
           dropped_trailing_bytes: outcomeParsed.droppedTrailingBytes,
         },
         coverage_assertion: {
           source: coverageParsed.records.length,
-          migrated: orderedCoverage.length,
+          migrated: 0,
+          deduplicated_same_revision: 0,
           dropped_trailing_bytes: coverageParsed.droppedTrailingBytes,
         },
       },
@@ -534,29 +507,63 @@ export async function migrateV2ToSqlite({
       for (const rel of refs) enqueueBlobRef(rel, required);
     }
 
-    // Write retained canonical records into canonical/canonical.sqlite
-    if (retainedRaw.length > 0) {
-      await targetStore.appendMany(retainedRaw);
-      for (const rec of retainedRaw) enqueueBlobsFromValue(rec, false);
-    }
-    if (retainedSignals.length > 0) {
-      await targetStore.appendMany(retainedSignals);
-      for (const rec of retainedSignals) enqueueBlobsFromValue(rec, false);
-    }
-    if (retainedCandidates.length > 0) {
-      await targetStore.appendMany(retainedCandidates);
-      for (const rec of retainedCandidates) enqueueBlobsFromValue(rec, false);
-    }
-    if (retainedOutcomes.length > 0) {
-      await targetStore.appendMany(retainedOutcomes);
-      for (const rec of retainedOutcomes) enqueueBlobsFromValue(rec, false);
-    }
-    for (const rec of orderedCoverage) {
-      await targetStore.appendAudit("coverage_assertion", rec);
+    // Bulk-import retained historical canonical & audit records in single transactions
+    // per table (envelope-checked, last-line-wins folding for duplicate (id, rev)).
+    const rawImport = await targetStore.importHistoricalRecords(
+      "raw_observation",
+      retainedRaw,
+    );
+    for (const rec of rawImport.records) enqueueBlobsFromValue(rec, false);
+
+    const signalImport = await targetStore.importHistoricalRecords(
+      "normalized_signal",
+      retainedSignals,
+    );
+    for (const rec of signalImport.records) enqueueBlobsFromValue(rec, false);
+
+    const candidateImport = await targetStore.importHistoricalRecords(
+      "event_candidate",
+      retainedCandidates,
+    );
+    for (const rec of candidateImport.records) enqueueBlobsFromValue(rec, false);
+
+    const outcomeImport = await targetStore.importHistoricalRecords(
+      "reset_outcome",
+      retainedOutcomes,
+    );
+    for (const rec of outcomeImport.records) enqueueBlobsFromValue(rec, false);
+
+    const coverageImport = await targetStore.importHistoricalAudit(
+      "coverage_assertion",
+      coverageParsed.records,
+    );
+    for (const rec of coverageImport.events) {
       const isActiveNegativeCoverage =
         rec?.adequacy === "negative_label_eligible" && rec?.revoked !== true;
       enqueueBlobsFromValue(rec, isActiveNegativeCoverage);
     }
+
+    report.canonical.raw_observation.migrated = rawImport.imported;
+    report.canonical.raw_observation.deduplicated_same_revision =
+      rawImport.deduplicated_same_revision;
+    report.canonical.normalized_signal.migrated = signalImport.imported;
+    report.canonical.normalized_signal.deduplicated_same_revision =
+      signalImport.deduplicated_same_revision;
+    report.canonical.event_candidate.migrated = candidateImport.imported;
+    report.canonical.event_candidate.deduplicated_same_revision =
+      candidateImport.deduplicated_same_revision;
+    report.canonical.reset_outcome.migrated = outcomeImport.imported;
+    report.canonical.reset_outcome.deduplicated_same_revision =
+      outcomeImport.deduplicated_same_revision;
+    report.canonical.coverage_assertion.migrated = coverageImport.imported;
+    report.canonical.coverage_assertion.deduplicated_same_revision =
+      coverageImport.deduplicated_same_revision;
+    report.deduplicated_same_revision =
+      rawImport.deduplicated_same_revision +
+      signalImport.deduplicated_same_revision +
+      candidateImport.deduplicated_same_revision +
+      outcomeImport.deduplicated_same_revision +
+      coverageImport.deduplicated_same_revision;
 
     // Seed normalization_cursors strictly from verified evidence of completion:
     // - Current `versionKey` cursor is written ONLY if source state/normalization.json
@@ -566,10 +573,10 @@ export async function migrateV2ToSqlite({
     //   a `__migrated_prior__` marker so previouslyProcessedRefs preserves anti-backdating
     //   (`available_at = now`) on re-extraction without forging a current-version cursor.
     // - Unextracted observations receive NO cursor so the first live tick extracts them.
-    if (retainedRaw.length > 0 && config?.extractor) {
+    if (rawImport.records.length > 0 && config?.extractor) {
       const versionKey = normalizationVersionKey(config);
       const observationsByExactRef = new Map(
-        retainedRaw.map((obs) => [`${obs.record_id}@${obs.revision}`, obs]),
+        rawImport.records.map((obs) => [`${obs.record_id}@${obs.revision}`, obs]),
       );
       const normState = await readJsonIfExists(
         path.join(srcStateDir, "normalization.json"),
@@ -595,8 +602,12 @@ export async function migrateV2ToSqlite({
       for (const signal of signalParsed.records) {
         const firstRef = signal?.data?.observation_refs?.[0];
         if (!firstRef?.record_id || firstRef?.revision == null) continue;
+        allPriorProcessedRefs.add(`${firstRef.record_id}@${firstRef.revision}`);
+      }
+      for (const signal of signalImport.records) {
+        const firstRef = signal?.data?.observation_refs?.[0];
+        if (!firstRef?.record_id || firstRef?.revision == null) continue;
         const obsKey = `${firstRef.record_id}@${firstRef.revision}`;
-        allPriorProcessedRefs.add(obsKey);
         if (matchesCurrentSignalContract(signal)) {
           const priorSig = currentSignalsByObsRef.get(obsKey);
           const createdCmp = priorSig
@@ -612,7 +623,7 @@ export async function migrateV2ToSqlite({
         }
       }
 
-      const eligibleObs = retainedRaw.filter((observation) =>
+      const eligibleObs = rawImport.records.filter((observation) =>
         primaryEvidenceAllowed(observation, config),
       );
       const cursorEntries = [];
@@ -729,8 +740,8 @@ export async function migrateV2ToSqlite({
     }
 
     // Transitive BFS copy of ONLY referenced blobs (preserving exact filenames!)
-    while (blobQueue.length > 0) {
-      const relBlob = blobQueue.shift();
+    for (let queueIndex = 0; queueIndex < blobQueue.length; queueIndex += 1) {
+      const relBlob = blobQueue[queueIndex];
       const meta = blobRequirements.get(relBlob);
       if (!meta || meta.processed) continue;
       meta.processed = true;

@@ -1114,3 +1114,261 @@ test("migrate-v2 preserves nested publication/projection signal refs, semantic-r
     `resolved|reply:${parentV1.record_id}:2`,
   );
 });
+
+test("migrate-v2 migrates legacy 0.2.3 signals without semantic_policy_hash, 0.1.0/0.3.1->0.3.2 reset_outcome chains, and duplicate (record_id, revision) event_candidate rows with clean offline projection", async (t) => {
+  const fixture = await buildRealisticLegacyV2Dir(t);
+  const legacyDir = fixture.legacyDir;
+
+  const readJsonl = async (relPath) =>
+    (await fs.readFile(path.join(legacyDir, relPath), "utf8"))
+      .trim()
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line));
+
+  const sigLines = await readJsonl("canonical/normalized_signal.jsonl");
+  const candLines = await readJsonl("canonical/event_candidate.jsonl");
+  const outcomeLines = await readJsonl("canonical/reset_outcome.jsonl");
+
+  // 1. Legacy v0.2.3 normalized_signal WITHOUT extraction.semantic_policy_hash
+  //    (referenced by a legacy event_candidate referenced by an early reset_outcome rev 1)
+  const templateSig = sigLines[0];
+  const legacy023Sig = {
+    ...structuredClone(templateSig),
+    record_id: "sig_legacy_023_hist",
+    revision: 1,
+    supersedes: null,
+    created_at: "2026-07-05T10:00:00.000Z",
+    producer: { name: "rule-claim-extractor", version: "0.2.3", config_hash: null },
+    data: {
+      ...structuredClone(templateSig.data),
+      available_at: "2026-07-05T10:00:00.000Z",
+      extraction: {
+        model: "rule-claim-extractor",
+        model_version: "0.2.3",
+        prompt_version: "rules-0.2.3",
+        confidence: 0.92,
+      },
+    },
+  };
+  delete legacy023Sig.data.extraction.semantic_policy_hash;
+
+  // 2. Duplicate (record_id, revision) historical event_candidate rows:
+  //    (a) Chain rev 1..10 where rev 9 appears TWICE with different created_at/as_of,
+  //        followed by rev 10 (exact production evt_0facf4296b8ea1093745e452 pattern)
+  //    (b) Chain rev 1..2 where the LATEST rev 2 appears TWICE (last-line-wins latest)
+  const templateCand = candLines[0];
+  const dupChainId = "evt_0facf4296b8ea1093745e452";
+  const makeDupCand = (id, rev, asOf, createdAt = asOf, extraEvidence = []) => ({
+    ...structuredClone(templateCand),
+    record_id: id,
+    revision: rev,
+    supersedes: rev === 1 ? null : { record_id: id, revision: rev - 1 },
+    created_at: createdAt,
+    producer: producer("event-linker", "0.3.1", {
+      deduplication_version: fixture.seedConfig.deduplication_version,
+    }),
+    data: {
+      ...structuredClone(templateCand.data),
+      as_of: asOf,
+      event_cluster_id: `cluster_${id}`,
+      evidence: [
+        { signal_ref: { record_id: legacy023Sig.record_id, revision: 1 }, role: "supporting" },
+        ...extraEvidence,
+      ],
+    },
+  });
+
+  const dupChainRecords = [];
+  for (let rev = 1; rev <= 8; rev += 1) {
+    dupChainRecords.push(
+      makeDupCand(dupChainId, rev, `2026-07-25T0${rev}:00:00.000Z`),
+    );
+  }
+  // Duplicate rev 9 lines (first lost, second wins!)
+  dupChainRecords.push(
+    makeDupCand(
+      dupChainId,
+      9,
+      "2026-07-25T09:00:00.000Z",
+      "2026-07-25T09:00:05.000Z",
+    ),
+  );
+  dupChainRecords.push(
+    makeDupCand(
+      dupChainId,
+      9,
+      "2026-07-25T09:04:00.000Z",
+      "2026-07-25T09:04:05.000Z",
+    ),
+  );
+  dupChainRecords.push(
+    makeDupCand(dupChainId, 10, "2026-07-25T10:00:00.000Z"),
+  );
+
+  const dupLatestId = "evt_legacy_dup_latest";
+  const dupLatestRecords = [
+    makeDupCand(dupLatestId, 1, "2026-07-26T01:00:00.000Z"),
+    makeDupCand(dupLatestId, 2, "2026-07-26T02:00:00.000Z", "2026-07-26T02:00:01.000Z"),
+    makeDupCand(dupLatestId, 2, "2026-07-26T02:15:00.000Z", "2026-07-26T02:15:01.000Z"),
+  ];
+
+  // 3. Historical 0.1.0 -> 0.3.1 -> 0.3.2 reset_outcome revision chain:
+  //    rev 1 (0.1.0) & rev 2 (0.3.1) lack event_identity & label_policy_version
+  //    (rejected by current assertCanonicalRecord), superseded by rev 3 (valid 0.3.2)
+  const confirmedIdx = outcomeLines.findIndex((o) => o.data?.status === "confirmed");
+  assert.ok(confirmedIdx >= 0, "Fixture must contain at least one confirmed reset_outcome");
+  const currentConfirmed = outcomeLines[confirmedIdx];
+  const rev1Outcome010 = {
+    ...structuredClone(currentConfirmed),
+    revision: 1,
+    supersedes: null,
+    created_at: "2026-07-05T10:05:00.000Z",
+    producer: { name: "outcome-adjudicator", version: "0.1.0", config_hash: null },
+    data: {
+      ...structuredClone(currentConfirmed.data),
+      candidate_refs: [{ record_id: dupChainId, revision: 1 }],
+    },
+  };
+  delete rev1Outcome010.data.event_identity;
+  delete rev1Outcome010.data.label_policy_version;
+
+  const rev2Outcome031 = {
+    ...structuredClone(currentConfirmed),
+    revision: 2,
+    supersedes: { record_id: currentConfirmed.record_id, revision: 1 },
+    created_at: "2026-07-06T10:05:00.000Z",
+    producer: { name: "outcome-adjudicator", version: "0.3.1", config_hash: null },
+    data: {
+      ...structuredClone(currentConfirmed.data),
+      candidate_refs: [{ record_id: dupChainId, revision: 9 }],
+    },
+  };
+  delete rev2Outcome031.data.event_identity;
+  delete rev2Outcome031.data.label_policy_version;
+
+  const rev3Outcome032 = {
+    ...structuredClone(currentConfirmed),
+    revision: 3,
+    supersedes: { record_id: currentConfirmed.record_id, revision: 2 },
+  };
+
+  const rewrittenOutcomes = [
+    ...outcomeLines.slice(0, confirmedIdx),
+    rev1Outcome010,
+    rev2Outcome031,
+    rev3Outcome032,
+    ...outcomeLines.slice(confirmedIdx + 1),
+  ];
+
+  await writeJsonl(path.join(legacyDir, "canonical", "normalized_signal.jsonl"), [
+    ...sigLines,
+    legacy023Sig,
+  ]);
+  await writeJsonl(path.join(legacyDir, "canonical", "event_candidate.jsonl"), [
+    ...candLines,
+    ...dupChainRecords,
+    ...dupLatestRecords,
+  ]);
+  await writeJsonl(path.join(legacyDir, "canonical", "reset_outcome.jsonl"), rewrittenOutcomes);
+
+  const targetDir = path.join(fixture.workDir, "migrated-legacy-hist");
+  const targetConfig = await loadConfig({
+    overrides: {
+      runtime: {
+        data_dir: targetDir,
+        publication: { enabled: true },
+        provisional_bootstrap: { enabled: true, minimum_outcomes: 3 },
+      },
+      model: { outcome_coverage_providers: ["demo"] },
+    },
+  });
+
+  const report = await migrateV2ToSqlite({
+    sourceDir: legacyDir,
+    targetDir,
+    config: targetConfig,
+    now: fixture.now,
+    logger: { info() {}, warn() {}, error() {} },
+  });
+
+  // Deduplication metrics reported at both per-table and top level
+  assert.equal(report.canonical.event_candidate.deduplicated_same_revision, 2);
+  assert.equal(report.deduplicated_same_revision, 2);
+  assert.equal(report.offline_projection.status, "completed");
+  assert.equal(report.offline_projection.forecast_status, "fresh");
+  assert.equal(report.offline_projection.notifications_emitted, 0);
+
+  const store = await new SqliteStore(targetDir).init();
+  t.after(() => store.close());
+  assert.equal(store.quickCheck().ok, true);
+
+  // Verify 0.2.3 signal preserved verbatim without semantic_policy_hash
+  const [migratedLegacySig] = await store.allByRefs("normalized_signal", [
+    { record_id: legacy023Sig.record_id, revision: 1 },
+  ]);
+  assert.ok(migratedLegacySig, "Referenced 0.2.3 signal must be migrated");
+  assert.equal(migratedLegacySig.producer.version, "0.2.3");
+  assert.equal(migratedLegacySig.data.extraction.semantic_policy_hash, undefined);
+
+  // Verify 0.1.0 -> 0.3.1 -> 0.3.2 reset_outcome revision chain and is_latest = rev 3
+  const allMigratedOutcomes = await store.all("reset_outcome", { latestOnly: false });
+  const targetOutcomeChain = allMigratedOutcomes.filter(
+    (o) => o.record_id === currentConfirmed.record_id,
+  );
+  assert.deepEqual(targetOutcomeChain.map((o) => o.revision), [1, 2, 3]);
+  assert.equal(targetOutcomeChain[0].producer.version, "0.1.0");
+  assert.equal(targetOutcomeChain[0].data.event_identity, undefined);
+  assert.equal(targetOutcomeChain[1].producer.version, "0.3.1");
+  assert.equal(targetOutcomeChain[2].producer.version, currentConfirmed.producer.version);
+  assert.equal(targetOutcomeChain[2].data.event_identity, currentConfirmed.data.event_identity);
+
+  const latestOutcomes = await store.all("reset_outcome", { latestOnly: true });
+  const latestForChain = latestOutcomes.filter(
+    (o) => o.record_id === currentConfirmed.record_id,
+  );
+  assert.equal(latestForChain.length, 1);
+  assert.equal(latestForChain[0].revision, 3);
+
+  // Verify duplicate (record_id, revision) event_candidate last-line-wins folding
+  const dupChainAll = (await store.all("event_candidate", { latestOnly: false })).filter(
+    (c) => c.record_id === dupChainId,
+  );
+  assert.deepEqual(
+    dupChainAll.map((c) => c.revision),
+    [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+  );
+  assert.equal(
+    dupChainAll[8].data.as_of,
+    "2026-07-25T09:04:00.000Z",
+    "Mid-chain duplicate rev 9 must resolve via last-line-wins",
+  );
+  const dupChainLatest = (await store.all("event_candidate", { latestOnly: true })).filter(
+    (c) => c.record_id === dupChainId,
+  );
+  assert.equal(dupChainLatest.length, 1);
+  assert.equal(dupChainLatest[0].revision, 10);
+
+  const dupLatestOnly = (await store.all("event_candidate", { latestOnly: true })).filter(
+    (c) => c.record_id === dupLatestId,
+  );
+  assert.equal(dupLatestOnly.length, 1);
+  assert.equal(dupLatestOnly[0].revision, 2);
+  assert.equal(
+    dupLatestOnly[0].data.as_of,
+    "2026-07-26T02:15:00.000Z",
+    "Latest-revision duplicate must resolve via last-line-wins",
+  );
+
+  // Post-migration live collector round runs cleanly with zero duplicate notifications
+  const liveTick = await collectAndProject(store, targetConfig, {
+    now: addHours(fixture.now, 1 / 6),
+    collect: false,
+    process: true,
+    projectNotifications: true,
+    s3Sync: false,
+    logger: { info() {}, warn() {}, error() {} },
+  });
+  assert.equal(liveTick.status, "completed");
+  assert.equal(liveTick.notifications.events.length, 0);
+});

@@ -857,7 +857,9 @@ test("migrate-v1 rejects mid-file corrupt JSON, missing required coverage blobs,
     "utf8",
   );
   const replyCheckDst = path.join(workDir, "v1-reply-cursor-dst");
-  await migrateV1ToV2({ sourceDir: legacySrc, targetDir: replyCheckDst, config, now });
+  const replyReport = await migrateV1ToV2({ sourceDir: legacySrc, targetDir: replyCheckDst, config, now });
+  assert.equal(replyReport.deduplicated_same_revision, 0);
+  assert.equal(replyReport.canonical.event_candidate.deduplicated_same_revision, 0);
   const replyStore = await new SqliteStore(replyCheckDst).init();
   t.after(() => replyStore.close());
   const replyCursors = await replyStore.getNormalizationCursors(

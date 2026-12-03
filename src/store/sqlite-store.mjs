@@ -298,6 +298,131 @@ function assertValidAuditType(type) {
   }
 }
 
+function assertHistoricalCanonicalEnvelope(type, record) {
+  if (!record || typeof record !== "object" || Array.isArray(record)) {
+    throw new Error(
+      "Historical canonical record validation failed: record must be an object",
+    );
+  }
+  if (record.record_type !== type) {
+    throw new Error(
+      `Historical canonical record validation failed: record_type ${String(record.record_type)} does not match ${type}`,
+    );
+  }
+  if (typeof record.record_id !== "string" || record.record_id.length === 0) {
+    throw new Error(
+      "Historical canonical record validation failed: record_id missing",
+    );
+  }
+  if (!Number.isInteger(record.revision) || record.revision < 1) {
+    throw new Error(
+      `Historical canonical record validation failed: invalid revision for ${record.record_id}`,
+    );
+  }
+  if (
+    typeof record.created_at !== "string" ||
+    record.created_at.length === 0 ||
+    !Number.isFinite(Date.parse(record.created_at))
+  ) {
+    throw new Error(
+      `Historical canonical record validation failed: invalid created_at for ${record.record_id}@${record.revision}`,
+    );
+  }
+  if (!record.data || typeof record.data !== "object" || Array.isArray(record.data)) {
+    throw new Error(
+      `Historical canonical record validation failed: data must be an object for ${record.record_id}@${record.revision}`,
+    );
+  }
+  if (
+    record.producer !== undefined &&
+    record.producer !== null &&
+    (
+      typeof record.producer !== "object" ||
+      Array.isArray(record.producer) ||
+      (record.producer.name !== undefined &&
+        record.producer.name !== null &&
+        typeof record.producer.name !== "string") ||
+      (record.producer.version !== undefined &&
+        record.producer.version !== null &&
+        typeof record.producer.version !== "string") ||
+      (record.producer.config_hash !== undefined &&
+        record.producer.config_hash !== null &&
+        typeof record.producer.config_hash !== "string")
+    )
+  ) {
+    throw new Error(
+      `Historical canonical record validation failed: invalid producer for ${record.record_id}@${record.revision}`,
+    );
+  }
+  if (record.revision === 1) {
+    if (record.supersedes !== null && record.supersedes !== undefined) {
+      throw new Error(
+        `Historical canonical record validation failed: revision 1 of ${record.record_id} cannot supersede another revision`,
+      );
+    }
+  } else if (
+    !record.supersedes ||
+    typeof record.supersedes !== "object" ||
+    record.supersedes.record_id !== record.record_id ||
+    record.supersedes.revision !== record.revision - 1
+  ) {
+    throw new Error(
+      `Revision ${record.record_id}@${record.revision} must supersede the exact prior revision`,
+    );
+  }
+}
+
+function assertHistoricalAuditEnvelope(type, event) {
+  if (!event || typeof event !== "object" || Array.isArray(event)) {
+    throw new Error(
+      `Historical audit event (${type}) validation failed: event must be an object`,
+    );
+  }
+  const identity = event.assertion_id ?? event.event_id;
+  if (typeof identity !== "string" || identity.length === 0) {
+    throw new TypeError(
+      "Audit event requires an assertion_id/event_id and positive revision",
+    );
+  }
+  if (!Number.isInteger(event.revision) || event.revision < 1) {
+    throw new TypeError(
+      "Audit event requires an assertion_id/event_id and positive revision",
+    );
+  }
+  for (const tsField of ["created_at", "asserted_at", "emitted_at"]) {
+    if (event[tsField] !== undefined && event[tsField] !== null) {
+      if (
+        typeof event[tsField] !== "string" ||
+        event[tsField].length === 0 ||
+        !Number.isFinite(Date.parse(event[tsField]))
+      ) {
+        throw new Error(
+          `Historical audit event (${type}) validation failed: invalid ${tsField} for ${identity}@${event.revision}`,
+        );
+      }
+    }
+  }
+  if (event.revision === 1) {
+    if (event.supersedes !== null && event.supersedes !== undefined) {
+      throw new Error(
+        `Historical audit event (${type}) validation failed: revision 1 of ${identity} cannot supersede another revision`,
+      );
+    }
+  } else {
+    const supersedesId =
+      event.supersedes?.assertion_id ?? event.supersedes?.event_id;
+    if (
+      supersedesId !== identity ||
+      event.supersedes?.revision !== event.revision - 1
+    ) {
+      throw new Error(
+        `Audit revision ${identity}@${event.revision} must supersede the exact prior revision`,
+      );
+    }
+  }
+  return identity;
+}
+
 function canonicalIsoOrNull(value) {
   if (typeof value !== "string" || value.length === 0) return null;
   const ms = Date.parse(value);
@@ -471,6 +596,12 @@ export class SqliteStore {
 
     return {
       ...readStmts,
+      hasAnyCanonicalOfType: db.prepare(
+        "SELECT 1 AS hit FROM canonical_records WHERE record_type = ? LIMIT 1",
+      ),
+      hasAnyAuditOfType: db.prepare(
+        "SELECT 1 AS hit FROM audit_events WHERE audit_type = ? LIMIT 1",
+      ),
       clearLatest: db.prepare(
         "UPDATE canonical_records SET is_latest = 0 WHERE record_type = ? AND record_id = ? AND revision = ?",
       ),
@@ -482,6 +613,15 @@ export class SqliteStore {
           author_identity_id, producer_name, producer_version,
           producer_config_hash, semantic_policy_hash, event_type, payload_json
         ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `),
+      insertCanonicalWithLatest: db.prepare(`
+        INSERT INTO canonical_records (
+          record_type, record_id, revision, seq,
+          supersedes_record_id, supersedes_revision, created_at, is_latest,
+          available_at, published_at, ingest_provider, provider_item_id,
+          author_identity_id, producer_name, producer_version,
+          producer_config_hash, semantic_policy_hash, event_type, payload_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `),
       insertAudit: db.prepare(`
         INSERT INTO audit_events (
@@ -1028,6 +1168,191 @@ export class SqliteStore {
     return this.#appendChain;
   }
 
+  /**
+   * Bulk historical migration importer for canonical JSONL records.
+   *
+   * Unlike online `append` / `appendMany` / `appendOrReuseMany` (which enforce
+   * strict current-version `assertCanonicalRecord()` and conflict rejection),
+   * this method:
+   * - Validates the historical record envelope (type, record_id, positive
+   *   integer revision, valid timestamp, object data, supersedes chain) without
+   *   rejecting older schema revisions missing newer contract fields.
+   * - Folds duplicate `(record_id, revision)` entries in file order using
+   *   last-line-wins semantics (matching legacy JsonlStore loading).
+   * - Verifies consecutive `1..K` revisions per `record_id` after folding.
+   * - Inserts the entire batch inside a single `BEGIN IMMEDIATE ... COMMIT`
+   *   transaction, setting `is_latest` once and updating `canonical_next_seq`
+   *   once at transaction end.
+   */
+  async importHistoricalRecords(type, records) {
+    this.#assertWritable("importHistoricalRecords");
+    assertValidRecordType(type);
+    if (!Array.isArray(records)) throw new TypeError("Records must be an array");
+    if (records.length === 0) {
+      return {
+        imported: 0,
+        deduplicated_same_revision: 0,
+        records: [],
+      };
+    }
+
+    let deduplicatedSameRevision = 0;
+    const byRecordId = new Map();
+    for (const record of records) {
+      assertHistoricalCanonicalEnvelope(type, record);
+      let revMap = byRecordId.get(record.record_id);
+      if (!revMap) {
+        revMap = new Map();
+        byRecordId.set(record.record_id, revMap);
+      }
+      if (revMap.has(record.revision)) {
+        deduplicatedSameRevision += 1;
+      }
+      revMap.set(record.revision, record);
+    }
+
+    const chains = [];
+    for (const [recordId, revMap] of byRecordId.entries()) {
+      const sortedRevs = [...revMap.keys()].sort((a, b) => a - b);
+      chains.push({
+        recordId,
+        chain: sortedRevs.map((rev) => revMap.get(rev)),
+      });
+    }
+
+    const operation = async () => {
+      const importedRecords = [];
+      let insertedCount = 0;
+      this.#inTransaction(() => {
+        const hasExisting = Boolean(this.#stmts.hasAnyCanonicalOfType.get(type));
+        const metaRow = this.#stmts.getMeta.get("canonical_next_seq");
+        const metaSeq = metaRow ? Number(metaRow.value) : Number.NaN;
+        const maxRow = this.#stmts.maxCanonicalSeq.get();
+        let seq = Math.max(
+          Number.isInteger(metaSeq) && metaSeq >= 0 ? metaSeq : 0,
+          Number(maxRow?.max_seq ?? 0),
+        );
+
+        const insertChain = (chain) => {
+          const lastIdx = chain.length - 1;
+          for (let i = 0; i < chain.length; i += 1) {
+            const record = chain[i];
+            seq += 1;
+            const cols = extractIndexedColumns(record);
+            this.#stmts.insertCanonicalWithLatest.run(
+              cols.record_type,
+              cols.record_id,
+              cols.revision,
+              seq,
+              cols.supersedes_record_id,
+              cols.supersedes_revision,
+              cols.created_at,
+              i === lastIdx ? 1 : 0,
+              cols.available_at,
+              cols.published_at,
+              cols.ingest_provider,
+              cols.provider_item_id,
+              cols.author_identity_id,
+              cols.producer_name,
+              cols.producer_version,
+              cols.producer_config_hash,
+              cols.semantic_policy_hash,
+              cols.event_type,
+              cols.payload_json,
+            );
+            insertedCount += 1;
+            importedRecords.push(record);
+          }
+        };
+
+        if (!hasExisting) {
+          for (const { recordId, chain } of chains) {
+            for (let i = 0; i < chain.length; i += 1) {
+              if (chain[i].revision !== i + 1) {
+                throw new Error(
+                  `Revision ${recordId}@${chain[i].revision} is not consecutive`,
+                );
+              }
+            }
+          }
+          for (const { chain } of chains) {
+            insertChain(chain);
+          }
+        } else {
+          for (const { recordId, chain } of chains) {
+            const currentLatest =
+              this.#stmts.latestById.get(type, recordId) ?? null;
+            if (!currentLatest) {
+              for (let i = 0; i < chain.length; i += 1) {
+                if (chain[i].revision !== i + 1) {
+                  throw new Error(
+                    `Revision ${recordId}@${chain[i].revision} is not consecutive`,
+                  );
+                }
+              }
+              insertChain(chain);
+              continue;
+            }
+            const newRevs = [];
+            for (const record of chain) {
+              if (record.revision <= currentLatest.revision) {
+                const exact =
+                  record.revision === currentLatest.revision
+                    ? currentLatest
+                    : (this.#stmts.byExactRef.get(type, recordId, record.revision) ?? null);
+                if (!exact) {
+                  throw new Error(
+                    `Revision ${recordId}@${record.revision} is not consecutive`,
+                  );
+                }
+                if (exact.payload_json !== JSON.stringify(record)) {
+                  throw new Error(
+                    `Conflicting immutable revision ${recordId}@${record.revision}`,
+                  );
+                }
+              } else {
+                newRevs.push(record);
+              }
+            }
+            if (newRevs.length > 0) {
+              let expectedRev = currentLatest.revision + 1;
+              for (const record of newRevs) {
+                if (record.revision !== expectedRev) {
+                  throw new Error(
+                    `Revision ${recordId}@${record.revision} is not consecutive`,
+                  );
+                }
+                expectedRev += 1;
+              }
+              if (currentLatest.seq > seq) seq = currentLatest.seq;
+              this.#stmts.clearLatest.run(type, recordId, currentLatest.revision);
+              insertChain(newRevs);
+            }
+          }
+        }
+
+        if (insertedCount > 0) {
+          this.#stmts.setMeta.run("canonical_next_seq", String(seq));
+        }
+      });
+
+      if (insertedCount > 0) {
+        this.#localWriteGen += 1;
+        this.#queryCache.delete(`${type}:latest`);
+        this.#queryCache.delete(`${type}:all`);
+      }
+
+      return {
+        imported: insertedCount,
+        deduplicated_same_revision: deduplicatedSameRevision,
+        records: importedRecords,
+      };
+    };
+
+    this.#appendChain = this.#appendChain.then(operation, operation);
+    return this.#appendChain;
+  }
+
   async writeBlob(namespace, _idHint, payload) {
     this.#assertWritable("writeBlob");
     const safeNamespace = String(namespace).replace(/[^a-zA-Z0-9_-]/g, "_");
@@ -1136,6 +1461,160 @@ export class SqliteStore {
         return { inserted: true, event };
       });
     };
+    this.#appendChain = this.#appendChain.then(operation, operation);
+    return this.#appendChain;
+  }
+
+  /**
+   * Bulk historical migration importer for audit JSONL logs (e.g.
+   * `coverage_assertion`). Folds duplicate `(identity, revision)` entries in
+   * file order (last-line-wins), verifies consecutive `1..K` revisions, and
+   * inserts all events inside a single `BEGIN IMMEDIATE ... COMMIT` transaction.
+   */
+  async importHistoricalAudit(type, events) {
+    this.#assertWritable("importHistoricalAudit");
+    assertValidAuditType(type);
+    if (!Array.isArray(events)) {
+      throw new TypeError("Audit events must be an array");
+    }
+    if (events.length === 0) {
+      return {
+        imported: 0,
+        deduplicated_same_revision: 0,
+        events: [],
+      };
+    }
+
+    let deduplicatedSameRevision = 0;
+    const byIdentity = new Map();
+    for (const event of events) {
+      const identity = assertHistoricalAuditEnvelope(type, event);
+      let revMap = byIdentity.get(identity);
+      if (!revMap) {
+        revMap = new Map();
+        byIdentity.set(identity, revMap);
+      }
+      if (revMap.has(event.revision)) {
+        deduplicatedSameRevision += 1;
+      }
+      revMap.set(event.revision, event);
+    }
+
+    const chains = [];
+    for (const [identity, revMap] of byIdentity.entries()) {
+      const sortedRevs = [...revMap.keys()].sort((a, b) => a - b);
+      chains.push({
+        identity,
+        chain: sortedRevs.map((rev) => revMap.get(rev)),
+      });
+    }
+
+    const operation = async () => {
+      const importedEvents = [];
+      let insertedCount = 0;
+      this.#inTransaction(() => {
+        const hasExisting = Boolean(this.#stmts.hasAnyAuditOfType.get(type));
+        const metaRow = this.#stmts.getMeta.get("audit_next_seq");
+        const metaSeq = metaRow ? Number(metaRow.value) : Number.NaN;
+        const maxRow = this.#stmts.maxAuditSeq.get();
+        let seq = Math.max(
+          Number.isInteger(metaSeq) && metaSeq >= 0 ? metaSeq : 0,
+          Number(maxRow?.max_seq ?? 0),
+        );
+
+        const insertChain = (identity, chain) => {
+          for (const event of chain) {
+            seq += 1;
+            this.#stmts.insertAudit.run(
+              type,
+              identity,
+              event.revision,
+              seq,
+              event.supersedes?.assertion_id ?? event.supersedes?.event_id ?? null,
+              event.supersedes?.revision ?? null,
+              JSON.stringify(event),
+            );
+            insertedCount += 1;
+            importedEvents.push(event);
+          }
+        };
+
+        if (!hasExisting) {
+          for (const { identity, chain } of chains) {
+            for (let i = 0; i < chain.length; i += 1) {
+              if (chain[i].revision !== i + 1) {
+                throw new Error(
+                  `Audit revision ${identity}@${chain[i].revision} is not consecutive`,
+                );
+              }
+            }
+          }
+          for (const { identity, chain } of chains) {
+            insertChain(identity, chain);
+          }
+        } else {
+          for (const { identity, chain } of chains) {
+            const currentLatest = this.#stmts.latestAudit.get(type, identity) ?? null;
+            if (!currentLatest) {
+              for (let i = 0; i < chain.length; i += 1) {
+                if (chain[i].revision !== i + 1) {
+                  throw new Error(
+                    `Audit revision ${identity}@${chain[i].revision} is not consecutive`,
+                  );
+                }
+              }
+              insertChain(identity, chain);
+              continue;
+            }
+            const newRevs = [];
+            for (const event of chain) {
+              if (event.revision <= currentLatest.revision) {
+                const exact =
+                  event.revision === currentLatest.revision
+                    ? currentLatest
+                    : (this.#stmts.exactAudit.get(type, identity, event.revision) ?? null);
+                if (!exact) {
+                  throw new Error(
+                    `Audit revision ${identity}@${event.revision} is not consecutive`,
+                  );
+                }
+                if (exact.payload_json !== JSON.stringify(event)) {
+                  throw new Error(
+                    `Conflicting immutable audit revision ${identity}@${event.revision}`,
+                  );
+                }
+              } else {
+                newRevs.push(event);
+              }
+            }
+            if (newRevs.length > 0) {
+              let expectedRev = currentLatest.revision + 1;
+              for (const event of newRevs) {
+                if (event.revision !== expectedRev) {
+                  throw new Error(
+                    `Audit revision ${identity}@${event.revision} is not consecutive`,
+                  );
+                }
+                expectedRev += 1;
+              }
+              if (currentLatest.seq > seq) seq = currentLatest.seq;
+              insertChain(identity, newRevs);
+            }
+          }
+        }
+
+        if (insertedCount > 0) {
+          this.#stmts.setMeta.run("audit_next_seq", String(seq));
+        }
+      });
+
+      return {
+        imported: insertedCount,
+        deduplicated_same_revision: deduplicatedSameRevision,
+        events: importedEvents,
+      };
+    };
+
     this.#appendChain = this.#appendChain.then(operation, operation);
     return this.#appendChain;
   }

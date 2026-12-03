@@ -691,3 +691,225 @@ test("bare node src/cli.mjs status emits zero stderr warnings without --disable-
   const parsed = JSON.parse(stdout);
   assert.equal(typeof parsed, "object");
 });
+
+test("SqliteStore importHistoricalRecords & importHistoricalAudit fold same-revision duplicates (last-line-wins), accept legacy schemas, bulk-insert fast, and keep online append strictly validated", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "reset-sqlite-hist-import-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+
+  const store = await new SqliteStore(dir).init();
+  t.after(() => store.close());
+
+  // 1. Legacy 0.2.3 normalized_signal WITHOUT extraction.semantic_policy_hash
+  const legacySignal023 = {
+    schema_version: "reset-intel/0.2",
+    record_type: "normalized_signal",
+    record_id: "sig_legacy_023_no_policy",
+    revision: 1,
+    supersedes: null,
+    created_at: "2026-07-01T10:00:00.000Z",
+    producer: { name: "rule-claim-extractor", version: "0.2.3", config_hash: null },
+    data: {
+      available_at: "2026-07-01T10:00:00.000Z",
+      taxonomy_version: "reset-taxonomy/0.2",
+      observation_refs: [{ record_id: "obs_legacy_1", revision: 1 }],
+      claim: {
+        event_type: "quota_reset",
+        phase: "completed",
+        scope: { vendor: "openai", product: "codex", population: "platform" },
+        asserted_time_range: null,
+      },
+      extraction: {
+        model: "rule-claim-extractor",
+        model_version: "0.2.3",
+        prompt_version: "rules-0.2.3",
+        confidence: 0.9,
+      },
+      provenance: {
+        root_evidence_id: "root_legacy_1",
+        independence_group_id: "grp_legacy_1",
+        derivation: "primary_statement",
+        feature_eligible: true,
+      },
+    },
+  };
+
+  // Online append & appendOrReuseMany MUST remain 100% strict!
+  await assert.rejects(
+    () => store.append(legacySignal023),
+    /signal extraction semantic policy hash invalid/,
+  );
+  await assert.rejects(
+    () => store.appendOrReuseMany([legacySignal023]),
+    /signal extraction semantic policy hash invalid/,
+  );
+
+  // Historical bulk import accepts it cleanly
+  const sigResult = await store.importHistoricalRecords("normalized_signal", [
+    legacySignal023,
+  ]);
+  assert.equal(sigResult.imported, 1);
+  assert.equal(sigResult.deduplicated_same_revision, 0);
+  const storedSigs = await store.all("normalized_signal", { latestOnly: false });
+  assert.equal(storedSigs.length, 1);
+  assert.equal(storedSigs[0].record_id, legacySignal023.record_id);
+  assert.equal(storedSigs[0].data.extraction.semantic_policy_hash, undefined);
+
+  // 2. Duplicate (record_id, revision) last-line-wins folding on event_candidate
+  const makeCand = (rev, asOf, createdAt = asOf) => ({
+    schema_version: "reset-intel/0.2",
+    record_type: "event_candidate",
+    record_id: "evt_0facf4296b8ea1093745e452",
+    revision: rev,
+    supersedes: rev === 1 ? null : { record_id: "evt_0facf4296b8ea1093745e452", revision: rev - 1 },
+    created_at: createdAt,
+    producer: { name: "event-linker", version: "0.1.0", config_hash: null },
+    data: {
+      as_of: asOf,
+      event_cluster_id: "cluster_legacy_1",
+      event_type: "quota_reset",
+      scope: { vendor: "openai", product: "codex", population: "platform" },
+      hypothesized_time_range: null,
+      evidence: [{ signal_ref: { record_id: legacySignal023.record_id, revision: 1 }, role: "supporting" }],
+    },
+  });
+  const cand1 = makeCand(1, "2026-07-25T01:00:00.000Z");
+  const cand2First = makeCand(2, "2026-07-25T02:00:00.000Z", "2026-07-25T02:00:01.000Z");
+  const cand2Second = makeCand(2, "2026-07-25T02:05:00.000Z", "2026-07-25T02:05:01.000Z");
+  const cand3 = makeCand(3, "2026-07-25T03:00:00.000Z");
+
+  const candResult = await store.importHistoricalRecords("event_candidate", [
+    cand1,
+    cand2First,
+    cand2Second,
+    cand3,
+  ]);
+  assert.equal(candResult.imported, 3);
+  assert.equal(candResult.deduplicated_same_revision, 1);
+
+  const candLatest = await store.all("event_candidate", { latestOnly: true });
+  assert.equal(candLatest.length, 1);
+  assert.equal(candLatest[0].revision, 3);
+
+  const candAll = await store.all("event_candidate", { latestOnly: false });
+  assert.deepEqual(candAll.map((c) => c.revision), [1, 2, 3]);
+  assert.equal(
+    candAll[1].data.as_of,
+    "2026-07-25T02:05:00.000Z",
+    "Last-line-wins must keep the later duplicate revision payload",
+  );
+  const exactRev2 = await store.allByRefs("event_candidate", [
+    { record_id: "evt_0facf4296b8ea1093745e452", revision: 2 },
+  ]);
+  assert.equal(exactRev2[0].data.as_of, "2026-07-25T02:05:00.000Z");
+
+  // Online append after historical import still strictly rejects conflicts and allows valid rev 4
+  await assert.rejects(
+    () => store.append(makeCand(3, "2026-07-25T03:99:00.000Z")),
+    /Canonical record validation failed|Conflicting immutable revision/,
+  );
+  await assert.rejects(
+    () => store.append(makeCand(3, "2026-07-25T03:15:00.000Z")),
+    /Conflicting immutable revision/,
+  );
+  const cand4 = makeCand(4, "2026-07-25T04:00:00.000Z");
+  assert.equal((await store.append(cand4)).inserted, true);
+  assert.equal((await store.all("event_candidate", { latestOnly: true }))[0].revision, 4);
+
+  // 3. Audit historical bulk import folds duplicate (assertion_id, revision) and updates audit_next_seq
+  const cov1First = {
+    assertion_id: "cov_hist_1",
+    revision: 1,
+    supersedes: null,
+    asserted_at: "2026-07-20T00:00:00.000Z",
+    adequacy: "outcome_only",
+  };
+  const cov1Second = {
+    assertion_id: "cov_hist_1",
+    revision: 1,
+    supersedes: null,
+    asserted_at: "2026-07-20T00:05:00.000Z",
+    adequacy: "negative_label_eligible",
+  };
+  const cov2 = {
+    assertion_id: "cov_hist_1",
+    revision: 2,
+    supersedes: { assertion_id: "cov_hist_1", revision: 1 },
+    asserted_at: "2026-07-20T01:00:00.000Z",
+    adequacy: "negative_label_eligible",
+  };
+  const covResult = await store.importHistoricalAudit("coverage_assertion", [
+    cov1First,
+    cov1Second,
+    cov2,
+  ]);
+  assert.equal(covResult.imported, 2);
+  assert.equal(covResult.deduplicated_same_revision, 1);
+  const allCov = await store.allAudit("coverage_assertion");
+  assert.equal(allCov.length, 2);
+  assert.equal(allCov[0].adequacy, "negative_label_eligible");
+  assert.equal(await store.getMeta("audit_next_seq"), 2);
+
+  // 4. Invalid envelopes and non-consecutive revision gaps reject and roll back atomically
+  await assert.rejects(
+    () =>
+      store.importHistoricalRecords("raw_observation", [
+        { ...makeRawObservation({ id: "bad-type" }), record_type: "normalized_signal" },
+      ]),
+    /does not match raw_observation/,
+  );
+  await assert.rejects(
+    () =>
+      store.importHistoricalRecords("raw_observation", [
+        { ...makeRawObservation({ id: "bad-ts" }), created_at: "not-a-timestamp" },
+      ]),
+    /invalid created_at/,
+  );
+  await assert.rejects(
+    () =>
+      store.importHistoricalRecords("raw_observation", [
+        makeRawObservation({ id: "gap-obs-1" }),
+        {
+          ...makeRawObservation({ id: "gap-obs-1" }),
+          revision: 3,
+          supersedes: { record_id: makeRawObservation({ id: "gap-obs-1" }).record_id, revision: 2 },
+        },
+      ]),
+    /not consecutive/,
+  );
+  assert.equal((await store.all("raw_observation", { latestOnly: false })).length, 0);
+
+  // 5. Read-only store rejects historical bulk imports
+  const roStore = await new SqliteStore(dir, { readOnly: true }).init();
+  t.after(() => roStore.close());
+  await assert.rejects(
+    () => roStore.importHistoricalRecords("raw_observation", [makeRawObservation({ id: "ro-1" })]),
+    /read-only/,
+  );
+  await assert.rejects(
+    () => roStore.importHistoricalAudit("coverage_assertion", [cov1First]),
+    /read-only/,
+  );
+
+  // 6. Single-transaction bulk import throughput (5,000 rows well under 2 seconds)
+  const bulkObs = Array.from({ length: 5000 }, (_, i) => ({
+    schema_version: "reset-intel/0.2",
+    record_type: "raw_observation",
+    record_id: `obs_bulk_${i}`,
+    revision: 1,
+    supersedes: null,
+    created_at: "2026-07-20T12:00:00.000Z",
+    producer: { name: "fixture", version: "0.8.0", config_hash: null },
+    data: {
+      ingest_provider: "fixture",
+      provider_item_id: `bulk-${i}`,
+      fetched_at: "2026-07-20T12:00:00.000Z",
+    },
+  }));
+  const startedAt = Date.now();
+  const bulkRes = await store.importHistoricalRecords("raw_observation", bulkObs);
+  const elapsedMs = Date.now() - startedAt;
+  assert.equal(bulkRes.imported, 5000);
+  assert.equal(bulkRes.deduplicated_same_revision, 0);
+  assert.ok(elapsedMs < 2000, `Expected 5,000-row bulk import < 2000ms, took ${elapsedMs}ms`);
+  assert.equal((await store.recordWatermark("raw_observation")).count, 5000);
+});

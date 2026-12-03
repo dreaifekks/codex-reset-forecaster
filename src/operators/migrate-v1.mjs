@@ -683,6 +683,7 @@ export async function migrateV1ToV2({
     target_dir: absTarget,
     source_bytes: sourceBytes,
     target_bytes: 0,
+    deduplicated_same_revision: 0,
     canonical: {},
     blobs_copied: 0,
     blobs_missing: 0,
@@ -720,8 +721,9 @@ export async function migrateV1ToV2({
     for (const rel of refs) enqueueBlobRef(rel, required);
   }
 
-  // 1. Load canonical fact JSONL files into canonical/canonical.sqlite (dropping health probes & impact_episode)
+  // 1. Bulk-import canonical fact JSONL files into canonical/canonical.sqlite (dropping health probes & impact_episode)
   let totalCanonicalRecords = 0;
+  let totalDeduplicatedSameRevision = 0;
   let migratedObservations = [];
   let migratedSignals = [];
   for (const type of CANONICAL_FILES) {
@@ -737,15 +739,15 @@ export async function migrateV1ToV2({
           return true;
         })
       : parsed.records;
-    if (records.length > 0) {
-      await targetStore.appendMany(records);
-      for (const rec of records) enqueueBlobsFromValue(rec, false);
-    }
-    if (type === "raw_observation") migratedObservations = records;
-    if (type === "normalized_signal") migratedSignals = records;
-    totalCanonicalRecords += records.length;
+    const imported = await targetStore.importHistoricalRecords(type, records);
+    for (const rec of imported.records) enqueueBlobsFromValue(rec, false);
+    if (type === "raw_observation") migratedObservations = imported.records;
+    if (type === "normalized_signal") migratedSignals = imported.records;
+    totalCanonicalRecords += imported.imported;
+    totalDeduplicatedSameRevision += imported.deduplicated_same_revision;
     report.canonical[type] = {
-      records: records.length,
+      records: imported.imported,
+      deduplicated_same_revision: imported.deduplicated_same_revision,
       ...(type === "raw_observation" ? { dropped_health: droppedHealth } : {}),
       dropped_trailing_bytes: parsed.droppedTrailingBytes,
     };
@@ -865,19 +867,25 @@ export async function migrateV1ToV2({
     }
   }
 
-  // 2. Load coverage_assertion.jsonl into SQLite audit_events + enqueue required coverage blobs
+  // 2. Bulk-import coverage_assertion.jsonl into SQLite audit_events + enqueue required coverage blobs
   const covSrc = await resolveAuditPath(absSource, "coverage_assertion.jsonl");
   const covParsed = await readCompleteJsonlLines(covSrc);
-  for (const rec of covParsed.records) {
-    await targetStore.appendAudit("coverage_assertion", rec);
+  const covImported = await targetStore.importHistoricalAudit(
+    "coverage_assertion",
+    covParsed.records,
+  );
+  for (const rec of covImported.events) {
     const isActiveNegativeCoverage =
       rec?.adequacy === "negative_label_eligible" && rec?.revoked !== true;
     enqueueBlobsFromValue(rec, isActiveNegativeCoverage);
   }
+  totalDeduplicatedSameRevision += covImported.deduplicated_same_revision;
   report.canonical.coverage_assertion = {
-    records: covParsed.records.length,
+    records: covImported.imported,
+    deduplicated_same_revision: covImported.deduplicated_same_revision,
     dropped_trailing_bytes: covParsed.droppedTrailingBytes,
   };
+  report.deduplicated_same_revision = totalDeduplicatedSameRevision;
 
   // 3. Copy provider cursors, normalization, reset-review, publication-projection,
   //    and historical-monitor-coverage-candidates.json (+ enqueue nested blob:// refs)
@@ -920,8 +928,8 @@ export async function migrateV1ToV2({
   }
 
   // 4. Transitive BFS copy of referenced evidence/coverage blobs (never blobs/issued-evaluation/)
-  while (blobQueue.length > 0) {
-    const relBlob = blobQueue.shift();
+  for (let queueIndex = 0; queueIndex < blobQueue.length; queueIndex += 1) {
+    const relBlob = blobQueue[queueIndex];
     const meta = blobRequirements.get(relBlob);
     if (!meta || meta.processed) continue;
     meta.processed = true;
