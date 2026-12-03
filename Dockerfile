@@ -1,6 +1,10 @@
 ARG NODE_IMAGE=node:22-alpine
 FROM ${NODE_IMAGE}
 
+LABEL org.opencontainers.image.source="https://github.com/dreaifekks/codex-reset-forecaster" \
+      org.opencontainers.image.description="Provider-neutral Codex reset timing intelligence and hourly hazard forecasts" \
+      org.opencontainers.image.licenses="Apache-2.0"
+
 RUN apk add --no-cache tar
 
 WORKDIR /app

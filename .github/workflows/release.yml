@@ -1,0 +1,213 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to verify, publish, and deploy (e.g. v0.9.0)"
+        required: true
+        type: string
+      reprocess:
+        description: "Run canonical reprocess + optimize before cutover"
+        required: false
+        default: false
+        type: boolean
+
+permissions: {}
+
+jobs:
+  verify-and-publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      sha: ${{ steps.commit.outputs.sha }}
+      image: ${{ steps.meta.outputs.image }}
+      is_stable: ${{ steps.meta.outputs.is_stable }}
+    steps:
+      - name: Resolve and validate release tag
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          REPO_OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$REF_NAME"
+          fi
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z._-]+)?$ ]]; then
+            echo "::error::Invalid release tag: $TAG" >&2
+            exit 1
+          fi
+          OWNER_LOWER="${REPO_OWNER,,}"
+          IMAGE_REPO="ghcr.io/${OWNER_LOWER}/codex-reset-forecaster"
+          IS_STABLE="false"
+          if [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            IS_STABLE="true"
+          fi
+          {
+            echo "tag=${TAG}"
+            echo "image_repo=${IMAGE_REPO}"
+            echo "image=${IMAGE_REPO}:${TAG}"
+            echo "is_stable=${IS_STABLE}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ steps.meta.outputs.tag }}
+          fetch-depth: 0
+
+      - name: Verify tag commit belongs to origin/master
+        id: commit
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          SHA="$(git rev-parse HEAD)"
+          git fetch --no-tags origin +refs/heads/master:refs/remotes/origin/master
+          if ! git merge-base --is-ancestor "$SHA" refs/remotes/origin/master; then
+            echo "::error::Tag ${TAG} (${SHA}) is not an ancestor of origin/master" >&2
+            exit 1
+          fi
+          {
+            echo "sha=${SHA}"
+            echo "short_sha=${SHA:0:7}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Validate code, tests, scripts, and Compose configuration
+        run: |
+          set -euo pipefail
+          npm run validate
+          npm test
+          git diff --check
+          bash -n scripts/*.sh
+          docker compose --profile telegram --profile telegram-en config -q
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build release container image locally
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: true
+          tags: ${{ steps.meta.outputs.image }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Run read-only Alpine container E2E smoke test
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+        run: ./scripts/container-smoke-test.sh "$IMAGE"
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Tag and push verified image to GHCR
+        env:
+          IMAGE_REPO: ${{ steps.meta.outputs.image_repo }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          SHORT_SHA: ${{ steps.commit.outputs.short_sha }}
+          IS_STABLE: ${{ steps.meta.outputs.is_stable }}
+        run: |
+          set -euo pipefail
+          docker tag "${IMAGE_REPO}:${TAG}" "${IMAGE_REPO}:sha-${SHORT_SHA}"
+          docker push "${IMAGE_REPO}:${TAG}"
+          docker push "${IMAGE_REPO}:sha-${SHORT_SHA}"
+          if [[ "$IS_STABLE" == "true" ]]; then
+            docker tag "${IMAGE_REPO}:${TAG}" "${IMAGE_REPO}:latest"
+            docker push "${IMAGE_REPO}:latest"
+          fi
+
+  check-environment:
+    needs: verify-and-publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      has_production: ${{ steps.check.outputs.has_production }}
+    steps:
+      - name: Check production environment availability
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          err_file="$(mktemp)"
+          trap 'rm -f "$err_file"' EXIT
+          if gh api "repos/${GITHUB_REPOSITORY}/environments/production" >/dev/null 2>"$err_file"; then
+            echo "has_production=true" >> "$GITHUB_OUTPUT"
+          elif grep -q '404' "$err_file"; then
+            echo "has_production=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::GitHub Environment 'production' does not exist; skipping deploy job."
+          else
+            cat "$err_file" >&2
+            exit 1
+          fi
+
+  deploy:
+    needs:
+      - verify-and-publish
+      - check-environment
+    if: >-
+      needs.check-environment.outputs.has_production == 'true' &&
+      (needs.verify-and-publish.outputs.is_stable == 'true' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment:
+      name: production
+      url: ${{ vars.DEPLOY_URL || 'https://codexreset.dreaife.tokyo' }}
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Checkout verified release commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify-and-publish.outputs.sha }}
+
+      - name: Configure restricted SSH client
+        env:
+          DEPLOY_HOST: ${{ vars.DEPLOY_HOST }}
+          DEPLOY_KNOWN_HOSTS: ${{ vars.DEPLOY_KNOWN_HOSTS }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+        run: ./scripts/ci-ssh.sh "$DEPLOY_HOST" "$DEPLOY_KNOWN_HOSTS" "$DEPLOY_SSH_KEY"
+
+      - name: Trigger restricted production deployment
+        env:
+          CRF_DEPLOY_HOST: ${{ vars.DEPLOY_HOST }}
+          CRF_GHCR_USER: ${{ github.repository_owner }}
+          CRF_GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DEPLOY_TAG: ${{ needs.verify-and-publish.outputs.tag }}
+          DEPLOY_SHA: ${{ needs.verify-and-publish.outputs.sha }}
+          DEPLOY_MODE: ${{ (github.event_name == 'workflow_dispatch' && inputs.reprocess) && 'reprocess' || '' }}
+        run: ./scripts/deploy.sh ci "$DEPLOY_TAG" "$DEPLOY_SHA" ${DEPLOY_MODE:+"$DEPLOY_MODE"}

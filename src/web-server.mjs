@@ -14,11 +14,11 @@ async function main() {
   const dataDir = config.runtime.data_dir;
   const publishedReader = createPublishedReader(dataDir);
   const deliveryStore = new DeliveryStore(dataDir);
-  await deliveryStore.init();
 
   let webPushService = null;
   if (config.runtime?.web_push?.enabled === true) {
     try {
+      await deliveryStore.init();
       webPushService = await createWebPushRuntime({
         config,
         store: deliveryStore,

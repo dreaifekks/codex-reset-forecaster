@@ -2,6 +2,8 @@
 .env*
 !.env.example
 .secrets/
+compose.override.yaml
+compose.override.yml
 env
 node_modules/
 var/

@@ -2,6 +2,7 @@ name: codex-reset-forecaster
 
 services:
   forecaster-web:
+    image: "${RESET_IMAGE:-ghcr.io/dreaifekks/codex-reset-forecaster:latest}"
     build: .
     restart: unless-stopped
     user: "${RESET_UID:-1000}:${RESET_GID:-1000}"
@@ -52,6 +53,7 @@ services:
         max-file: "3"
 
   forecaster-collector:
+    image: "${RESET_IMAGE:-ghcr.io/dreaifekks/codex-reset-forecaster:latest}"
     build: .
     restart: unless-stopped
     user: "${RESET_UID:-1000}:${RESET_GID:-1000}"
@@ -116,6 +118,7 @@ services:
 
   reset-forecaster-bot:
     profiles: ["telegram"]
+    image: "${RESET_IMAGE:-ghcr.io/dreaifekks/codex-reset-forecaster:latest}"
     build: .
     restart: unless-stopped
     user: "${RESET_UID:-1000}:${RESET_GID:-1000}"
@@ -164,6 +167,7 @@ services:
 
   reset-forecaster-bot-en:
     profiles: ["telegram-en"]
+    image: "${RESET_IMAGE:-ghcr.io/dreaifekks/codex-reset-forecaster:latest}"
     build: .
     restart: unless-stopped
     user: "${RESET_UID:-1000}:${RESET_GID:-1000}"

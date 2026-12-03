@@ -180,3 +180,49 @@ node src/cli.mjs confirm-reset --offline --attest-platform \
   degrade `/api/health` or block forecasting.
 - `GET /api/evaluation/summary`: exposes walk-forward Brier score, event-window recall,
   ECE, and fold diagnostics.
+
+## 9. CI/CD & Automated Production Releases
+
+Two GitHub Actions workflows separate fast PR verification from tagged releases:
+
+- **`.github/workflows/ci.yml`** (`master` push & PR): runs `npm ci`, `npm run validate`,
+  `npm test`, `git diff --check`, and `bash -n` syntax checks on deployment scripts.
+- **`.github/workflows/release.yml`** (`v*` tags & manual `workflow_dispatch`):
+  1. Verifies the tag commit is an ancestor of `origin/master`, runs full validation,
+     tests, `bash -n`, and `docker compose --profile telegram --profile telegram-en config -q`.
+  2. Builds the Alpine image locally and runs `scripts/container-smoke-test.sh` under
+     read-only container constraints (`demo-seed`, Alpine `tar` round-trip, collector
+     healthcheck, and Plane 1 HTTP/Atom routes).
+  3. Pushes the verified image to `ghcr.io/dreaifekks/codex-reset-forecaster` (`:<tag>`,
+     `:sha-<7>`, and `:latest` for stable tags without `-` suffix) without rebuilding.
+  4. If the repository has a `production` GitHub Environment, connects via a restricted
+     SSH key (`scripts/ci-ssh.sh` + `scripts/deploy.sh ci`) to run `scripts/deploy.sh live`
+     on the production host: pulls the pinned image, runs an optional `S3_SYNC_ENABLED=true`
+     pre-cutover R2 backup, snapshots the current image as `crf-rollback:previous`, checks
+     out the verified commit, optionally executes `reprocess` (`workflow_dispatch` input
+     `reprocess=true`), brings up all 4 services (`--profile telegram --profile telegram-en`
+     with `--no-build --remove-orphans`), verifies all 4 container healthchecks plus
+     `/api/live` and `/api/health`, and rolls back automatically on failure.
+
+### GitHub `production` Environment configuration
+
+| Kind | Name | Purpose |
+| --- | --- | --- |
+| Variable | `DEPLOY_HOST` | SSH target `user@host` or `user@host:port` |
+| Variable | `DEPLOY_KNOWN_HOSTS` | Pinned host public key line(s) for `StrictHostKeyChecking yes` |
+| Variable | `DEPLOY_URL` | Optional deployment URL (defaults to `https://codexreset.dreaife.tokyo`) |
+| Secret | `DEPLOY_SSH_KEY` | Dedicated Ed25519 private key bound to `scripts/deploy-gate.sh` |
+
+### Production host (`hetz`) `authorized_keys` restriction
+
+Bind the deploy public key directly to `scripts/deploy-gate.sh` so the key can only trigger
+signed `origin/master` tag deployments (never an interactive shell or arbitrary command):
+
+```text
+restrict,command="/home/dreaife/docker/codex-reset-forecaster/scripts/deploy-gate.sh" ssh-ed25519 AAAA... crf-deploy-gha
+```
+
+Automated tag deployments check out the exact verified tag commit (detached `HEAD`); run
+`git checkout master && git pull --ff-only` before manual host git maintenance.
+Host-local network/volume overrides (such as external Cloudflare tunnel networks) belong in
+`compose.override.yaml` (ignored by git) so `git status` remains clean for automated cutovers.

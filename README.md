@@ -88,6 +88,13 @@ docker compose --profile telegram --profile telegram-en up --build -d
 curl http://127.0.0.1:8799/api/readiness
 ```
 
+Prebuilt release images are published to
+`ghcr.io/dreaifekks/codex-reset-forecaster` via GitHub Actions on `v*` tags
+(after full validation and read-only Alpine container smoke testing) and can be
+deployed with `RESET_IMAGE=ghcr.io/dreaifekks/codex-reset-forecaster:<tag> docker compose --profile telegram --profile telegram-en up -d --no-build`.
+See [docs/operations.md](docs/operations.md) for the two-tier CI/CD and
+restricted SSH deployment runbook.
+
 ## Configuration
 
 - **Profiles (`config/`):** `default.json` (baseline) and `tibo-authority-live.json`
