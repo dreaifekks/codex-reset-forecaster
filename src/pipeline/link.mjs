@@ -201,11 +201,20 @@ function candidateState(signals) {
 }
 
 export async function linkEventCandidates(store, config, { asOf = new Date() } = {}) {
+  const cutoffMs = new Date(asOf).getTime();
+  if (!Number.isFinite(cutoffMs)) {
+    throw new TypeError("Invalid linkEventCandidates asOf timestamp");
+  }
   const expectedExtractor = config?.extractor ? extractorContract(config) : null;
   const signals = selectCurrentSignals(
-    (await store.all("normalized_signal")).filter((signal) =>
-      matchesExtractorContract(signal, expectedExtractor)
-    ),
+    (await store.all("normalized_signal")).filter((signal) => {
+      if (!matchesExtractorContract(signal, expectedExtractor)) return false;
+      const availableMs = Date.parse(signal.data.available_at);
+      if (!Number.isFinite(availableMs) || availableMs > cutoffMs) return false;
+      const firstSeenMs = Date.parse(signal.data.provenance?.first_seen_at);
+      if (Number.isFinite(firstSeenMs) && firstSeenMs > cutoffMs) return false;
+      return true;
+    }),
   ).filter((signal) =>
     ["quota_reset", "quota_refill", "capacity_restore"].includes(signal.data.claim.event_type)
   );

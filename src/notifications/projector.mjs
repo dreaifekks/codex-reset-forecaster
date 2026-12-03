@@ -414,11 +414,33 @@ export function createPublicationProjector({
     }
 
     if (baselineOnly) {
+      let watchCycleConfirmation = false;
+      const initializedMs = Date.parse(state.initialized_at);
+      const emittedMs = Date.parse(emitted);
       for (const item of outcomeItems) {
         const outcome = item.outcome;
         const status = outcomeStatus(item);
         const row = outcomeRow(item);
         const previous = state.outcomes[outcome.record_id] ?? null;
+        const deliveryBaseline = outcomeDeliveryBaseline(previous);
+        const changed = !(
+          previous?.revision === outcome.revision &&
+          previous?.status === status
+        ) && materialOutcomeTransition(deliveryBaseline, status, row);
+        if (changed && status === "eligible_confirmed") {
+          const knownAtMs = Date.parse(outcome.data.known_at);
+          const isLive = Number.isFinite(knownAtMs) &&
+            knownAtMs >= initializedMs &&
+            knownAtMs <= emittedMs;
+          if (isLive && state.probability_watch?.active === true) {
+            const openedAt = state.probability_watch.opened_at ?? null;
+            const occurredEnd = outcome.data.occurred_time_range?.end ?? null;
+            watchCycleConfirmation ||= openedAt === null || (
+              Number.isFinite(Date.parse(occurredEnd)) &&
+              Date.parse(occurredEnd) > Date.parse(openedAt)
+            );
+          }
+        }
         state.outcomes[outcome.record_id] = {
           revision: outcome.revision,
           status,
@@ -428,6 +450,16 @@ export function createPublicationProjector({
           published_event_id: previous?.published_event_id ?? null,
         };
       }
+      if (watchCycleConfirmation) {
+        state.probability_watch = {
+          active: false,
+          episode_id: null,
+          opened_event_id: null,
+          opened_at: null,
+          report: report ?? state.probability_watch.report ?? null,
+          last_probability: probability ?? state.probability_watch.last_probability ?? null,
+        };
+      }
       state.policy_hash = policyDescriptor.hash;
       state.updated_at = emitted;
       await store.writeState(STATE_KEY, state);
@@ -435,6 +467,7 @@ export function createPublicationProjector({
         initialized: false,
         baselined: true,
         baselined_outcomes: outcomeItems.length,
+        watch_closed: watchCycleConfirmation,
         events: [],
         cursor: await ledger.getCursor(),
       };

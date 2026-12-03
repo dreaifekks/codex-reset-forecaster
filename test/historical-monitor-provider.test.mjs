@@ -1129,18 +1129,17 @@ test("live_evidence_policy.coverage_providers unlocks post-cutover daily coverag
     const current = allAssertions.find((a) => a.assertion_id === pre.assertion_id);
     assert.deepEqual(current, pre, `Pre-cutover assertion ${pre.start} must remain immutable`);
   }
-  // Post-cutover eligible days: 07-12 (end 07-13 > cutover), 07-13, 07-15; 07-11 (end 07-12T00:00Z <= cutover) skipped; 07-14 (observed-*) excluded!
+  // Unpromoted pre-cutover day 07-11 (no active assertion yet) AND post-cutover eligible days (07-12, 07-13, 07-15) promote cleanly; 07-14 (observed-*) stays excluded!
   const eligibleDays = allAssertions
     .filter((a) => a.adequacy === "negative_label_eligible")
     .map((a) => a.start.slice(0, 10))
     .sort();
-  assert.deepEqual(eligibleDays, ["2026-07-09", "2026-07-10", "2026-07-12", "2026-07-13", "2026-07-15"]);
+  assert.deepEqual(eligibleDays, ["2026-07-09", "2026-07-10", "2026-07-11", "2026-07-12", "2026-07-13", "2026-07-15"]);
 
-  // Every post-cutover assertion must pass full cryptographic evidence re-verification
+  // Every assertion must pass full cryptographic evidence re-verification
   const intervals = await adequateCoverageIntervals(store, ["historical_monitor"], { config: postConfig });
   assert.deepEqual(intervals, [
-    { start: "2026-07-09T00:00:00.000Z", end: "2026-07-11T00:00:00.000Z" },
-    { start: "2026-07-12T00:00:00.000Z", end: "2026-07-14T00:00:00.000Z" },
+    { start: "2026-07-09T00:00:00.000Z", end: "2026-07-14T00:00:00.000Z" },
     { start: "2026-07-15T00:00:00.000Z", end: "2026-07-16T00:00:00.000Z" },
   ]);
   const state = await store.readState("historical-monitor-provider");
@@ -1161,4 +1160,148 @@ test("live_evidence_policy.coverage_providers unlocks post-cutover daily coverag
   assert.equal(blocked.reference_only, true);
   assert.equal(blocked.coverage_authorized, undefined);
   assert.equal(blocked.collected, 0);
+});
+
+test("missing pre-cutover UTC days (2026-09-14 & 2026-09-15) promote after cutover while existing 2026-09-13 stays immutable", async (t) => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "reset-historical-gap-bridge-"));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+
+  const SEP13_ITEM = {
+    id: "2099050000000000000",
+    at: timestampFromXSnowflake("2099050000000000000"),
+    text: "We have reset Codex usage limits for all paid users.",
+  };
+  assert.equal(SEP13_ITEM.at.slice(0, 10), "2026-09-13");
+
+  const makeHtml = (dates, sep13Text = SEP13_ITEM.text) => {
+    const coverage = dates
+      .map(([date, count]) => `<button data-date="${date}" data-count="${count}"></button>`)
+      .join("");
+    const items = `
+      <li class="log-item">
+        <span data-datetime="${SEP13_ITEM.at}"></span>
+        <p class="log-item-text">${sep13Text}</p>
+        <a href="https://x.com/thsottiaux/status/${SEP13_ITEM.id}">View</a>
+      </li>`;
+    return `${coverage}<ol>${items}</ol>`;
+  };
+
+  const clock = {
+    now: new Date("2026-09-15T12:00:00.000Z"),
+    html: makeHtml([
+      ["2026-09-13", 1],
+      ["2026-09-14", 0],
+    ]),
+  };
+  const fetchFn = async (input) => {
+    const url = new URL(input);
+    if (url.origin === "https://archive.example") return new Response(clock.html);
+    const id = url.searchParams.get("url").match(/status\/(\d+)/)[1];
+    assert.equal(id, SEP13_ITEM.id);
+    return Response.json({
+      url: `https://x.com/thsottiaux/status/${SEP13_ITEM.id}`,
+      author_name: "Tibo",
+      author_url: "https://x.com/thsottiaux",
+      html: `<blockquote><p lang="en">${SEP13_ITEM.text}</p></blockquote>`,
+    });
+  };
+
+  const store = await new SqliteStore(directory).init();
+  t.after(() => store.close());
+
+  // Pre-cutover: promote [2026-09-13, 2026-09-14) only (coverage_end = 2026-09-14T00:00:00Z)
+  const preConfig = await loadConfig({ overrides: {
+    runtime: { data_dir: directory },
+    outcome_definition: AUTHORITY_OUTCOME_DEFINITION,
+    target: AUTHORITY_TARGET,
+    providers: { historical_monitor: {
+      enabled: true,
+      base_url: "https://archive.example/",
+      x_oembed_url: "https://oembed.example/",
+      verify_x_oembed: true,
+      discover_linked_posts: false,
+      coverage_adequacy: "negative_label_eligible",
+      coverage_completeness_attestation: AUTHORITY_ATTESTATION,
+    } },
+    model: { outcome_coverage_providers: ["historical_monitor"] },
+  } });
+  const preProvider = new HistoricalMonitorProvider({
+    config: preConfig.providers.historical_monitor,
+    target: preConfig.target,
+    outcomeDefinition: preConfig.outcome_definition,
+    fetchFn,
+    now: () => new Date(clock.now),
+  });
+  await preProvider.collect(store, { force: true });
+  clock.now = new Date("2026-09-15T18:00:00.000Z");
+  await preProvider.collect(store, { force: true });
+  const preAssertions = await coverageAssertions(store, ["historical_monitor"]);
+  assert.deepEqual(
+    preAssertions.map((a) => `${a.start.slice(0, 10)}@r${a.revision}:${a.adequacy}`),
+    ["2026-09-13@r1:negative_label_eligible"],
+  );
+  const preRawCount = (await store.all("raw_observation", { latestOnly: false })).length;
+
+  // Post-cutover with effective_at = 2026-09-16T03:35:00Z and tampered 2026-09-13 HTML text
+  const postConfig = await loadConfig({ overrides: {
+    runtime: { data_dir: directory },
+    live_evidence_policy: {
+      version: "primary-full-text/1",
+      effective_at: "2026-09-16T03:35:00.000Z",
+      primary_providers: ["rsshub_x_timeline"],
+      coverage_providers: ["historical_monitor"],
+    },
+    outcome_definition: AUTHORITY_OUTCOME_DEFINITION,
+    target: AUTHORITY_TARGET,
+    providers: { historical_monitor: {
+      enabled: true,
+      base_url: "https://archive.example/",
+      x_oembed_url: "https://oembed.example/",
+      verify_x_oembed: true,
+      discover_linked_posts: false,
+      refresh_interval_hours: 6,
+      coverage_adequacy: "negative_label_eligible",
+      coverage_completeness_attestation: AUTHORITY_ATTESTATION,
+    } },
+    model: { outcome_coverage_providers: ["historical_monitor"] },
+  } });
+  const postProvider = new HistoricalMonitorProvider({
+    config: postConfig.providers.historical_monitor,
+    target: postConfig.target,
+    outcomeDefinition: postConfig.outcome_definition,
+    evidencePolicy: postConfig.live_evidence_policy,
+    fetchFn,
+    now: () => new Date(clock.now),
+  });
+
+  clock.html = makeHtml([
+    ["2026-09-13", 1],
+    ["2026-09-14", 0],
+    ["2026-09-15", 0],
+    ["2026-09-16", 0],
+  ], "Tampered HTML text that would otherwise trigger revocation.");
+  clock.now = new Date("2026-09-18T12:00:00.000Z");
+  const firstPost = await postProvider.collect(store, { force: true });
+  assert.equal(firstPost.collected, 0);
+  assert.equal(firstPost.coverage_waiting?.earliest_recheck_at, "2026-09-18T18:00:00.000Z");
+
+  clock.now = new Date("2026-09-18T18:00:00.000Z");
+  const secondPost = await postProvider.collect(store);
+  assert.equal(secondPost.collected, 0);
+  assert.equal((await store.all("raw_observation", { latestOnly: false })).length, preRawCount);
+
+  const afterAssertions = await coverageAssertions(store, ["historical_monitor"]);
+  const sep13 = afterAssertions.find((a) => a.start === "2026-09-13T00:00:00.000Z");
+  assert.deepEqual(sep13, preAssertions[0], "pre-existing 2026-09-13 assertion must stay immutable");
+  for (const day of ["2026-09-14", "2026-09-15", "2026-09-16"]) {
+    const promoted = afterAssertions.find((a) => a.start === `${day}T00:00:00.000Z`);
+    assert.ok(promoted, `expected ${day} to promote`);
+    assert.equal(promoted.adequacy, "negative_label_eligible");
+    assert.equal(promoted.asserted_at, "2026-09-18T18:00:00.000Z");
+    assert.equal(promoted.replay_available_at, "2026-09-18T18:00:00.000Z");
+  }
+  const intervals = await adequateCoverageIntervals(store, ["historical_monitor"], { config: postConfig });
+  assert.deepEqual(intervals, [
+    { start: "2026-09-13T00:00:00.000Z", end: "2026-09-17T00:00:00.000Z" },
+  ]);
 });

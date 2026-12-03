@@ -900,3 +900,92 @@ test("authority signals and outcome revisions publish stable default events", as
     "a stale correction updates projection state without becoming a notification",
   );
 });
+
+test("baselineOnly silently closes an active probability_watch for same-cycle outcomes while emitting zero events", async () => {
+  const store = fakeStore();
+  const ledger = createPublicationLedger(store);
+  let outcomes = [];
+  const projector = createPublicationProjector({
+    store,
+    config: config(),
+    ledger,
+    loadOutcomes: async () => outcomes,
+  });
+
+  await projector.project({
+    snapshot: snapshot({
+      id: "p0",
+      issuedAt: "2026-08-10T00:00:00.000Z",
+      probability: 0.2,
+    }),
+    emittedAt: "2026-08-10T00:00:00.000Z",
+  });
+  const opened = await projector.project({
+    snapshot: snapshot({
+      id: "p1",
+      issuedAt: "2026-08-10T01:00:00.000Z",
+      probability: 0.65,
+    }),
+    emittedAt: "2026-08-10T01:05:00.000Z",
+  });
+  assert.deepEqual(opened.events.map((event) => event.event_type), [
+    "forecast.reset_watch.opened.v1",
+  ]);
+  assert.equal(store.states.get("publication-projection").probability_watch.active, true);
+
+  // Baselining a historical outcome that occurred BEFORE watch opened must NOT close the active watch
+  outcomes = [outcomeItem({
+    recordId: "outcome-historical",
+    revision: 1,
+    knownAt: "2026-08-10T01:10:00.000Z",
+    occurredStart: "2026-08-05T00:00:00.000Z",
+    occurredEnd: "2026-08-05T01:00:00.000Z",
+  })];
+  const historicalBaseline = await projector.project({
+    snapshot: null,
+    emittedAt: "2026-08-10T01:10:00.000Z",
+    baselineOnly: true,
+  });
+  assert.equal(historicalBaseline.events.length, 0);
+  assert.equal(historicalBaseline.watch_closed, false);
+  assert.equal(store.states.get("publication-projection").probability_watch.active, true);
+
+  // Baselining a same-cycle outcome (occurredEnd > opened_at) silently closes probability_watch with 0 emitted events
+  outcomes = [
+    outcomes[0],
+    outcomeItem({
+      recordId: "outcome-current-cycle",
+      revision: 1,
+      knownAt: "2026-08-10T02:00:00.000Z",
+      occurredStart: "2026-08-10T01:30:00.000Z",
+      occurredEnd: "2026-08-10T02:00:00.000Z",
+    }),
+  ];
+  const sameCycleBaseline = await projector.project({
+    snapshot: null,
+    emittedAt: "2026-08-10T02:00:00.000Z",
+    baselineOnly: true,
+  });
+  assert.equal(sameCycleBaseline.events.length, 0);
+  assert.equal(sameCycleBaseline.watch_closed, true);
+  assert.equal((await ledger.all()).length, 1, "baselineOnly must append zero ledger events");
+  const watchAfter = store.states.get("publication-projection").probability_watch;
+  assert.equal(watchAfter.active, false);
+  assert.equal(watchAfter.episode_id, null);
+  assert.equal(watchAfter.opened_event_id, null);
+  assert.equal(watchAfter.opened_at, null);
+
+  // Next cycle high probability cleanly opens a fresh watch episode (not stuck open!)
+  const reopened = await projector.project({
+    snapshot: snapshot({
+      id: "p2",
+      issuedAt: "2026-08-10T06:00:00.000Z",
+      probability: 0.62,
+    }),
+    emittedAt: "2026-08-10T06:05:00.000Z",
+  });
+  assert.deepEqual(reopened.events.map((event) => event.event_type), [
+    "forecast.reset_watch.opened.v1",
+  ]);
+  assert.equal(store.states.get("publication-projection").probability_watch.active, true);
+});

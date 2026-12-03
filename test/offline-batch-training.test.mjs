@@ -413,3 +413,56 @@ test("reprocessCanonical --apply --baseline-notifications drains fullHistory (>1
   assert.equal(nextTick.events.length, 0);
   assert.equal((await ledger.all()).length, 0);
 });
+
+test("historical reprocess --now enforces available_at <= now and never writes outcome.known_at < signal.available_at", async (t) => {
+  const { rawObservationFromItem } = await import("../src/providers/raw.mjs");
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "reset-reprocess-causal-cutoff-"));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const config = await loadConfig({
+    configPath: "config/tibo-authority-live.json",
+    overrides: {
+      runtime: { data_dir: directory },
+    },
+  });
+  const store = await new SqliteStore(directory).init();
+  t.after(() => store.close());
+
+  const delayedObservation = rawObservationFromItem({
+    provider_item_id: "2120000000000000555",
+    canonical_url: "https://x.com/thsottiaux/status/2120000000000000555",
+    published_at: "2026-10-05T08:00:00.000Z",
+    author: { identity_id: "person_tibo_sottiaux", provider_author_id: "thsottiaux", display_handle: "@thsottiaux" },
+    content: { text: "We have reset Codex usage limits for all paid users.", media_type: "text/plain", language: "en" },
+    native_relations: [],
+  }, {
+    providerName: "rsshub_x_timeline",
+    providerVersion: "test",
+    config: config.providers.rsshub_x_timeline,
+    firstSeenAt: "2026-10-05T10:00:00.000Z",
+    fetchedAt: "2026-10-05T10:00:00.000Z",
+  });
+  await store.append(delayedObservation);
+
+  // At --now 09:00 (published 08:00, first fetched 10:00), must produce 0 candidates and 0 outcomes
+  const beforeFetch = await reprocessCanonical(store, config, {
+    apply: true,
+    now: new Date("2026-10-05T09:00:00.000Z"),
+  });
+  assert.equal(beforeFetch.revisions_appended.event_candidate, 0);
+  assert.equal(beforeFetch.processing_summary.outcomes_appended, 0);
+  assert.equal((await store.all("event_candidate")).length, 0);
+  assert.equal((await store.all("reset_outcome")).length, 0);
+
+  // At --now 10:00, links and adjudicates with known_at >= signal.available_at
+  const atFetch = await reprocessCanonical(store, config, {
+    apply: true,
+    now: new Date("2026-10-05T10:00:00.000Z"),
+  });
+  assert.equal(atFetch.revisions_appended.event_candidate, 1);
+  assert.equal(atFetch.processing_summary.outcomes_appended, 1);
+  const [signal] = await store.all("normalized_signal");
+  const [outcome] = await store.all("reset_outcome");
+  assert.equal(signal.data.available_at, "2026-10-05T10:00:00.000Z");
+  assert.ok(Date.parse(outcome.data.known_at) >= Date.parse(signal.data.available_at));
+  assert.equal(outcome.data.known_at, "2026-10-05T10:00:00.000Z");
+});

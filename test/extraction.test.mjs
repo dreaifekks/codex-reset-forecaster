@@ -2058,3 +2058,31 @@ test("copied posts collapse within one wave without granting authority or erasin
   assert.equal(corrected.normalized, 1);
   assert.equal(corrected.records[0].data.observation_refs[0].revision, 2);
 });
+
+test("conditional, temporal, future, and interrogative completion clauses are never classified as completed", () => {
+  const nonCompleted = [
+    "I'll post here when the Codex reset has been processed for all accounts.",
+    "We'll let you know once Codex usage limits have been reset for all paid users.",
+    "Has the Codex reset been processed for all accounts?",
+    "Wait until the Codex reset has been processed for all accounts.",
+    "If the Codex reset has been processed, we will update the thread.",
+    "Let me know whether the Codex reset has been processed.",
+    "The Codex reset will have been processed by EOD.",
+  ];
+  for (const [index, body] of nonCompleted.entries()) {
+    const signal = signalFor(body, `conditional-non-completed-${index}`);
+    assert.ok(signal, `expected a signal for ${body}`);
+    assert.notEqual(
+      signal.data.claim.phase,
+      "completed",
+      `must not classify conditional/future statement as completed: ${body}`,
+    );
+  }
+  for (const [index, body] of [
+    "Codex reset has been processed for all accounts.",
+    "Resets all propagated. That will be all. Have a fantastic weekend.",
+  ].entries()) {
+    const signal = signalFor(body, `unconditional-completed-${index}`);
+    assert.equal(signal?.data.claim.phase, "completed", body);
+  }
+});

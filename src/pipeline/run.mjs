@@ -103,7 +103,7 @@ export function earliestPendingResetReviewRecheckMs(resetReviewState, config) {
     if (earliest === null || ms < earliest) earliest = ms;
   };
   for (const entry of Object.values(reviews)) {
-    if (!entry) continue;
+    if (!entry || entry.disqualified_at) continue;
     if (entry.pending_recheck_after) {
       const recheckMs = Date.parse(entry.pending_recheck_after);
       consider(Number.isFinite(recheckMs) ? recheckMs : 0);

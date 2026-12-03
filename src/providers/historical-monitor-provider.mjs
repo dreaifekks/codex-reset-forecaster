@@ -259,13 +259,23 @@ export class HistoricalMonitorProvider {
     candidateState.schema_version = "historical-coverage-candidates/1";
     candidateState.days ??= {};
     const coveredDates = new Set(parsed.coverageDates);
-    const isProtectedDay = (date) => {
-      if (!Number.isFinite(protectedEndMs)) return false;
-      const dayEndMs = Date.parse(`${date}T00:00:00.000Z`) + DAY_MS;
-      return Number.isFinite(dayEndMs) && dayEndMs <= protectedEndMs;
-    };
+    const hasActiveProtectedAssertion = (assertion) =>
+      Boolean(
+        assertion &&
+        assertion.provider === this.providerName &&
+        assertion.mode === mode &&
+        assertion.adequacy === COVERAGE_ADEQUACY.NEGATIVE_LABEL_ELIGIBLE &&
+        assertion.revoked !== true &&
+        Number.isFinite(protectedEndMs) &&
+        Date.parse(assertion.end) <= protectedEndMs,
+      );
+    const activeProtectedDates = new Set(
+      previousAssertions
+        .filter(hasActiveProtectedAssertion)
+        .map((assertion) => assertion.start.slice(0, 10)),
+    );
     for (const date of Object.keys(candidateState.days)) {
-      if (!coveredDates.has(date) || isProtectedDay(date)) {
+      if (!coveredDates.has(date) || activeProtectedDates.has(date)) {
         delete candidateState.days[date];
       }
     }
@@ -340,19 +350,19 @@ export class HistoricalMonitorProvider {
     for (const date of parsed.coverageDates) {
       const start = `${date}T00:00:00.000Z`;
       const end = new Date(Date.parse(start) + DAY_MS).toISOString();
-      if (Number.isFinite(protectedEndMs) && Date.parse(end) <= protectedEndMs) {
-        delete candidateState.days[date];
-        continue;
-      }
-      if (Date.parse(end) + candidateLeadMs > fetchedAt.getTime()) continue;
-      const { ledger: dayLedger, hash: dayLedgerHash } =
-        ledgersByDate.get(date);
       const previous = previousAssertions.find((assertion) =>
         assertion.provider === this.providerName &&
         assertion.mode === mode &&
         assertion.start === start &&
         assertion.end === end
       );
+      if (hasActiveProtectedAssertion(previous)) {
+        delete candidateState.days[date];
+        continue;
+      }
+      if (Date.parse(end) + candidateLeadMs > fetchedAt.getTime()) continue;
+      const { ledger: dayLedger, hash: dayLedgerHash } =
+        ledgersByDate.get(date);
       if (coverageIneligibleDates.has(date)) {
         delete candidateState.days[date];
         continue;
@@ -561,17 +571,27 @@ export class HistoricalMonitorProvider {
       });
       invalidated += 1;
     }
+    const activeProtectedDates = new Set(
+      assertions
+        .filter((entry) =>
+          entry.mode === mode &&
+          entry.adequacy === COVERAGE_ADEQUACY.NEGATIVE_LABEL_ELIGIBLE &&
+          entry.revoked !== true &&
+          Number.isFinite(protectedEndMs) &&
+          Date.parse(entry.end) <= protectedEndMs
+        )
+        .map((entry) => entry.start.slice(0, 10)),
+    );
     const candidateState = await store.readState(
       "historical-monitor-coverage-candidates",
       { schema_version: "historical-coverage-candidates/1", days: {} },
     );
     let candidatesChanged = false;
     for (const [date, candidate] of Object.entries(candidateState.days ?? {})) {
-      const dayEndMs = Date.parse(`${date}T00:00:00.000Z`) + DAY_MS;
       if (
         coverageContractHash === null ||
         candidate.coverage_contract_hash !== coverageContractHash ||
-        (Number.isFinite(protectedEndMs) && Number.isFinite(dayEndMs) && dayEndMs <= protectedEndMs)
+        activeProtectedDates.has(date)
       ) {
         delete candidateState.days[date];
         candidatesChanged = true;

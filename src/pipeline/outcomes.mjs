@@ -1,6 +1,11 @@
 import { createRecord, producer, recordRef } from "../core/records.mjs";
 import { addHours, floorHour, halfOpenRange } from "../core/time.mjs";
-import { confirmationIdentityIds, primaryEvidenceAllowed, providerSuppliesPrimaryEvidence } from "../core/sources.mjs";
+import {
+  confirmationIdentityIds,
+  evidenceObservedAt,
+  primaryEvidenceAllowed,
+  providerSuppliesPrimaryEvidence,
+} from "../core/sources.mjs";
 import {
   extractorContract,
   matchesExtractorContract,
@@ -207,11 +212,17 @@ function observationPreference(observation) {
 }
 
 export async function adjudicateOutcomes(store, config, { knownAt = null, now = new Date() } = {}) {
+  const cutoffMs = new Date(knownAt ?? now).getTime();
+  if (!Number.isFinite(cutoffMs)) {
+    throw new TypeError("Invalid outcome adjudication timestamp");
+  }
   const expectedExtractor = config?.extractor ? extractorContract(config) : null;
   const signals = selectCurrentSignals(
-    (await store.all("normalized_signal")).filter((signal) =>
-      matchesExtractorContract(signal, expectedExtractor)
-    ),
+    (await store.all("normalized_signal")).filter((signal) => {
+      if (!matchesExtractorContract(signal, expectedExtractor)) return false;
+      const availableMs = Date.parse(signal.data.available_at);
+      return Number.isFinite(availableMs) && availableMs <= cutoffMs;
+    }),
   );
   const observations = new Map(
     (await store.all("raw_observation", { latestOnly: false })).map((observation) => [
@@ -279,10 +290,13 @@ export async function adjudicateOutcomes(store, config, { knownAt = null, now = 
         if (signal.data.provenance.derivation !== "primary_statement") return false;
         const reference = signal.data.observation_refs[0];
         const observation = observations.get(`${reference.record_id}@${reference.revision}`);
+        if (!observation) return false;
+        const obsObservedMs = evidenceObservedAt(observation);
+        if (!Number.isFinite(obsObservedMs) || obsObservedMs > cutoffMs) return false;
         return primaryEvidenceAllowed(observation, config) &&
           (providerSuppliesPrimaryEvidence(observation.data.ingest_provider, config, now) ||
             historicalVerificationRefs.has(exactRefKey(observation))) &&
-          observation?.data.content.media_type === "text/plain" &&
+          observation.data.content.media_type === "text/plain" &&
           (!signal.data.extraction.reset_review || resetReviewEvidenceValid(
             signal.data.extraction.reset_review, observation, [...observations.values()], config,
           ));
@@ -381,7 +395,11 @@ export async function adjudicateOutcomes(store, config, { knownAt = null, now = 
       replay_available_at: prior.data.replay_available_at ?? null,
     }) : null;
     if (desiredSignature === priorSignature) continue;
-    const outcomeKnownAt = knownAt ?? now;
+    const outcomeKnownAt = new Date(Math.max(
+      cutoffMs,
+      ...verificationEntries.map((entry) => Date.parse(entry.signal.data.available_at)),
+      ...verificationEntries.map((entry) => evidenceObservedAt(entry.observation)),
+    ));
     records.push(preserveOutcomeRecordId(createRecord({
       recordType: "reset_outcome",
       naturalKey: `official-completed-event:${eventIdentity}`,
@@ -439,11 +457,21 @@ export async function adjudicateOutcomes(store, config, { knownAt = null, now = 
           observation: observations.get(`${reference.record_id}@${reference.revision}`),
         };
       })
-      .filter((entry) => entry.observation)
+      .filter((entry) => {
+        if (!entry.observation) return false;
+        const obsObservedMs = evidenceObservedAt(entry.observation);
+        return Number.isFinite(obsObservedMs) && obsObservedMs <= cutoffMs;
+      })
       .sort((left, right) =>
         right.signal.data.available_at.localeCompare(left.signal.data.available_at)
       )[0];
-    const outcomeKnownAt = knownAt ?? now;
+    const outcomeKnownAt = correction
+      ? new Date(Math.max(
+          cutoffMs,
+          Date.parse(correction.signal.data.available_at),
+          evidenceObservedAt(correction.observation),
+        ))
+      : new Date(cutoffMs);
     if (correction) {
       records.push(preserveOutcomeRecordId(createRecord({
         recordType: "reset_outcome",

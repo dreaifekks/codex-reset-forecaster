@@ -54,6 +54,21 @@ const IMMEDIATE_RESET_COMPLETION_TERMS = new RegExp([
   String.raw`\bwe\s+did\b[^.!?\n]{0,48}\b(?:double|full|hard)?\s*reset\b`,
   String.raw`\b(?:full|hard)\s+reset\s+on\s+us\b`,
 ].join("|"), "i");
+const CLAUSE_WIDE_FUTURE_OR_CONDITIONAL_PREFIX = new RegExp([
+  String.raw`\b(?:if|unless|whether|will|won['’]?t|i['’]?ll|we['’]?ll|going\s+to|should\s+(?:be|have)|would\s+(?:be|have)|could\s+(?:be|have)|might\s+(?:be|have)|let\s+(?:you|me|us)\s+know)\b`,
+].join("|"), "i");
+const LOCAL_TEMPORAL_CONDITIONAL_PREFIX =
+  /\b(?:when|until|before|after)\b|\bonce\b(?!\s+again\b)/i;
+const RESET_COMPLETION_CLAUSE_PATTERNS = [
+  /\b(?:have|has|had|we've|we have|i've|i have)\s+(?:now\s+)?(?:fully\s+)?(?:been\s+)?reset\b/i,
+  /\b(?:usage|rate|weekly|five-hour|5-hour)?\s*(?:limits?|quota|allowance)\s+(?:(?:have|has|had)\s+been|were|was|just(?:\s+got)?)\s+(?:fully\s+)?reset\b/i,
+  /\b(?:reset|refill)\s+(?:is\s+)?(?:complete|completed|done|live)\b/i,
+  EXPLICIT_RESET_COMPLETION_EVENT,
+  /\b(?:reset button (?:has been )?pressed|(?:allowed|let)\s+codex\s+to\s+reset)\b/i,
+  /\bwe\s+did\b[^.!?\n]{0,48}\b(?:double|full|hard)?\s*reset\b/i,
+  /\b(?:full|hard)\s+reset\s+on\s+us\b/i,
+];
+const ENJOY_RESET_COMPLETION_PATTERN = /\benjoy\b[\s\S]{0,40}\breset(?:ted)?\b/i;
 const COMPETITOR_TERMS = /\b(anthropic|claude|google|gemini|xai|grok|deepseek|mistral)\b/i;
 const RELEASE_TERMS = /\b(launch(?:ed|ing)?|release(?:d|s|ing)?|new model|announce(?:d|ment)?|rollout)\b/i;
 const NON_RELEASE_LAUNCH_CONTEXT = new RegExp([
@@ -112,6 +127,32 @@ const SIGNAL_MEDIA_TYPES = new Set([
   "application/vnd.x-search-summary+text",
 ]);
 
+function matchesUnconditionalCompletionClause(value, pattern) {
+  const globalPattern = new RegExp(
+    pattern.source,
+    pattern.flags.includes("g") ? pattern.flags : `${pattern.flags}g`,
+  );
+  const clauses = String(value ?? "")
+    .split(/(?<=[.!?])\s+|\n+/)
+    .map((clause) => clause.trim())
+    .filter(Boolean);
+  for (const clause of clauses) {
+    if (/\?/.test(clause)) continue;
+    for (const match of clause.matchAll(globalPattern)) {
+      const prefix = clause.slice(0, match.index);
+      const localPrefix = prefix.split(/[,;:]/).at(-1) ?? "";
+      if (
+        CLAUSE_WIDE_FUTURE_OR_CONDITIONAL_PREFIX.test(prefix) ||
+        LOCAL_TEMPORAL_CONDITIONAL_PREFIX.test(localPrefix)
+      ) {
+        continue;
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
 function resetScopeSegments(text) {
   return text
     .split(/(?<=[.!?])\s+|\n+/)
@@ -121,7 +162,7 @@ function resetScopeSegments(text) {
 function immediateResetScopeSegments(text) {
   return resetScopeSegments(text).filter((segment) =>
     !BANKED_RESET_TERMS.test(segment) ||
-    IMMEDIATE_RESET_COMPLETION_TERMS.test(segment)
+    matchesUnconditionalCompletionClause(segment, IMMEDIATE_RESET_COMPLETION_TERMS)
   );
 }
 
@@ -138,7 +179,8 @@ function hasNarrowScopeQualifier(text) {
 }
 
 function isBankedResetOnly(text) {
-  return BANKED_RESET_TERMS.test(text) && !IMMEDIATE_RESET_COMPLETION_TERMS.test(text);
+  return BANKED_RESET_TERMS.test(text) &&
+    !matchesUnconditionalCompletionClause(text, IMMEDIATE_RESET_COMPLETION_TERMS);
 }
 
 function policyAllowsAuthorityGenericScope({
@@ -478,13 +520,9 @@ function classifyPhase(text, eventType) {
       ? "scheduled"
       : "rumor";
   }
-  if (/\b(?:have|has|had|we've|we have|i've|i have)\s+(?:now\s+)?(?:fully\s+)?(?:been\s+)?reset\b/i.test(text)) return "completed";
-  if (/\b(?:usage|rate|weekly|five-hour|5-hour)?\s*(?:limits?|quota|allowance)\s+(?:(?:have|has|had)\s+been|were|was|just(?:\s+got)?)\s+(?:fully\s+)?reset\b/i.test(text)) return "completed";
-  if (/\b(?:reset|refill)\s+(?:is\s+)?(?:complete|completed|done|live)\b/i.test(text) ||
-      EXPLICIT_RESET_COMPLETION_EVENT.test(text)) return "completed";
-  if (/\b(?:reset button (?:has been )?pressed|(?:allowed|let)\s+codex\s+to\s+reset)\b/i.test(text)) return "completed";
-  if (/\bwe\s+did\b[^.!?\n]{0,48}\b(?:double|full|hard)?\s*reset\b/i.test(text) ||
-      /\b(?:full|hard)\s+reset\s+on\s+us\b/i.test(text)) return "completed";
+  if (RESET_COMPLETION_CLAUSE_PATTERNS.some((pattern) =>
+    matchesUnconditionalCompletionClause(text, pattern)
+  )) return "completed";
   if (/\b(?:reset|refill)[\s\S]{0,24}\b(?:rolling out|underway|in progress)\b/i.test(text) ||
       /\b(?:usage|limits?|quota)[\s\S]{0,36}\b(?:return|back)\s+to\s+100%\s+within\s+(?:a few\s+)?minutes\b/i.test(text)) return "started";
   if (/\b(reset(?:ting)?|reseting|refill(?:ing)?)\s+(?:the\s+)?(?:usage|rate\s+limits?|limits?|quota)\s+(?:now|currently)\b/i.test(text)) return "started";
@@ -492,7 +530,7 @@ function classifyPhase(text, eventType) {
   if (/\b(?:decision (?:to|of)|started)\s+reset(?:ting|ing)\b/i.test(text)) return "started";
   if (/\bwe(?:\s+are|'re)\s+(?:now\s+)?(?:giving|applying)\b[^.!?\n]{0,64}\b(?:usage\s+)?reset\b/i.test(text)) return "started";
   if (RESET_TERMS.test(text) && /\b(?:propagating|land(?:s|ing)?|should\s+land|should\s+be\s+showing|should\s+have\b[^.!?\n]{0,48}\bback)\b/i.test(text)) return "started";
-  if (/\benjoy\b[\s\S]{0,40}\breset(?:ted)?\b/i.test(text)) return "completed";
+  if (matchesUnconditionalCompletionClause(text, ENJOY_RESET_COMPLETION_PATTERN)) return "completed";
   if (
     /\bfeeling\s+like\s+(?:a\s+)?(?:(?:usage|rate|limit)\s+)?reset\b/i.test(text) &&
     /\bsee\s+you\s+in\s+(?:a\s+)?few\s+hours?\b/i.test(text)
