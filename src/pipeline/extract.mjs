@@ -255,12 +255,13 @@ function sourceRole(observation, config) {
   return sourceRoleForIdentity(config, observation.data.author.identity_id);
 }
 
-function classifyEvent(text, { isCompetitorAuthor = false } = {}) {
+function classifyEvent(text, { isCompetitorAuthor = false, isOpenAiOrgAuthor = false } = {}) {
   const releaseClaim =
     RELEASE_TERMS.test(text) && !NON_RELEASE_LAUNCH_CONTEXT.test(text);
   const codexExperienceIssue =
     CODEX_TERMS.test(text) && EXPERIENCE_ISSUE_TERMS.test(text);
-  const mentionsCompetitor = isCompetitorAuthor || COMPETITOR_TERMS.test(text);
+  const mentionsCompetitor =
+    isCompetitorAuthor || (!isOpenAiOrgAuthor && COMPETITOR_TERMS.test(text));
   if (CODEX_TERMS.test(text) && QUOTA_ANOMALY_TERMS.test(text)) {
     return "experience_issue";
   }
@@ -995,9 +996,12 @@ export function extractSignal(observation, config, {
   const isCompetitorAuthor = COMPETITOR_IDENTITY_IDS.has(
     observation.data.author.identity_id,
   );
+  const isOpenAiOrgAuthor = /^org_openai(?:_|$)/.test(
+    observation.data.author.identity_id ?? "",
+  );
   const eventType = appliedSemanticAssistance
     ? (/\brefill/i.test(claimText) ? "quota_refill" : "quota_reset")
-    : classifyEvent(claimText, { isCompetitorAuthor }) ?? (
+    : classifyEvent(claimText, { isCompetitorAuthor, isOpenAiOrgAuthor }) ?? (
       authorityReplyClaim
       ? (/\brefill/i.test(claimText) ? "quota_refill" : "quota_reset")
       : null

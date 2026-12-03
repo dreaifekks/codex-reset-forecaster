@@ -173,8 +173,11 @@ export function createTarGzPacker({
     }
     const destPath = path.join(staging, safeArchivePath);
     const inodeKey = `${stats.dev}:${stats.ino}`;
+    const canHardLink =
+      /^(?:canonical\/|blobs\/|models\/)/.test(safeArchivePath) &&
+      !safeArchivePath.endsWith(".jsonl");
     let linked = false;
-    if (!stagedInodes.has(inodeKey)) {
+    if (canHardLink && !stagedInodes.has(inodeKey)) {
       try {
         await fs.link(fullPath, destPath);
         stagedInodes.add(inodeKey);
