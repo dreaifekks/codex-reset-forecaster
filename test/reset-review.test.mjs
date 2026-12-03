@@ -1529,6 +1529,7 @@ test("un-reprocessed 0.3.4 authority-reset-review/1 outcomes stay eligible befor
         ...v1ResetReview,
         policy_version: "authority-reset-review/1",
         window_hours: 24,
+        maximum_posts: 24,
       },
     },
   };
@@ -1645,7 +1646,7 @@ test("un-reprocessed 0.3.4 authority-reset-review/1 outcomes stay eligible befor
   assert.equal(beforeHistory.length, 1);
   assert.equal(beforeHistory[0].source.canonical_url, sep12Anchor.data.canonical_url);
 
-  // 2) DURING reprocess even if the remote LLM returns HTTP 503, carryover upgrades to 0.3.6 /2 with 0 LLM calls!
+  // 2) DURING reprocess even if the remote LLM returns HTTP 503, carryover upgrades to 0.3.7 /2 with 0 LLM calls!
   let llmCalls = 0;
   const decNow = new Date("2026-12-03T09:00:00.000Z");
   const reprocessed = await reprocessCanonical(store, config, {
@@ -1895,4 +1896,447 @@ test("missing native parent on within-window scope marks bundle incomplete, whil
     },
   });
   assert.equal(result.confirmed, 1, "unrelated API sentence must not reject valid reset completion");
+});
+
+test("deterministic confirmation skip in reviewResetClaims recognizes multi_product scope (08-11)", async (t) => {
+  const directory = await fs.mkdtemp("/tmp/reset-review-multiproduct-skip-");
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const config = await loadConfig({
+    configPath: "config/tibo-authority-live.json",
+    overrides: {
+      runtime: { data_dir: directory },
+      extractor: {
+        semantic_assistance: { enabled: true, token_file: "/unused-test-token" },
+      },
+    },
+  });
+  const store = await new SqliteStore(directory).init();
+  t.after(() => store.close());
+
+  // 08-11 pre-cutover observation with missing reply parent, deterministically confirmed as multi_product
+  const aug11 = rawObservationFromItem({
+    provider_item_id: "2086972933566857393",
+    canonical_url: "https://x.com/thsottiaux/status/2086972933566857393",
+    published_at: "2026-08-11T04:00:00.000Z",
+    author: { identity_id: "person_tibo_sottiaux", provider_author_id: "thsottiaux", display_handle: "@thsottiaux" },
+    content: { text: "Re Usage limits have been reset for all paid ChatGPT Work and Codex users.", media_type: "text/plain", language: "en" },
+    native_relations: [
+      { type: "reply", provider_item_id: "2086972000000000000", url: "https://x.com/thsottiaux/status/2086972000000000000" },
+    ],
+  }, {
+    providerName: "historical_monitor",
+    providerVersion: "0.4.0",
+    config: config.providers.historical_monitor,
+    firstSeenAt: "2026-08-11T04:05:00.000Z",
+    fetchedAt: "2026-08-11T04:05:00.000Z",
+  });
+  await store.append(aug11);
+
+  let llmCalls = 0;
+  const throwingAssessor = {
+    requestContent: async () => {
+      llmCalls += 1;
+      throw new Error("should not review deterministically confirmed multi_product signal");
+    },
+  };
+
+  // Pre-cutover adjudication establishes 08-11 deterministically as multi_product
+  const augNow = "2026-08-11T04:10:00.000Z";
+  await processRecords(store, config, {
+    now: augNow,
+    resetReviewClock: () => augNow,
+    resetReviewAssessor: throwingAssessor,
+  });
+
+  // Post-cutover December fullHistory reprocess must also skip 08-11 (no pending review signal!)
+  const decNow = "2026-12-03T10:00:00.000Z";
+  const processed = await processRecords(store, config, {
+    now: decNow,
+    fullHistory: true,
+    resetReviewClock: () => decNow,
+    resetReviewAssessor: throwingAssessor,
+  });
+
+  assert.equal(llmCalls, 0);
+  assert.equal(processed.resetReview.reviewed, 0);
+  assert.equal(processed.resetReview.pending, 0);
+  const reviewSignals = (await store.all("normalized_signal"))
+    .filter((signal) => signal.data.extraction?.reset_review);
+  assert.equal(reviewSignals.length, 0, "must not emit a pending review signal that shadows deterministic multi_product confirmation");
+  const history = await loadConfirmedHistoryResults(store, config);
+  assert.equal(history.length, 1);
+  assert.equal(history[0].source.canonical_url, aug11.data.canonical_url);
+});
+
+test("pre-anchor rhetorical won't-reset post does not invalidate later completion (09-08) while post-anchor retraction still fails closed", async (t) => {
+  const { hashLabel } = await import("../src/core/hash.mjs");
+  const { resetReviewPolicy } = await import("../src/semantic-assistance/reset-review.mjs");
+
+  const directory = await fs.mkdtemp("/tmp/reset-review-rhetorical-0908-");
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const config = await loadConfig({
+    configPath: "config/tibo-authority-live.json",
+    overrides: {
+      runtime: { data_dir: directory },
+      extractor: {
+        semantic_assistance: { enabled: true, token_file: "/unused-test-token" },
+      },
+    },
+  });
+  assert.equal(config.extractor.reset_review.maximum_posts, 32);
+
+  const makeObs = (id, content, at, relations = []) => rawObservationFromItem({
+    provider_item_id: id,
+    canonical_url: `https://x.com/thsottiaux/status/${id}`,
+    published_at: at,
+    author: { identity_id: "person_tibo_sottiaux", provider_author_id: "thsottiaux", display_handle: "@thsottiaux" },
+    content: { text: content, media_type: "text/plain", language: "en" },
+    native_relations: relations,
+  }, {
+    providerName: "rsshub_x_timeline",
+    providerVersion: "test",
+    config: config.providers.rsshub_x_timeline,
+    firstSeenAt: at,
+    fetchedAt: at,
+  });
+
+  const bg = makeObs("2095000000000000001", "Astra is rolling out across all Codex paid users.", "2026-09-01T12:00:00.000Z");
+  const rhetorical32hEarlier = makeObs(
+    "2096692394435752258",
+    "Re @Gelassoldat @rezoundous Who says it won't reset in a while 👀",
+    "2026-09-06T20:09:00.000Z",
+  );
+  const parent = makeObs(
+    "2097170000000000001",
+    "Astra usage limit reset landing today for everyone.",
+    "2026-09-08T01:00:00.000Z",
+  );
+  const anchor = makeObs(
+    "2097174560412246215",
+    "Reset all propagated.",
+    "2026-09-08T04:09:00.000Z",
+    [{ type: "quotes", provider_item_id: parent.data.provider_item_id, url: parent.data.canonical_url }],
+  );
+  const postRhetorical = makeObs(
+    "2097200000000000002",
+    "Who says it won't reset in a while 👀",
+    "2026-09-08T05:00:00.000Z",
+  );
+  const postRetraction = makeObs(
+    "2097210000000000003",
+    "Update: the reset was cancelled due to a bug.",
+    "2026-09-08T06:00:00.000Z",
+  );
+
+  const cutoff = "2026-09-08T07:00:00.000Z";
+  const review = {
+    policy_version: "authority-reset-review/2",
+    policy_hash: hashLabel(resetReviewPolicy(config)),
+    model: config.extractor.semantic_assistance.model,
+    decision: "confirmed",
+    subject: "Astra",
+    confidence: 0.95,
+    reason: "确认完成。",
+    knowledge_cutoff: cutoff,
+    completed_at: cutoff,
+    input_hash: "sha256:" + "a".repeat(64),
+    response_hash: "sha256:" + "b".repeat(64),
+    citations: [
+      { observation_ref: recordRef(anchor), quote: "Reset all propagated.", purpose: "completion" },
+      { observation_ref: recordRef(parent), quote: parent.data.content.text, purpose: "scope" },
+      { observation_ref: recordRef(bg), quote: bg.data.content.text, purpose: "product" },
+    ],
+    window: { start: "2026-09-06T16:00:00.000Z", end: "2026-09-08T05:00:00.000Z", boundary: "[start,end)" },
+  };
+
+  assert.equal(
+    resetReviewEvidenceValid(review, anchor, [bg, rhetorical32hEarlier, parent, anchor, postRhetorical], config),
+    true,
+    "pre-anchor and rhetorical who-says posts must not trigger contradiction failure",
+  );
+  assert.equal(
+    resetReviewEvidenceValid(review, anchor, [bg, rhetorical32hEarlier, parent, anchor, postRetraction], config),
+    false,
+    "genuine post-anchor cancellation must still fail closed",
+  );
+});
+
+test("unmonitored external handle quotes at depth >= 2 do not mark bundle incomplete when chain establishes non-banked reset (10-20 & 10-28)", async (t) => {
+  const directory = await fs.mkdtemp("/tmp/reset-review-external-quotes-");
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const config = await loadConfig({
+    configPath: "config/tibo-authority-live.json",
+    overrides: {
+      runtime: { data_dir: directory },
+      extractor: {
+        semantic_assistance: { enabled: true, token_file: "/unused-test-token" },
+      },
+    },
+  });
+  const store = await new SqliteStore(directory).init();
+  t.after(() => store.close());
+
+  const makeObs = (id, content, at, relations = []) => rawObservationFromItem({
+    provider_item_id: id,
+    canonical_url: `https://x.com/thsottiaux/status/${id}`,
+    published_at: at,
+    author: { identity_id: "person_tibo_sottiaux", provider_author_id: "thsottiaux", display_handle: "@thsottiaux" },
+    content: { text: content, media_type: "text/plain", language: "en" },
+    native_relations: relations,
+  }, {
+    providerName: "rsshub_x_timeline",
+    providerVersion: "test",
+    config: config.providers.rsshub_x_timeline,
+    firstSeenAt: at,
+    fetchedAt: at,
+  });
+
+  const bgOct4 = makeObs(
+    "2106845241357824205",
+    "Over the next 28 days, each day we'll either ship one thing relevant for most codex/work users or ship a full reset.",
+    "2026-10-04T20:00:00.000Z",
+  );
+
+  // 10-20: anchor -> @thsottiaux parent -> unmonitored @OpenAIDevs quote
+  const oct20Parent = makeObs(
+    "2112268918681485431",
+    "Day 15/ We're cooked",
+    "2026-10-19T19:45:00.000Z",
+    [{ type: "quotes", provider_item_id: "2112242739198959913", url: "https://x.com/OpenAIDevs/status/2112242739198959913" }],
+  );
+  const oct20Anchor = makeObs(
+    "2112432076767289678",
+    "Day 15/ Nevermind, we're still cooking... and reset. Enjoy.",
+    "2026-10-20T06:33:00.000Z",
+    [{ type: "quotes", provider_item_id: oct20Parent.data.provider_item_id, url: oct20Parent.data.canonical_url }],
+  );
+
+  // 10-28: anchor -> @thsottiaux reply -> @thsottiaux root -> unmonitored @ChatGPT quote
+  const oct28Root = makeObs(
+    "2115273064481218829",
+    "Day 23/ Much requested plugins. Just kidding, today is a reset.",
+    "2026-10-28T02:42:00.000Z",
+    [{ type: "quotes", provider_item_id: "2115139248458191070", url: "https://x.com/ChatGPT/status/2115139248458191070" }],
+  );
+  const oct28Reply = makeObs(
+    "2115273253711409208",
+    "Re Lands by midnight PST.",
+    "2026-10-28T02:43:00.000Z",
+    [{ type: "reply", provider_item_id: oct28Root.data.provider_item_id, url: oct28Root.data.canonical_url }],
+  );
+  const oct28Anchor = makeObs(
+    "2115330127886463244",
+    "And it's done. See you tomorrow for some good news.",
+    "2026-10-28T06:29:00.000Z",
+    [{ type: "quotes", provider_item_id: oct28Reply.data.provider_item_id, url: oct28Reply.data.canonical_url }],
+  );
+
+  // Guardrail 1: missing @OpenAIDevs quote WITHOUT any non-banked RESET in present chain MUST stay incomplete
+  const noResetAnchor = makeObs(
+    "2115900000000000001",
+    "All done.",
+    "2026-10-28T10:00:00.000Z",
+    [{ type: "quotes", provider_item_id: "2115899999999999999", url: "https://x.com/OpenAIDevs/status/2115899999999999999" }],
+  );
+  // Guardrail 2: missing monitored @thsottiaux parent at depth 2 MUST stay incomplete
+  const monitoredMissingParent = makeObs(
+    "2115900000000000002",
+    "Day 24/ Reset",
+    "2026-10-29T01:00:00.000Z",
+    [{ type: "quotes", provider_item_id: "2115899999999999998", url: "https://x.com/thsottiaux/status/2115899999999999998" }],
+  );
+  const monitoredMissingAnchor = makeObs(
+    "2115900000000000003",
+    "All done.",
+    "2026-10-29T04:00:00.000Z",
+    [{ type: "quotes", provider_item_id: monitoredMissingParent.data.provider_item_id, url: monitoredMissingParent.data.canonical_url }],
+  );
+
+  const obsAll = [bgOct4, oct20Parent, oct20Anchor, oct28Root, oct28Reply, oct28Anchor];
+  const cutoff = "2026-10-29T06:00:00.000Z";
+  assert.equal(buildResetReviewBundle(oct20Anchor, obsAll, config, cutoff).incomplete, false, "10-20 unmonitored @OpenAIDevs depth-2 quote must not mark bundle incomplete");
+  assert.equal(buildResetReviewBundle(oct28Anchor, obsAll, config, cutoff).incomplete, false, "10-28 unmonitored @ChatGPT depth-3 quote must not mark bundle incomplete");
+  assert.equal(buildResetReviewBundle(noResetAnchor, [noResetAnchor], config, cutoff).incomplete, true, "missing external parent without established non-banked reset must stay incomplete");
+  assert.equal(buildResetReviewBundle(monitoredMissingAnchor, [monitoredMissingParent, monitoredMissingAnchor], config, cutoff).incomplete, true, "missing monitored @thsottiaux parent must stay incomplete");
+
+  await store.appendMany(obsAll);
+  const processed = await processRecords(store, config, {
+    now: cutoff,
+    fullHistory: true,
+    resetReviewClock: () => cutoff,
+    resetReviewAssessor: {
+      requestContent: async (bundle) => {
+        const anchorItem = bundle.evidence.find((e) => e.evidence_role === "anchor");
+        if (anchorItem.status_id === oct20Anchor.data.provider_item_id) {
+          return JSON.stringify({
+            decision: "confirmed",
+            subject: "Day 15",
+            confidence: 0.93,
+            reason: "确认 Day 15 重置。",
+            citations: [
+              { observation_ref: recordRef(oct20Anchor), quote: "and reset. Enjoy.", purpose: "completion" },
+              { observation_ref: recordRef(oct20Anchor), quote: oct20Anchor.data.content.text, purpose: "scope" },
+              { observation_ref: recordRef(bgOct4), quote: "relevant for most codex/work users or ship a full reset", purpose: "product" },
+            ],
+          });
+        }
+        return JSON.stringify({
+          decision: "confirmed",
+          subject: "Day 23",
+          confidence: 0.94,
+          reason: "确认 Day 23 重置。",
+          citations: [
+            { observation_ref: recordRef(oct28Anchor), quote: "And it's done.", purpose: "completion" },
+            { observation_ref: recordRef(oct28Root), quote: "Just kidding, today is a reset.", purpose: "scope" },
+            { observation_ref: recordRef(bgOct4), quote: "relevant for most codex/work users or ship a full reset", purpose: "product" },
+          ],
+        });
+      },
+    },
+  });
+  assert.equal(processed.resetReview.confirmed, 2);
+  assert.equal((await loadConfirmedHistoryResults(store, config)).length, 2);
+});
+
+test("celebratory tomorrow self-reply does not disqualify 10-07, and evidence_role + codexing support 10-17 & 10-25", async (t) => {
+  const { RESET_REVIEW_PROMPT } = await import("../src/semantic-assistance/reset-review.mjs");
+
+  const directory = await fs.mkdtemp("/tmp/reset-review-quirk4-");
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const config = await loadConfig({
+    configPath: "config/tibo-authority-live.json",
+    overrides: {
+      runtime: { data_dir: directory },
+      extractor: {
+        semantic_assistance: { enabled: true, token_file: "/unused-test-token" },
+      },
+    },
+  });
+  const store = await new SqliteStore(directory).init();
+  t.after(() => store.close());
+
+  assert.match(RESET_REVIEW_PROMPT, /evidence_role \(anchor \| native_context \| window_context \| product_background\)/);
+  assert.match(RESET_REVIEW_PROMPT, /NEVER from product_background/);
+
+  const makeObs = (id, content, at, relations = []) => rawObservationFromItem({
+    provider_item_id: id,
+    canonical_url: `https://x.com/thsottiaux/status/${id}`,
+    published_at: at,
+    author: { identity_id: "person_tibo_sottiaux", provider_author_id: "thsottiaux", display_handle: "@thsottiaux" },
+    content: { text: content, media_type: "text/plain", language: "en" },
+    native_relations: relations,
+  }, {
+    providerName: "rsshub_x_timeline",
+    providerVersion: "test",
+    config: config.providers.rsshub_x_timeline,
+    firstSeenAt: at,
+    fetchedAt: at,
+  });
+
+  const bgOct4 = makeObs(
+    "2106845241357824205",
+    "Over the next 28 days, each day we'll either ship one thing relevant for most codex/work users or ship a full reset.",
+    "2026-10-04T20:00:00.000Z",
+  );
+
+  // 10-07 + celebratory self-reply "See you tomorrow for Day 3!" 45s later
+  const oct07Anchor = makeObs(
+    "2107676072871600470",
+    "We shipped four things... Therefore ... the reset has been processed. Enjoy!",
+    "2026-10-07T03:35:00.000Z",
+  );
+  const oct07CelebrationReply = makeObs(
+    "2107676261422317568",
+    "Re And we won't unship the improvements. You get to have your cake and eat it too. See you tomorrow for Day 3!",
+    "2026-10-07T03:35:45.000Z",
+    [{ type: "reply", provider_item_id: oct07Anchor.data.provider_item_id, url: oct07Anchor.data.canonical_url }],
+  );
+
+  // 10-17: window_context ("Day 13/ Le limit reset") vs product_background (Oct 4)
+  const oct17Plan = makeObs("2111492673890824348", "Day 13/ Le limit reset", "2026-10-17T16:24:00.000Z");
+  const oct17Anchor = makeObs("2111566005684289735", "Done", "2026-10-17T21:12:00.000Z");
+
+  // 10-25: native_context ("Day 20/ Rest and reset") + anchor naming "codexing"
+  const oct25Root = makeObs("2114200152701575656", "Day 20/ Rest and reset", "2026-10-25T03:39:00.000Z");
+  const oct25Reply = makeObs(
+    "2114200291319124163",
+    "Re By midnight PST",
+    "2026-10-25T03:40:00.000Z",
+    [{ type: "reply", provider_item_id: oct25Root.data.provider_item_id, url: oct25Root.data.canonical_url }],
+  );
+  const oct25Anchor = makeObs(
+    "2114237083652882932",
+    "It is all propagated. Enjoy some mad codexing tomorrow. Fun week ahead too.",
+    "2026-10-25T06:06:00.000Z",
+    [{ type: "quotes", provider_item_id: oct25Reply.data.provider_item_id, url: oct25Reply.data.canonical_url }],
+  );
+
+  const allObs = [bgOct4, oct07Anchor, oct07CelebrationReply, oct17Plan, oct17Anchor, oct25Root, oct25Reply, oct25Anchor];
+  const cutoff = "2026-10-25T10:00:00.000Z";
+
+  // Verify evidence_role tagging on 10-17 and 10-25 bundles
+  const oct17Bundle = buildResetReviewBundle(oct17Anchor, allObs, config, cutoff);
+  const roleById17 = new Map(oct17Bundle.evidence.map((e) => [e.status_id, e.evidence_role]));
+  assert.equal(roleById17.get(oct17Anchor.data.provider_item_id), "anchor");
+  assert.equal(roleById17.get(oct17Plan.data.provider_item_id), "window_context");
+  assert.equal(roleById17.get(bgOct4.data.provider_item_id), "product_background");
+
+  const oct25Bundle = buildResetReviewBundle(oct25Anchor, allObs, config, cutoff);
+  const roleById25 = new Map(oct25Bundle.evidence.map((e) => [e.status_id, e.evidence_role]));
+  assert.equal(roleById25.get(oct25Anchor.data.provider_item_id), "anchor");
+  assert.equal(roleById25.get(oct25Reply.data.provider_item_id), "native_context");
+  assert.equal(roleById25.get(oct25Root.data.provider_item_id), "native_context");
+  assert.equal(roleById25.get(bgOct4.data.provider_item_id), "product_background");
+
+  await store.appendMany(allObs);
+  const processed = await processRecords(store, config, {
+    now: cutoff,
+    fullHistory: true,
+    resetReviewClock: () => cutoff,
+    resetReviewAssessor: {
+      requestContent: async (bundle) => {
+        const anchorItem = bundle.evidence.find((e) => e.evidence_role === "anchor");
+        if (anchorItem.status_id === oct07Anchor.data.provider_item_id) {
+          return JSON.stringify({
+            decision: "confirmed",
+            subject: "Full reset",
+            confidence: 0.94,
+            reason: "10-07 已处理完成，后续自回复仅庆祝次日活动。",
+            citations: [
+              { observation_ref: recordRef(oct07Anchor), quote: "Therefore ... the reset has been processed. Enjoy!", purpose: "completion" },
+              { observation_ref: recordRef(oct07Anchor), quote: "the reset has been processed", purpose: "scope" },
+              { observation_ref: recordRef(bgOct4), quote: "relevant for most codex/work users or ship a full reset", purpose: "product" },
+            ],
+          });
+        }
+        if (anchorItem.status_id === oct17Anchor.data.provider_item_id) {
+          return JSON.stringify({
+            decision: "confirmed",
+            subject: "Day 13",
+            confidence: 0.93,
+            reason: "引用 window_context 确认 Day 13 重置。",
+            citations: [
+              { observation_ref: recordRef(oct17Anchor), quote: "Done", purpose: "completion" },
+              { observation_ref: recordRef(oct17Plan), quote: "Day 13/ Le limit reset", purpose: "scope" },
+              { observation_ref: recordRef(bgOct4), quote: "relevant for most codex/work users or ship a full reset", purpose: "product" },
+            ],
+          });
+        }
+        // For 10-25, intentionally cite anchor's "Enjoy some mad codexing tomorrow." as product to verify codexing match
+        return JSON.stringify({
+          decision: "confirmed",
+          subject: "Day 20",
+          confidence: 0.95,
+          reason: "引用 native_context 与锚点 codexing 确认 Day 20 重置。",
+          citations: [
+            { observation_ref: recordRef(oct25Anchor), quote: "It is all propagated.", purpose: "completion" },
+            { observation_ref: recordRef(oct25Root), quote: "Day 20/ Rest and reset", purpose: "scope" },
+            { observation_ref: recordRef(oct25Anchor), quote: "Enjoy some mad codexing tomorrow.", purpose: "product" },
+          ],
+        });
+      },
+    },
+  });
+  assert.equal(processed.resetReview.confirmed, 3);
+  assert.equal((await loadConfirmedHistoryResults(store, config)).length, 3);
 });

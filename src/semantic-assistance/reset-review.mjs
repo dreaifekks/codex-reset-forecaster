@@ -7,6 +7,7 @@ import {
 } from "../core/extractor-contract.mjs";
 import { confirmationIdentityIds, sourceRoleForIdentity, primaryEvidenceAllowed, evidenceObservedAt as observedAt } from "../core/sources.mjs";
 import { hasNarrowAuthorityResetScope } from "../core/authority-reply.mjs";
+import { scopeIncludesProduct } from "../core/product-scope.mjs";
 import { clauseMatchesUnconditionalPattern } from "../core/reset-clause-policy.mjs";
 import { floorHour, addHours, halfOpenRange } from "../core/time.mjs";
 import { selectCurrentSignals } from "../pipeline/signal-selection.mjs";
@@ -34,6 +35,7 @@ const splitClauses = (value) =>
     .filter(Boolean);
 
 const RESET = /\b(?:reset(?:s|ting|ted)?|refill(?:s|ed|ing)?)\b/i;
+const CODEX_PRODUCT = /\bcodex(?:er|ers|ing)?\b/i;
 const COMPLETED = new RegExp([
   String.raw`\b(?:have|has|had|ve)\s+(?:now\s+|just\s+|also\s+)?(?:been\s+)?(?:reset|refilled|processed)\b`,
   String.raw`\b(?:all|everyone|everybody)\s+(?:is\s+|are\s+)?reset\b`,
@@ -45,6 +47,10 @@ const FUTURE_OR_DENIED_CLAUSE =
   /\b(?:if|would|could|might|will|won['’]?t|we['’]ll|i['’]ll|tomorrow|never|not|haven['’]?t|hasn['’]?t|didn['’]?t|can['’]?t|cannot|cancelled|canceled|must|should|almost|nearly|half)\b/i;
 const FUTURE_SCHEDULE_CUE =
   /\b(?:tomorrow|will|won['’]?t|we['’]ll|i['’]ll|land(?:s|ing)?|by\s+(?:eod|midnight)|within\s+(?:the\s+)?next|later\s+today|tonight|this\s+evening|coming\s+soon|in\s+(?:a\s+few|\d+)\s+(?:minutes?|hours?))\b/i;
+const CLARIFYING_FUTURE_SCHEDULE_REPLY = new RegExp([
+  String.raw`\b(?:lands?|landing|rolls?\s+out|rolling\s+out|drops?|dropping|scheduled|propagat(?:es?|ing)|starts?|starting|begins?|beginning|goes?\s+live|going\s+live)\b`,
+  String.raw`\b(?:by\s+(?:eod|midnight)|within\s+(?:the\s+)?next|in\s+(?:a\s+few|\d+)\s+(?:minutes?|hours?)|before\s+\d|around\s+\d)\b`,
+].join("|"), "i");
 const EXPLICIT_NEGATION_OR_CANCEL = new RegExp([
   String.raw`\b(?:resets?|refills?)\b[^.!?\n]{0,45}\b(?:cancelled|canceled|called\s+off|not\s+(?:completed|propagated|happening|reset|done|processed)|didn['’]?t\s+happen)\b`,
   String.raw`\b(?:have\s+not|haven['’]?t|has\s+not|hasn['’]?t|did\s+not|didn['’]?t|will\s+not|won['’]?t|not\s+going\s+to)\s+(?:been\s+)?(?:reset|refill(?:ed)?|propagat(?:e|ed))\b`,
@@ -105,7 +111,7 @@ const GENERIC_SUBJECT_WORDS = new Set([
 
 function hasExplicitNonCodexProductOnly(value) {
   const raw = String(value ?? "");
-  return NON_CODEX_PRODUCT_SURFACE.test(raw) && !/\bcodex\b/i.test(raw);
+  return NON_CODEX_PRODUCT_SURFACE.test(raw) && !CODEX_PRODUCT.test(raw);
 }
 
 function hasLimitedOrNarrowReset(value) {
@@ -203,7 +209,7 @@ export const RESET_REVIEW_PROMPT = [
   "Deduplicated copies of one status are one source. Quote/reply chains are related evidence, not independent votes. Search summaries only corroborate; they cannot supply completion, product or scope citations.",
   "If evidence conflicts, is incomplete, truncated at a material point, only discusses banked/voucher/personal resets, quotes or replies to a banked reset announcement, or only promises a future reset, choose pending. Missing evidence never means no reset.",
   "Return JSON with exactly decision (confirmed|pending), subject (named model, series, or product scope literally present in the anchor or its reset context; for example Astra, Global reset, or Codex when explicitly named), confidence (a JSON number between 0 and 1, such as 0.95; never a word like high and never reset probability), reason (short Chinese explanation), citations.",
-  "Each citation has observation_ref {record_id,revision}, quote (verbatim substring), purpose (completion|scope|product). Cite completion from the anchor. Cite scope from the anchor, its native quote/reply chain, or a prior within-window non-banked authority reset announcement (or its quoted parent). If that scope does not name the target product, cite an authoritative product-background passage naming the target product and linking the subject or the authority's general/paid-account resets to it. Use concise complete passages, not isolated words.",
+  "Each evidence item carries evidence_role (anchor | native_context | window_context | product_background). Each citation has observation_ref {record_id,revision}, quote (verbatim substring), purpose (completion|scope|product). Cite purpose=completion from anchor. Cite purpose=scope ONLY from anchor, native_context, or window_context (NEVER from product_background). When scope does not explicitly name Codex, cite purpose=product from product_background (or anchor/native_context/window_context if it names Codex). Use concise complete passages, not isolated words.",
   "Product background must establish actual availability or rollout across the target product or link the authority's resets/limits to it. A benchmark merely using a Codex harness is not sufficient product-availability evidence. A completion passage saying everyone may also establish scope; do not omit product evidence when the subject is a model name."
 ].join(" ");
 
@@ -212,12 +218,13 @@ export function resetReviewPolicy(config) {
     thinking: config.extractor.semantic_assistance.thinking ?? null, prompt_hash: hashLabel(RESET_REVIEW_PROMPT) };
 }
 
-function legacyResetReviewPolicyV1(config, windowHours = 24) {
+function legacyResetReviewPolicyV1(config, windowHours = 24, maximumPosts = 24) {
   const { transient_retry_minutes: _ignored, ...rest } = config.extractor.reset_review ?? {};
   return {
     ...rest,
     policy_version: LEGACY_RESET_REVIEW_POLICY_V1,
     window_hours: windowHours,
+    maximum_posts: maximumPosts,
     model: config.extractor.semantic_assistance.model,
     thinking: config.extractor.semantic_assistance.thinking ?? null,
     prompt_hash: hashLabel(LEGACY_RESET_REVIEW_PROMPT_V1),
@@ -313,16 +320,94 @@ function isAuthorityResetPlanCandidate(candidate, anchor, authorityIds, windowHo
   );
 }
 
-function hasUnresolvedNativeAncestor(observation, grouped, maxDepth = MAX_WINDOW_PARENT_DEPTH) {
-  const id = statusId(observation);
-  if (!id) return false;
-  const fullChain = collectNativeChain([id], grouped, maxDepth, { requirePresent: false });
-  return [...fullChain].some((memberId) => !grouped.has(memberId));
+function monitoredXHandles(config) {
+  const enabledProviders = Object.values(config?.providers ?? {}).filter(
+    (provider) => provider && typeof provider === "object" && !Array.isArray(provider) && provider.enabled === true,
+  );
+  const providers = enabledProviders.length > 0
+    ? enabledProviders
+    : Object.values(config?.providers ?? {}).filter(
+        (provider) => provider && typeof provider === "object" && !Array.isArray(provider),
+      );
+  const handles = new Set();
+  for (const provider of providers) {
+    for (const list of [provider.confirmation_identities ?? [], provider.context_identities ?? []]) {
+      for (const identity of list) {
+        for (const raw of [identity?.username, identity?.display_handle, identity?.provider_author_id]) {
+          const clean = String(raw ?? "").trim().replace(/^@/, "").toLowerCase();
+          if (clean) handles.add(clean);
+        }
+      }
+    }
+  }
+  return handles;
 }
 
-function isPriorAuthorityResetAnnouncement(candidate, anchor, grouped, authorityIds, windowHours) {
+function relationHandle(relation) {
+  const match = String(relation?.url ?? "").match(
+    /https?:\/\/(?:www\.)?(?:x|twitter)\.com\/([a-z0-9_]+)\/status\/\d+/i,
+  );
+  if (!match) return null;
+  const handle = match[1].toLowerCase();
+  return handle === "i" || handle === "web" ? null : handle;
+}
+
+function hasBlockingMissingNativeAncestor(startId, grouped, config, maxDepth) {
+  if (!startId) return false;
+  const visited = new Set([startId]);
+  const missingHandlesByTarget = new Map();
+  for (let depth = 0; depth < maxDepth; depth += 1) {
+    let added = false;
+    for (const id of [...visited]) {
+      const observation = grouped.get(id);
+      if (!observation) continue;
+      for (const relation of observation.data.native_relations ?? []) {
+        if (!["quotes", "reply"].includes(relation.type)) continue;
+        const parent = relationStatusId(relation);
+        if (!parent) continue;
+        if (!grouped.has(parent)) {
+          const handles = missingHandlesByTarget.get(parent) ?? new Set();
+          handles.add(relationHandle(relation));
+          missingHandlesByTarget.set(parent, handles);
+        }
+        if (!visited.has(parent)) {
+          visited.add(parent);
+          added = true;
+        }
+      }
+    }
+    if (!added) break;
+  }
+  if (missingHandlesByTarget.size === 0) return false;
+  const monitored = monitoredXHandles(config);
+  const chainEstablishesNonBankedReset = [...visited].some((id) => {
+    const obs = grouped.get(id);
+    if (!obs || !exact(obs)) return false;
+    const role = sourceRoleForIdentity(config, obs.data.author.identity_id);
+    if (!AUTHORITATIVE_ROLES.has(role)) return false;
+    const body = text(obs);
+    return RESET.test(body) && !BANKED_OR_VOUCHER.test(body) && !hasLimitedOrNarrowReset(body);
+  });
+  for (const handles of missingHandlesByTarget.values()) {
+    const allUnmonitoredExternal =
+      handles.size > 0 &&
+      [...handles].every((handle) => handle !== null && !monitored.has(handle));
+    if (!allUnmonitoredExternal || !chainEstablishesNonBankedReset) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasUnresolvedNativeAncestor(observation, grouped, config, maxDepth = MAX_WINDOW_PARENT_DEPTH) {
+  const id = statusId(observation);
+  if (!id) return false;
+  return hasBlockingMissingNativeAncestor(id, grouped, config, maxDepth);
+}
+
+function isPriorAuthorityResetAnnouncement(candidate, anchor, grouped, authorityIds, windowHours, config) {
   return isAuthorityResetPlanCandidate(candidate, anchor, authorityIds, windowHours) &&
-    !hasUnresolvedNativeAncestor(candidate, grouped, MAX_WINDOW_PARENT_DEPTH) &&
+    !hasUnresolvedNativeAncestor(candidate, grouped, config, MAX_WINDOW_PARENT_DEPTH) &&
     !hasLimitedOrNarrowResetWithAncestors(candidate, grouped);
 }
 
@@ -360,11 +445,43 @@ function isDirectAuthoritySelfReplyToAnchor(candidate, anchor, authorityIds) {
   );
 }
 
+function hasExplicitPastCompletionClause(value) {
+  const raw = String(value ?? "").trim();
+  if (!raw || LIMITED.test(raw) || hasNarrowAuthorityResetScope(raw) || EXPLICIT_NEGATION_OR_CANCEL.test(raw)) {
+    return false;
+  }
+  const clauses = splitClauses(raw);
+  return clauses.some((clause) =>
+    (
+      RESET.test(clause) &&
+      clauseMatchesUnconditionalPattern(clause, COMPLETED) &&
+      !FUTURE_OR_DENIED_CLAUSE.test(clause) &&
+      !NON_COMPLETION_DONE.test(clause) &&
+      !hasExplicitNonCodexProductOnly(clause)
+    ) || (
+      clauseMatchesUnconditionalPattern(clause, CONTEXT_COMPLETION_CLAUSE) &&
+      !FUTURE_OR_DENIED_CLAUSE.test(clause) &&
+      !NON_COMPLETION_DONE.test(clause) &&
+      !hasExplicitNonCodexProductOnly(clause)
+    )
+  );
+}
+
 function hasFutureScheduleSelfReply(anchor, grouped, authorityIds) {
+  const explicitPastAnchor = hasExplicitPastCompletionClause(text(anchor));
   for (const candidate of grouped.values()) {
     if (!isDirectAuthoritySelfReplyToAnchor(candidate, anchor, authorityIds)) continue;
     const candidateText = text(candidate);
-    if (FUTURE_SCHEDULE_CUE.test(candidateText) && !ownResetCompletion(candidateText, false)) {
+    if (ownResetCompletion(candidateText, false)) continue;
+    if (EXPLICIT_NEGATION_OR_CANCEL.test(candidateText)) return true;
+    if (explicitPastAnchor) {
+      const retractsResetToFuture = splitClauses(candidateText).some((clause) =>
+        RESET.test(clause) &&
+        CLARIFYING_FUTURE_SCHEDULE_REPLY.test(clause) &&
+        !/\b(?:again|another|next)\b/i.test(clause)
+      );
+      if (retractsResetToFuture) return true;
+    } else if (CLARIFYING_FUTURE_SCHEDULE_REPLY.test(candidateText)) {
       return true;
     }
   }
@@ -465,7 +582,7 @@ export function buildResetReviewBundle(anchor, observations, config, cutoff) {
     const published = Date.parse(observation.data.published_at);
     return exact(observation) && authorityIds.has(observation.data.author.identity_id) &&
       published <= anchorMs && published >= anchorMs - policy.background_days * 24 * HOUR &&
-      /\bcodex\b/i.test(text(observation)) &&
+      CODEX_PRODUCT.test(text(observation)) &&
       (RESET.test(text(observation)) || subjects.some((subject) => text(observation).includes(subject)));
   };
 
@@ -490,16 +607,28 @@ export function buildResetReviewBundle(anchor, observations, config, cutoff) {
     return rank(left) - rank(right) || right.data.published_at.localeCompare(left.data.published_at);
   });
 
+  const anchorId = statusId(anchor);
+  const evidenceRole = (observation) => {
+    const id = statusId(observation);
+    if (id === anchorId) return "anchor";
+    if (related.has(id)) return "native_context";
+    if (directSelfReplies.has(id) || isInWindowReset(observation) || windowRelated.has(id)) {
+      return "window_context";
+    }
+    return "product_background";
+  };
+
   const selected = candidates.slice(0, policy.maximum_posts);
   const evidence = selected.map((observation) => ({
     observation_ref: recordRef(observation), status_id: statusId(observation),
     source_url: observation.data.canonical_url, author: observation.data.author.identity_id,
     exact: exact(observation), related: related.has(statusId(observation)),
+    evidence_role: evidenceRole(observation),
     published_at: observation.data.published_at, available_at: new Date(observedAt(observation)).toISOString(),
     text: text(observation),
   }));
   const nativeResetContext = [...related].some((id) => {
-    if (id === statusId(anchor)) return false;
+    if (id === anchorId) return false;
     const ancestor = grouped.get(id);
     if (!ancestor || !exact(ancestor)) return false;
     const role = sourceRoleForIdentity(config, ancestor.data.author.identity_id);
@@ -515,7 +644,7 @@ export function buildResetReviewBundle(anchor, observations, config, cutoff) {
     !nativeResetContext &&
     qualifyingWindowAnnouncements.length > 0 &&
     qualifyingWindowAnnouncements.every((observation) =>
-      hasUnresolvedNativeAncestor(observation, grouped, MAX_WINDOW_PARENT_DEPTH)
+      hasUnresolvedNativeAncestor(observation, grouped, config, MAX_WINDOW_PARENT_DEPTH)
     );
   return {
     anchor_ref: recordRef(anchor),
@@ -525,12 +654,12 @@ export function buildResetReviewBundle(anchor, observations, config, cutoff) {
       const id = statusId(item);
       return related.has(id) || directSelfReplies.has(id) || isInWindowReset(item);
     }).length > selected.length ||
-      [...related].some((id) => !grouped.has(id)) ||
+      hasBlockingMissingNativeAncestor(anchorId, grouped, config, MAX_NATIVE_RELATION_DEPTH) ||
       unresolvedWindowScope,
   };
 }
 
-function buildResetReviewBundleV1(anchor, observations, config, cutoff, windowHours) {
+function buildResetReviewBundleV1(anchor, observations, config, cutoff, windowHours, maximumPosts = 24) {
   const policy = config.extractor.reset_review;
   const anchorMs = Date.parse(anchor.data.published_at);
   const grouped = groupObservationsForCutoff(observations, config, cutoff, { anchor });
@@ -552,7 +681,7 @@ function buildResetReviewBundleV1(anchor, observations, config, cutoff, windowHo
       (Math.abs(Date.parse(item.data.published_at) - anchorMs) <= windowHours * HOUR ? 1 : 2);
     return rank(left) - rank(right) || right.data.published_at.localeCompare(left.data.published_at);
   });
-  const selected = candidates.slice(0, policy.maximum_posts);
+  const selected = candidates.slice(0, maximumPosts);
   const evidence = selected.map((observation) => ({
     observation_ref: recordRef(observation), status_id: statusId(observation),
     source_url: observation.data.canonical_url, author: observation.data.author.identity_id,
@@ -572,11 +701,21 @@ function buildResetReviewBundleV1(anchor, observations, config, cutoff, windowHo
 
 function resetReviewEvidenceValidV1(review, anchor, observations, config) {
   const configuredWindowHours = config.extractor.reset_review.window_hours;
+  const configuredMaxPosts = config.extractor.reset_review.maximum_posts;
   const candidateWindows = configuredWindowHours === 24 ? [24] : [24, configuredWindowHours];
-  const matchedWindowHours = candidateWindows.find((windowHours) =>
-    review.policy_hash === hashLabel(legacyResetReviewPolicyV1(config, windowHours))
-  );
-  if (matchedWindowHours === undefined) return false;
+  const candidateMaxPosts = configuredMaxPosts === 24 ? [24] : [24, configuredMaxPosts];
+  let matchedV1 = null;
+  for (const windowHours of candidateWindows) {
+    for (const maximumPosts of candidateMaxPosts) {
+      if (review.policy_hash === hashLabel(legacyResetReviewPolicyV1(config, windowHours, maximumPosts))) {
+        matchedV1 = { windowHours, maximumPosts };
+        break;
+      }
+    }
+    if (matchedV1) break;
+  }
+  if (!matchedV1) return false;
+  const { windowHours: matchedWindowHours, maximumPosts: matchedMaximumPosts } = matchedV1;
   if (review.decision !== "confirmed" ||
       review.model !== config.extractor.semantic_assistance.model || !Number.isFinite(review.confidence) ||
       !exact(anchor) || !primaryEvidenceAllowed(anchor, config) ||
@@ -586,7 +725,7 @@ function resetReviewEvidenceValidV1(review, anchor, observations, config) {
       !Number.isFinite(Date.parse(review.knowledge_cutoff)) ||
       Date.parse(review.completed_at) < Date.parse(review.knowledge_cutoff) ||
       !Array.isArray(review.citations) || review.citations.length < 2) return false;
-  const bundle = buildResetReviewBundleV1(anchor, observations, config, review.knowledge_cutoff, matchedWindowHours);
+  const bundle = buildResetReviewBundleV1(anchor, observations, config, review.knowledge_cutoff, matchedWindowHours, matchedMaximumPosts);
   if (bundle.incomplete) return false;
   const nativeResetContext = bundle.evidence.some((item) => item.related && item.exact &&
     key(item.observation_ref) !== key(recordRef(anchor)) && RESET.test(item.text));
@@ -680,6 +819,7 @@ export function resetReviewEvidenceValid(review, anchor, observations, config) {
       grouped,
       authorityIds,
       policy.window_hours,
+      config,
     ))
     .map((item) => item.status_id);
   const allowedWindowScopeIds = collectNativeChain(
@@ -712,7 +852,14 @@ export function resetReviewEvidenceValid(review, anchor, observations, config) {
   }
 
   const subject = String(review.subject ?? "").trim().toLowerCase();
-  const productNamed = /\bcodex\b/i.test(scope.quote);
+  const productNamed =
+    CODEX_PRODUCT.test(scope.quote) ||
+    cited.some((item) =>
+      item.purpose === "completion" &&
+      key(item.observation_ref) === key(recordRef(anchor)) &&
+      CODEX_PRODUCT.test(item.quote) &&
+      !/\b(?:benchmark|harness)\b/i.test(item.quote)
+    );
   if (!productNamed) {
     const scopeResetClauses = splitClauses(scope.evidence.text).filter((segment) => RESET.test(segment));
     const scopeHasNonCodexResetRestriction =
@@ -721,7 +868,7 @@ export function resetReviewEvidenceValid(review, anchor, observations, config) {
       (
         scopeResetClauses.length > 0 &&
         scopeResetClauses.some((segment) => hasExplicitNonCodexProductOnly(segment)) &&
-        !scopeResetClauses.some((segment) => /\bcodex\b/i.test(segment))
+        !scopeResetClauses.some((segment) => CODEX_PRODUCT.test(segment))
       );
     if (scopeHasNonCodexResetRestriction) {
       return false;
@@ -729,9 +876,10 @@ export function resetReviewEvidenceValid(review, anchor, observations, config) {
     if (generalScopePolicy && isGenericResetSubject(subject)) {
       const hasGeneralCodexProductEvidence = cited.some((item) =>
         item.purpose === "product" &&
-        /\bcodex\b/i.test(item.quote) &&
+        CODEX_PRODUCT.test(item.quote) &&
         !/\b(?:benchmark|harness)\b/i.test(item.quote) &&
         (
+          key(item.observation_ref) === key(recordRef(anchor)) ||
           RESET.test(item.quote) ||
           /\b(?:usage|rate|quota|limits?|allowance|paid|subscriptions?|accounts?|chatgpt\s+work|rollout|rolling\s+out|available|availability|across|offered|access)\b/i.test(item.quote)
         )
@@ -742,7 +890,7 @@ export function resetReviewEvidenceValid(review, anchor, observations, config) {
         isAllowedScopeEvidence(item) && item.exact && item.text.toLowerCase().includes(subject)
       );
       if (subject.length < 3 || !subjectInScopeOrRelated ||
-          !cited.some((item) => item.purpose === "product" && /\bcodex\b/i.test(item.quote) &&
+          !cited.some((item) => item.purpose === "product" && CODEX_PRODUCT.test(item.quote) &&
             item.quote.toLowerCase().includes(subject) &&
             /\b(?:rollout|rolling\s+out|available|availability|across|offered|access)\b/i.test(item.quote))) {
         return false;
@@ -750,10 +898,26 @@ export function resetReviewEvidenceValid(review, anchor, observations, config) {
     }
   }
 
-  // Explicit contradictory authority evidence in the window cannot be voted away.
-  if (bundle.evidence.some((item) => authorityIds.has(item.author) && item.exact &&
-      Math.abs(Date.parse(item.published_at) - Date.parse(anchor.data.published_at)) <= policy.window_hours * HOUR &&
-      /\b(?:reset|refill)\b[^.!?\n]{0,40}\b(?:cancelled|canceled|not completed|not propagated)\b|\b(?:have not|haven.t|will not|won.t)\s+reset\b/i.test(item.text))) return false;
+  // Explicit contradictory authority evidence published at or after the anchor
+  // in the window cannot be voted away.
+  const anchorPublishedMs = Date.parse(anchor.data.published_at);
+  const contradictionPattern =
+    /\b(?:reset|refill)\b[^.!?\n]{0,40}\b(?:cancelled|canceled|not completed|not propagated)\b|\b(?:have not|haven.t|will not|won.t)\s+reset\b/i;
+  if (bundle.evidence.some((item) => {
+    if (!authorityIds.has(item.author) || !item.exact) return false;
+    const itemPublishedMs = Date.parse(item.published_at);
+    if (
+      !Number.isFinite(itemPublishedMs) ||
+      !Number.isFinite(anchorPublishedMs) ||
+      itemPublishedMs < anchorPublishedMs ||
+      itemPublishedMs - anchorPublishedMs > policy.window_hours * HOUR
+    ) {
+      return false;
+    }
+    return splitClauses(item.text).some((clause) =>
+      contradictionPattern.test(clause) && !/\bwho\s+says\b/i.test(clause)
+    );
+  })) return false;
   return true;
 }
 
@@ -907,7 +1071,8 @@ export async function reviewResetClaims(store, config, {
     const alreadyDeterministicallyConfirmed = current.some((signal) =>
       !signal.data.extraction.reset_review &&
       signal.data.claim.phase === "completed" &&
-      signal.data.claim.scope.product === config.target.product &&
+      signal.data.claim.scope.vendor === config.target.vendor &&
+      scopeIncludesProduct(signal.data.claim.scope, config.target.product) &&
       signal.data.claim.scope.population === "platform" &&
       signal.data.provenance.derivation === "primary_statement" &&
       signal.data.provenance.canonical_source_url?.endsWith(`/status/${id}`)
@@ -1022,7 +1187,9 @@ export async function reviewResetClaims(store, config, {
     const id = statusId(anchor);
     const prior = cache.reviews[id];
     if (current.some((signal) => !signal.data.extraction.reset_review && signal.data.claim.phase === "completed" &&
-        signal.data.claim.scope.product === config.target.product && signal.data.claim.scope.population === "platform" &&
+        signal.data.claim.scope.vendor === config.target.vendor &&
+        scopeIncludesProduct(signal.data.claim.scope, config.target.product) &&
+        signal.data.claim.scope.population === "platform" &&
         signal.data.provenance.derivation === "primary_statement" &&
         signal.data.provenance.canonical_source_url?.endsWith(`/status/${id}`))) {
       if (prior?.pending_recheck_after || prior?.pending_input_hash) {

@@ -6,8 +6,8 @@
   "timezone_database_version": "utc",
   "extractor": {
     "model": "deterministic-rules",
-    "model_version": "0.3.6",
-    "prompt_version": "reset-extract/rules-0.3.6",
+    "model_version": "0.3.7",
+    "prompt_version": "reset-extract/rules-0.3.7",
     "topic_relevance_policy_version": "reset-topic-relevance/6",
     "authority_reply_identity_ids": [],
     "semantic_assistance": {
@@ -34,7 +34,7 @@
       "lookback_days": 14,
       "refresh_interval_hours": 6,
       "transient_retry_minutes": 10,
-      "maximum_posts": 24,
+      "maximum_posts": 32,
       "maximum_reviews_per_run": 4,
       "minimum_confidence": 0.85
     }

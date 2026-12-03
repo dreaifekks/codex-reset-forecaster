@@ -143,8 +143,9 @@ passes the fixed-policy walk-forward and calibration gates.
 
 The current checked-in configuration contract is `provider-config/0.3.9`, with
 `reset-taxonomy/0.3.1`, `reset-features/0.3.1`, `reset-dedup/0.2.3`, extractor
-rules `0.3.6` (`reset-extract/rules-0.3.6`), and semantic reset review policy
-`authority-reset-review/2` (`window_hours: 36`, `transient_retry_minutes: 10`).
+rules `0.3.7` (`reset-extract/rules-0.3.7`), and semantic reset review policy
+`authority-reset-review/2` (`window_hours: 36`, `transient_retry_minutes: 10`,
+`maximum_posts: 32`).
 The historical-monitor adapter is producer version `0.4.0`, which reads
 `observed-*` archive cards as asserted observation times; under
 `live_evidence_policy.coverage_providers: ["historical_monitor"]`, it writes zero

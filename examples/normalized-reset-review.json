@@ -7,7 +7,7 @@
   "created_at": "2026-07-23T04:03:20Z",
   "producer": {
     "name": "rule-claim-extractor",
-    "version": "0.3.6",
+    "version": "0.3.7",
     "config_hash": "sha256:example"
   },
   "data": {
@@ -57,9 +57,9 @@
     },
     "extraction": {
       "model": "deterministic-rules",
-      "model_version": "0.3.6",
-      "prompt_version": "reset-extract/rules-0.3.6",
-      "semantic_policy_hash": "sha256:e941caee9133f4b2259b16db9000e980cd61cb72c6223829da88627409b354f4",
+      "model_version": "0.3.7",
+      "prompt_version": "reset-extract/rules-0.3.7",
+      "semantic_policy_hash": "sha256:d27ef93e513e36442b4b8b451409ebf3cf2e056d65d7229362f0d74db16f0e1d",
       "confidence": 0.91,
       "relevance": {
         "policy_version": "reset-topic-relevance/6",

@@ -88,32 +88,39 @@ function initialDirectEvidenceReplayAvailableAt({
 function legacyResetReviewV1ContractsForConfig(config) {
   if (!config?.extractor?.reset_review?.enabled) return [];
   const configuredWindow = config.extractor.reset_review.window_hours;
+  const configuredMaxPosts = config.extractor.reset_review.maximum_posts;
   const windows = configuredWindow === 24 ? [24] : [24, configuredWindow];
+  const maxPostsOptions = configuredMaxPosts === 24 ? [24] : [24, configuredMaxPosts];
   const { transient_retry_minutes: _ignored, ...restResetReview } =
     config.extractor.reset_review;
-  return windows.map((windowHours) => {
-    const v1Config = {
-      ...config,
-      extractor: {
-        ...config.extractor,
-        model_version: "0.3.4",
-        prompt_version: "reset-extract/rules-0.3.4",
-        reset_review: {
-          ...restResetReview,
-          policy_version: "authority-reset-review/1",
-          window_hours: windowHours,
+  const contracts = [];
+  for (const windowHours of windows) {
+    for (const maximumPosts of maxPostsOptions) {
+      const v1Config = {
+        ...config,
+        extractor: {
+          ...config.extractor,
+          model_version: "0.3.4",
+          prompt_version: "reset-extract/rules-0.3.4",
+          reset_review: {
+            ...restResetReview,
+            policy_version: "authority-reset-review/1",
+            window_hours: windowHours,
+            maximum_posts: maximumPosts,
+          },
         },
-      },
-    };
-    return {
-      extractor: extractorContract(v1Config),
-      adjudicationContractHash: producer(
-        "outcome-adjudicator",
-        OUTCOME_ADJUDICATOR_VERSION,
-        outcomeAdjudicationContract(v1Config),
-      ).config_hash,
-    };
-  });
+      };
+      contracts.push({
+        extractor: extractorContract(v1Config),
+        adjudicationContractHash: producer(
+          "outcome-adjudicator",
+          OUTCOME_ADJUDICATOR_VERSION,
+          outcomeAdjudicationContract(v1Config),
+        ).config_hash,
+      });
+    }
+  }
+  return contracts;
 }
 
 export function buildOutcomeEligibilityContext({ observations, signals, config = null }) {

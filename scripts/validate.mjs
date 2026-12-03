@@ -304,8 +304,8 @@ if (
   defaultConfig.taxonomy_version !== "reset-taxonomy/0.3.1" ||
   defaultConfig.feature_schema_version !== "reset-features/0.3.1" ||
   defaultConfig.deduplication_version !== "reset-dedup/0.2.3" ||
-  defaultExtractor.model_version !== "0.3.6" ||
-  defaultExtractor.prompt_version !== "reset-extract/rules-0.3.6" ||
+  defaultExtractor.model_version !== "0.3.7" ||
+  defaultExtractor.prompt_version !== "reset-extract/rules-0.3.7" ||
   defaultExtractor.topic_relevance_policy_version !== "reset-topic-relevance/6" ||
   !Array.isArray(defaultConfig.extractor?.authority_reply_identity_ids) ||
   defaultConfig.extractor.authority_reply_identity_ids.length !== 0 ||
@@ -316,6 +316,7 @@ if (
     "authority-reset-review/2" ||
   defaultConfig.extractor.reset_review.window_hours !== 36 ||
   defaultConfig.extractor.reset_review.transient_retry_minutes !== 10 ||
+  defaultConfig.extractor.reset_review.maximum_posts !== 32 ||
   defaultConfig.model?.standardized_feature_clip !== 3 ||
   defaultConfig.model?.authority_timing?.version !==
     "authority-timing-first-event-mixture/2" ||
