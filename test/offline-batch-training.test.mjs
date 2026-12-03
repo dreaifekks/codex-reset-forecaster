@@ -466,3 +466,88 @@ test("historical reprocess --now enforces available_at <= now and never writes o
   assert.ok(Date.parse(outcome.data.known_at) >= Date.parse(signal.data.available_at));
   assert.equal(outcome.data.known_at, "2026-10-05T10:00:00.000Z");
 });
+
+test("processRecords separates evidenceCutoff (now) from processedAt (clock) so wall-clock review cannot leak future observations", async (t) => {
+  const { rawObservationFromItem } = await import("../src/providers/raw.mjs");
+  const { recordRef } = await import("../src/core/records.mjs");
+  const { processRecords } = await import("../src/pipeline/run.mjs");
+
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "reset-cutoff-vs-clock-"));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const config = await loadConfig({
+    configPath: "config/tibo-authority-live.json",
+    overrides: {
+      runtime: { data_dir: directory },
+      extractor: {
+        semantic_assistance: { enabled: true, token_file: "/unused-test-token" },
+      },
+    },
+  });
+  const store = await new SqliteStore(directory).init();
+  t.after(() => store.close());
+
+  const makeObs = (id, content, publishedAt, firstSeenAt, relations = []) => rawObservationFromItem({
+    provider_item_id: id,
+    canonical_url: `https://x.com/thsottiaux/status/${id}`,
+    published_at: publishedAt,
+    author: { identity_id: "person_tibo_sottiaux", provider_author_id: "thsottiaux", display_handle: "@thsottiaux" },
+    content: { text: content, media_type: "text/plain", language: "en" },
+    native_relations: relations,
+  }, {
+    providerName: "rsshub_x_timeline",
+    providerVersion: "test",
+    config: config.providers.rsshub_x_timeline,
+    firstSeenAt,
+    fetchedAt: firstSeenAt,
+  });
+
+  // Post A (08:30, observed 08:31): needs reset-review; clock returns 11:00 (> 10:00!)
+  const planA = makeObs("2120000000000000601", "Global Codex reset landing today.", "2026-10-05T08:00:00.000Z", "2026-10-05T08:01:00.000Z");
+  const anchorA = makeObs(
+    "2120000000000000602",
+    "Reset all propagated.",
+    "2026-10-05T08:30:00.000Z",
+    "2026-10-05T08:31:00.000Z",
+    [{ type: "quotes", provider_item_id: planA.data.provider_item_id, url: planA.data.canonical_url }],
+  );
+  // Post B (published 08:00, first fetched 10:00): MUST NOT leak at --now 09:00 even when clock is 11:00!
+  const futureObsB = makeObs(
+    "2120000000000000603",
+    "We have reset Codex usage limits for all paid users.",
+    "2026-10-05T08:00:00.000Z",
+    "2026-10-05T10:00:00.000Z",
+  );
+  await store.appendMany([planA, anchorA, futureObsB]);
+
+  const wallClock = "2026-10-05T11:00:00.000Z";
+  const assessor = {
+    requestContent: async () => JSON.stringify({
+      decision: "confirmed",
+      subject: "Codex",
+      confidence: 0.95,
+      reason: "确认完成。",
+      citations: [
+        { observation_ref: recordRef(anchorA), quote: "Reset all propagated.", purpose: "completion" },
+        { observation_ref: recordRef(planA), quote: "Global Codex reset landing today.", purpose: "scope" },
+      ],
+    }),
+  };
+
+  await processRecords(store, config, {
+    now: new Date("2026-10-05T09:00:00.000Z"),
+    resetReviewAssessor: assessor,
+    resetReviewClock: () => wallClock,
+  });
+
+  const outcomes = await store.all("reset_outcome");
+  assert.equal(outcomes.length, 1, "only Post A may be adjudicated at --now 09:00");
+  assert.equal(outcomes[0].data.verification[0].observation_ref.record_id, anchorA.record_id);
+  assert.equal(outcomes[0].data.known_at, wallClock);
+  const candidates = await store.all("event_candidate");
+  const candidateObsIds = new Set(
+    (await store.all("normalized_signal"))
+      .filter((s) => candidates.some((c) => c.data.evidence.some((e) => e.signal_ref.record_id === s.record_id)))
+      .map((s) => s.data.observation_refs[0].record_id),
+  );
+  assert.equal(candidateObsIds.has(futureObsB.record_id), false, "10:00 observation must not link at --now 09:00");
+});

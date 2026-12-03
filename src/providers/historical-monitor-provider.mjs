@@ -259,23 +259,21 @@ export class HistoricalMonitorProvider {
     candidateState.schema_version = "historical-coverage-candidates/1";
     candidateState.days ??= {};
     const coveredDates = new Set(parsed.coverageDates);
-    const hasActiveProtectedAssertion = (assertion) =>
+    const isPreCutoverProtectedAssertion = (assertion) =>
       Boolean(
         assertion &&
         assertion.provider === this.providerName &&
         assertion.mode === mode &&
-        assertion.adequacy === COVERAGE_ADEQUACY.NEGATIVE_LABEL_ELIGIBLE &&
-        assertion.revoked !== true &&
         Number.isFinite(protectedEndMs) &&
-        Date.parse(assertion.end) <= protectedEndMs,
+        Date.parse(assertion.asserted_at) < protectedEndMs,
       );
-    const activeProtectedDates = new Set(
+    const protectedDates = new Set(
       previousAssertions
-        .filter(hasActiveProtectedAssertion)
+        .filter(isPreCutoverProtectedAssertion)
         .map((assertion) => assertion.start.slice(0, 10)),
     );
     for (const date of Object.keys(candidateState.days)) {
-      if (!coveredDates.has(date) || activeProtectedDates.has(date)) {
+      if (!coveredDates.has(date) || protectedDates.has(date)) {
         delete candidateState.days[date];
       }
     }
@@ -309,7 +307,7 @@ export class HistoricalMonitorProvider {
       assertion.adequacy === COVERAGE_ADEQUACY.NEGATIVE_LABEL_ELIGIBLE &&
       assertion.revoked !== true
     )) {
-      if (Number.isFinite(protectedEndMs) && Date.parse(previous.end) <= protectedEndMs) {
+      if (isPreCutoverProtectedAssertion(previous)) {
         continue;
       }
       const date = previous.start.slice(0, 10);
@@ -356,7 +354,7 @@ export class HistoricalMonitorProvider {
         assertion.start === start &&
         assertion.end === end
       );
-      if (hasActiveProtectedAssertion(previous)) {
+      if (isPreCutoverProtectedAssertion(previous)) {
         delete candidateState.days[date];
         continue;
       }
@@ -539,7 +537,7 @@ export class HistoricalMonitorProvider {
       entry.adequacy === COVERAGE_ADEQUACY.NEGATIVE_LABEL_ELIGIBLE &&
       entry.revoked !== true
     )) {
-      if (Number.isFinite(protectedEndMs) && Date.parse(assertion.end) <= protectedEndMs) {
+      if (Number.isFinite(protectedEndMs) && Date.parse(assertion.asserted_at) < protectedEndMs) {
         continue;
       }
       const evidence = assertion.evidence_refs?.find((entry) =>
@@ -571,14 +569,12 @@ export class HistoricalMonitorProvider {
       });
       invalidated += 1;
     }
-    const activeProtectedDates = new Set(
+    const protectedDates = new Set(
       assertions
         .filter((entry) =>
           entry.mode === mode &&
-          entry.adequacy === COVERAGE_ADEQUACY.NEGATIVE_LABEL_ELIGIBLE &&
-          entry.revoked !== true &&
           Number.isFinite(protectedEndMs) &&
-          Date.parse(entry.end) <= protectedEndMs
+          Date.parse(entry.asserted_at) < protectedEndMs
         )
         .map((entry) => entry.start.slice(0, 10)),
     );
@@ -591,7 +587,7 @@ export class HistoricalMonitorProvider {
       if (
         coverageContractHash === null ||
         candidate.coverage_contract_hash !== coverageContractHash ||
-        activeProtectedDates.has(date)
+        protectedDates.has(date)
       ) {
         delete candidateState.days[date];
         candidatesChanged = true;

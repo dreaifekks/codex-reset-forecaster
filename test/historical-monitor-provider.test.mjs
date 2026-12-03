@@ -1305,3 +1305,197 @@ test("missing pre-cutover UTC days (2026-09-14 & 2026-09-15) promote after cutov
     { start: "2026-09-13T00:00:00.000Z", end: "2026-09-17T00:00:00.000Z" },
   ]);
 });
+
+test("asserted_at < effective_at keeps pre-cutover outcome_only/eligible immutable while post-cutover promoted gap days remain revocable", async (t) => {
+  const { addCoverageAssertion } = await import("../src/pipeline/coverage.mjs");
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "reset-historical-asserted-at-gate-"));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+
+  const SEP13_ITEM = {
+    id: "2099050000000000000",
+    at: timestampFromXSnowflake("2099050000000000000"),
+    text: "We have reset Codex usage limits for all paid users.",
+  };
+  const SEP14_OBSERVED = {
+    entry: "observed-20260914T160000Z",
+    id: "2099450000000000000",
+    at: "2026-09-14T16:00:00.000Z",
+    archiveText: "Observed reset on Sep 14.",
+    text: "Day update",
+  };
+  const SEP13_OBSERVED = {
+    entry: "observed-20260913T160000Z",
+    id: "2099050000000000000",
+    at: "2026-09-13T16:00:00.000Z",
+    archiveText: "Observed reset on Sep 13.",
+    text: SEP13_ITEM.text,
+  };
+
+  const makeHtml = ({ sep13Observed = false, sep14Observed = false, dates }) => {
+    const coverage = dates
+      .map(([date, count]) => `<button data-date="${date}" data-count="${count}"></button>`)
+      .join("");
+    const items = [
+      sep13Observed
+        ? `<li class="log-item" data-tweet-id="${SEP13_OBSERVED.entry}">
+            <span data-datetime="${SEP13_OBSERVED.at}"></span>
+            <p class="log-item-text">${SEP13_OBSERVED.archiveText}</p>
+            <a href="https://x.com/thsottiaux/status/${SEP13_OBSERVED.id}">View</a>
+          </li>`
+        : `<li class="log-item">
+            <span data-datetime="${SEP13_ITEM.at}"></span>
+            <p class="log-item-text">${SEP13_ITEM.text}</p>
+            <a href="https://x.com/thsottiaux/status/${SEP13_ITEM.id}">View</a>
+          </li>`,
+      ...(sep14Observed
+        ? [`<li class="log-item" data-tweet-id="${SEP14_OBSERVED.entry}">
+            <span data-datetime="${SEP14_OBSERVED.at}"></span>
+            <p class="log-item-text">${SEP14_OBSERVED.archiveText}</p>
+            <a href="https://x.com/thsottiaux/status/${SEP14_OBSERVED.id}">View</a>
+          </li>`]
+        : []),
+    ].join("");
+    return `${coverage}<ol>${items}</ol>`;
+  };
+
+  const clock = {
+    now: new Date("2026-09-15T12:00:00.000Z"),
+    html: makeHtml({ dates: [["2026-09-13", 1], ["2026-09-14", 0]] }),
+  };
+  const fetchFn = async (input) => {
+    const url = new URL(input);
+    if (url.origin === "https://archive.example") return new Response(clock.html);
+    const id = url.searchParams.get("url").match(/status\/(\d+)/)[1];
+    const item = [SEP13_ITEM, SEP14_OBSERVED].find((entry) => entry.id === id);
+    return Response.json({
+      url: `https://x.com/thsottiaux/status/${item.id}`,
+      author_name: "Tibo",
+      author_url: "https://x.com/thsottiaux",
+      html: `<blockquote><p lang="en">${item.text}</p></blockquote>`,
+    });
+  };
+
+  const store = await new SqliteStore(directory).init();
+  t.after(() => store.close());
+
+  // Pre-cutover: seed an outcome_only assertion on 2026-09-12 AND promote 2026-09-13 before cutover (2026-09-16T03:35Z)
+  await addCoverageAssertion(store, {
+    provider: "historical_monitor",
+    start: "2026-09-12T00:00:00.000Z",
+    end: "2026-09-13T00:00:00.000Z",
+    mode: "authoritative_daily_tibo_ledger",
+    adequacy: "outcome_only",
+    evidenceRefs: [{ kind: "archive_snapshot", ref: "blob:pre", html_sha256: "sha256:" + "a".repeat(64) }],
+    rationale: "Pre-cutover observed day remained outcome-only.",
+    assertedAt: new Date("2026-09-15T18:00:00.000Z"),
+    replayAvailableAt: null,
+  });
+
+  const preConfig = await loadConfig({ overrides: {
+    runtime: { data_dir: directory },
+    outcome_definition: AUTHORITY_OUTCOME_DEFINITION,
+    target: AUTHORITY_TARGET,
+    providers: { historical_monitor: {
+      enabled: true,
+      base_url: "https://archive.example/",
+      x_oembed_url: "https://oembed.example/",
+      verify_x_oembed: true,
+      discover_linked_posts: false,
+      coverage_adequacy: "negative_label_eligible",
+      coverage_completeness_attestation: AUTHORITY_ATTESTATION,
+    } },
+    model: { outcome_coverage_providers: ["historical_monitor"] },
+  } });
+  const preProvider = new HistoricalMonitorProvider({
+    config: preConfig.providers.historical_monitor,
+    target: preConfig.target,
+    outcomeDefinition: preConfig.outcome_definition,
+    fetchFn,
+    now: () => new Date(clock.now),
+  });
+  await preProvider.collect(store, { force: true });
+  clock.now = new Date("2026-09-15T18:00:00.000Z");
+  await preProvider.collect(store, { force: true });
+
+  const preAssertions = await coverageAssertions(store, ["historical_monitor"]);
+  const sep12Pre = preAssertions.find((a) => a.start === "2026-09-12T00:00:00.000Z");
+  const sep13Pre = preAssertions.find((a) => a.start === "2026-09-13T00:00:00.000Z");
+  assert.equal(sep12Pre.adequacy, "outcome_only");
+  assert.equal(sep13Pre.adequacy, "negative_label_eligible");
+
+  const postConfig = await loadConfig({ overrides: {
+    runtime: { data_dir: directory },
+    live_evidence_policy: {
+      version: "primary-full-text/1",
+      effective_at: "2026-09-16T03:35:00.000Z",
+      primary_providers: ["rsshub_x_timeline"],
+      coverage_providers: ["historical_monitor"],
+    },
+    outcome_definition: AUTHORITY_OUTCOME_DEFINITION,
+    target: AUTHORITY_TARGET,
+    providers: { historical_monitor: {
+      enabled: true,
+      base_url: "https://archive.example/",
+      x_oembed_url: "https://oembed.example/",
+      verify_x_oembed: true,
+      discover_linked_posts: false,
+      refresh_interval_hours: 6,
+      coverage_adequacy: "negative_label_eligible",
+      coverage_completeness_attestation: AUTHORITY_ATTESTATION,
+    } },
+    model: { outcome_coverage_providers: ["historical_monitor"] },
+  } });
+  const postProvider = new HistoricalMonitorProvider({
+    config: postConfig.providers.historical_monitor,
+    target: postConfig.target,
+    outcomeDefinition: postConfig.outcome_definition,
+    evidencePolicy: postConfig.live_evidence_policy,
+    fetchFn,
+    now: () => new Date(clock.now),
+  });
+
+  // Post-cutover: 09-12 is clean count=0 (must NOT re-promote!), 09-13 has observed-* (must NOT revoke!), 09-14 is clean (promotes!)
+  clock.html = makeHtml({
+    sep13Observed: true,
+    dates: [["2026-09-12", 0], ["2026-09-13", 1], ["2026-09-14", 0]],
+  });
+  clock.now = new Date("2026-09-18T12:00:00.000Z");
+  await postProvider.collect(store, { force: true });
+  clock.now = new Date("2026-09-18T18:00:00.000Z");
+  await postProvider.collect(store);
+
+  const midAssertions = await coverageAssertions(store, ["historical_monitor"]);
+  assert.deepEqual(
+    midAssertions.find((a) => a.start === "2026-09-12T00:00:00.000Z"),
+    sep12Pre,
+    "pre-cutover outcome_only assertion must stay immutable and never re-promote",
+  );
+  assert.deepEqual(
+    midAssertions.find((a) => a.start === "2026-09-13T00:00:00.000Z"),
+    sep13Pre,
+    "pre-cutover negative_label_eligible assertion must stay immutable even if observed-* appears",
+  );
+  const sep14Promoted = midAssertions.find((a) => a.start === "2026-09-14T00:00:00.000Z");
+  assert.equal(sep14Promoted.adequacy, "negative_label_eligible");
+  assert.equal(sep14Promoted.asserted_at, "2026-09-18T18:00:00.000Z");
+
+  // Later poll: observed-* appears on post-cutover-promoted 2026-09-14 -> MUST revoke to outcome_only!
+  clock.html = makeHtml({
+    sep13Observed: true,
+    sep14Observed: true,
+    dates: [["2026-09-12", 0], ["2026-09-13", 1], ["2026-09-14", 1]],
+  });
+  clock.now = new Date("2026-09-19T00:00:00.000Z");
+  await postProvider.collect(store, { force: true });
+
+  const finalAssertions = await coverageAssertions(store, ["historical_monitor"]);
+  assert.deepEqual(
+    finalAssertions.find((a) => a.start === "2026-09-13T00:00:00.000Z"),
+    sep13Pre,
+    "pre-cutover 2026-09-13 remains immutable",
+  );
+  const sep14Revoked = finalAssertions.find((a) => a.start === "2026-09-14T00:00:00.000Z");
+  assert.equal(sep14Revoked.adequacy, "outcome_only");
+  assert.equal(sep14Revoked.revision, sep14Promoted.revision + 1);
+  assert.match(sep14Revoked.rationale, /observed reset time/);
+});

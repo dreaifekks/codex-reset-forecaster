@@ -5,6 +5,7 @@ import {
   extractorContract,
   matchesExtractorContract,
 } from "../core/extractor-contract.mjs";
+import { evidenceObservedAt } from "../core/sources.mjs";
 import { selectCurrentSignals } from "./signal-selection.mjs";
 
 const EVENT_LINK_GAP_MS = 2 * 3_600_000;
@@ -200,19 +201,47 @@ function candidateState(signals) {
   return "open";
 }
 
-export async function linkEventCandidates(store, config, { asOf = new Date() } = {}) {
-  const cutoffMs = new Date(asOf).getTime();
-  if (!Number.isFinite(cutoffMs)) {
-    throw new TypeError("Invalid linkEventCandidates asOf timestamp");
+export async function linkEventCandidates(store, config, {
+  asOf = new Date(),
+  evidenceCutoff = null,
+} = {}) {
+  const asOfMs = new Date(asOf).getTime();
+  const evidenceCutoffMs = new Date(evidenceCutoff ?? asOf).getTime();
+  if (!Number.isFinite(asOfMs) || !Number.isFinite(evidenceCutoffMs)) {
+    throw new TypeError("Invalid linkEventCandidates timestamp");
   }
   const expectedExtractor = config?.extractor ? extractorContract(config) : null;
+  const allSignals = await store.all("normalized_signal");
+  const hasReviewSignals = allSignals.some((signal) => signal.data.extraction?.reset_review);
+  const observations = hasReviewSignals
+    ? new Map(
+        (await store.all("raw_observation", { latestOnly: false })).map((observation) => [
+          `${observation.record_id}@${observation.revision}`,
+          observation,
+        ]),
+      )
+    : null;
   const signals = selectCurrentSignals(
-    (await store.all("normalized_signal")).filter((signal) => {
+    allSignals.filter((signal) => {
       if (!matchesExtractorContract(signal, expectedExtractor)) return false;
       const availableMs = Date.parse(signal.data.available_at);
-      if (!Number.isFinite(availableMs) || availableMs > cutoffMs) return false;
+      if (!Number.isFinite(availableMs) || availableMs > asOfMs) return false;
+      const review = signal.data.extraction?.reset_review;
+      if (review) {
+        const reviewCutoffMs = Date.parse(review.knowledge_cutoff);
+        if (!Number.isFinite(reviewCutoffMs) || reviewCutoffMs > evidenceCutoffMs) return false;
+        const publishedMs = Date.parse(signal.data.provenance?.source_published_at);
+        if (Number.isFinite(publishedMs) && publishedMs > evidenceCutoffMs) return false;
+        return signal.data.observation_refs.every((reference) => {
+          const obs = observations?.get(`${reference.record_id}@${reference.revision}`);
+          if (!obs) return false;
+          const obsMs = evidenceObservedAt(obs);
+          return Number.isFinite(obsMs) && obsMs <= evidenceCutoffMs;
+        });
+      }
+      if (availableMs > evidenceCutoffMs) return false;
       const firstSeenMs = Date.parse(signal.data.provenance?.first_seen_at);
-      if (Number.isFinite(firstSeenMs) && firstSeenMs > cutoffMs) return false;
+      if (Number.isFinite(firstSeenMs) && firstSeenMs > evidenceCutoffMs) return false;
       return true;
     }),
   ).filter((signal) =>

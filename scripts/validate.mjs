@@ -304,8 +304,8 @@ if (
   defaultConfig.taxonomy_version !== "reset-taxonomy/0.3.1" ||
   defaultConfig.feature_schema_version !== "reset-features/0.3.1" ||
   defaultConfig.deduplication_version !== "reset-dedup/0.2.3" ||
-  defaultExtractor.model_version !== "0.3.5" ||
-  defaultExtractor.prompt_version !== "reset-extract/rules-0.3.5" ||
+  defaultExtractor.model_version !== "0.3.6" ||
+  defaultExtractor.prompt_version !== "reset-extract/rules-0.3.6" ||
   defaultExtractor.topic_relevance_policy_version !== "reset-topic-relevance/6" ||
   !Array.isArray(defaultConfig.extractor?.authority_reply_identity_ids) ||
   defaultConfig.extractor.authority_reply_identity_ids.length !== 0 ||

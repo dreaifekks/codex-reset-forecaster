@@ -267,8 +267,14 @@ export async function processRecords(
   const processedAt = resetReview.completed_at
     ? new Date(Math.max(nowMs, Date.parse(resetReview.completed_at)))
     : nowDate;
-  const linked = await linkEventCandidates(store, config, { asOf: processedAt });
-  const outcomes = await adjudicateOutcomes(store, config, { now: processedAt });
+  const linked = await linkEventCandidates(store, config, {
+    asOf: processedAt,
+    evidenceCutoff: nowDate,
+  });
+  const outcomes = await adjudicateOutcomes(store, config, {
+    now: processedAt,
+    evidenceCutoff: nowDate,
+  });
 
   if (supportsWatermark) {
     const [postWatermarks, postResetReviewState] = await Promise.all([

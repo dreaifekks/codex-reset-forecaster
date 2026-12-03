@@ -7,6 +7,7 @@ import {
 } from "../core/extractor-contract.mjs";
 import { confirmationIdentityIds, sourceRoleForIdentity, primaryEvidenceAllowed, evidenceObservedAt as observedAt } from "../core/sources.mjs";
 import { hasNarrowAuthorityResetScope } from "../core/authority-reply.mjs";
+import { clauseMatchesUnconditionalPattern } from "../core/reset-clause-policy.mjs";
 import { floorHour, addHours, halfOpenRange } from "../core/time.mjs";
 import { selectCurrentSignals } from "../pipeline/signal-selection.mjs";
 import { OpenAICompatibleSemanticTimingAssessor } from "./openai-compatible-chat.mjs";
@@ -131,11 +132,21 @@ export function ownResetCompletion(value, hasResetContext = false) {
     return false;
   }
   const clauses = splitClauses(raw);
+  const nonFutureResetClauses = clauses.filter((clause) =>
+    RESET.test(clause) && !FUTURE_SCHEDULE_CUE.test(clause)
+  );
+  if (
+    nonFutureResetClauses.length > 0 &&
+    nonFutureResetClauses.every((clause) => hasExplicitNonCodexProductOnly(clause))
+  ) {
+    return false;
+  }
   if (clauses.some((clause) =>
     RESET.test(clause) &&
-    COMPLETED.test(clause) &&
+    clauseMatchesUnconditionalPattern(clause, COMPLETED) &&
     !FUTURE_OR_DENIED_CLAUSE.test(clause) &&
-    !NON_COMPLETION_DONE.test(clause)
+    !NON_COMPLETION_DONE.test(clause) &&
+    !hasExplicitNonCodexProductOnly(clause)
   )) {
     return true;
   }
@@ -144,28 +155,31 @@ export function ownResetCompletion(value, hasResetContext = false) {
     const current = clauses[index];
     const next = clauses[index + 1] ?? "";
     if (
-      IMMEDIATE_GIFT_COMPLETION.test(current) &&
+      clauseMatchesUnconditionalPattern(current, IMMEDIATE_GIFT_COMPLETION) &&
       !FUTURE_OR_DENIED_CLAUSE.test(current) &&
-      !FUTURE_SCHEDULE_CUE.test(current)
+      !FUTURE_SCHEDULE_CUE.test(current) &&
+      !hasExplicitNonCodexProductOnly(current)
     ) {
       return true;
     }
     if (
       next &&
-      IMMEDIATE_GIFT_COMPLETION.test(`${current} ${next}`) &&
+      clauseMatchesUnconditionalPattern(`${current} ${next}`, IMMEDIATE_GIFT_COMPLETION) &&
       !FUTURE_OR_DENIED_CLAUSE.test(current) &&
       !FUTURE_SCHEDULE_CUE.test(current) &&
       !FUTURE_OR_DENIED_CLAUSE.test(next) &&
-      !FUTURE_SCHEDULE_CUE.test(next)
+      !FUTURE_SCHEDULE_CUE.test(next) &&
+      !hasExplicitNonCodexProductOnly(`${current} ${next}`)
     ) {
       return true;
     }
   }
 
   const hasCleanContextCompletion = clauses.some((clause) =>
-    CONTEXT_COMPLETION_CLAUSE.test(clause) &&
+    clauseMatchesUnconditionalPattern(clause, CONTEXT_COMPLETION_CLAUSE) &&
     !FUTURE_OR_DENIED_CLAUSE.test(clause) &&
-    !NON_COMPLETION_DONE.test(clause)
+    !NON_COMPLETION_DONE.test(clause) &&
+    !hasExplicitNonCodexProductOnly(clause)
   );
   if (!hasCleanContextCompletion) return false;
   if (hasResetContext) return true;
@@ -174,7 +188,8 @@ export function ownResetCompletion(value, hasResetContext = false) {
     RESET.test(clause) &&
     !FUTURE_SCHEDULE_CUE.test(clause) &&
     !LIMITED.test(clause) &&
-    !hasNarrowAuthorityResetScope(clause)
+    !hasNarrowAuthorityResetScope(clause) &&
+    !hasExplicitNonCodexProductOnly(clause)
   );
 }
 
@@ -298,8 +313,16 @@ function isAuthorityResetPlanCandidate(candidate, anchor, authorityIds, windowHo
   );
 }
 
+function hasUnresolvedNativeAncestor(observation, grouped, maxDepth = MAX_WINDOW_PARENT_DEPTH) {
+  const id = statusId(observation);
+  if (!id) return false;
+  const fullChain = collectNativeChain([id], grouped, maxDepth, { requirePresent: false });
+  return [...fullChain].some((memberId) => !grouped.has(memberId));
+}
+
 function isPriorAuthorityResetAnnouncement(candidate, anchor, grouped, authorityIds, windowHours) {
   return isAuthorityResetPlanCandidate(candidate, anchor, authorityIds, windowHours) &&
+    !hasUnresolvedNativeAncestor(candidate, grouped, MAX_WINDOW_PARENT_DEPTH) &&
     !hasLimitedOrNarrowResetWithAncestors(candidate, grouped);
 }
 
@@ -475,6 +498,25 @@ export function buildResetReviewBundle(anchor, observations, config, cutoff) {
     published_at: observation.data.published_at, available_at: new Date(observedAt(observation)).toISOString(),
     text: text(observation),
   }));
+  const nativeResetContext = [...related].some((id) => {
+    if (id === statusId(anchor)) return false;
+    const ancestor = grouped.get(id);
+    if (!ancestor || !exact(ancestor)) return false;
+    const role = sourceRoleForIdentity(config, ancestor.data.author.identity_id);
+    if (!AUTHORITATIVE_ROLES.has(role)) return false;
+    const ancestorText = text(ancestor);
+    return RESET.test(ancestorText) && !hasLimitedOrNarrowReset(ancestorText);
+  });
+  const qualifyingWindowAnnouncements = [...grouped.values()].filter((observation) =>
+    isAuthorityResetPlanCandidate(observation, anchor, authorityIds, policy.window_hours) &&
+    !hasLimitedOrNarrowResetWithAncestors(observation, grouped)
+  );
+  const unresolvedWindowScope =
+    !nativeResetContext &&
+    qualifyingWindowAnnouncements.length > 0 &&
+    qualifyingWindowAnnouncements.every((observation) =>
+      hasUnresolvedNativeAncestor(observation, grouped, MAX_WINDOW_PARENT_DEPTH)
+    );
   return {
     anchor_ref: recordRef(anchor),
     target: config.target,
@@ -482,7 +524,9 @@ export function buildResetReviewBundle(anchor, observations, config, cutoff) {
     incomplete: candidates.filter((item) => {
       const id = statusId(item);
       return related.has(id) || directSelfReplies.has(id) || isInWindowReset(item);
-    }).length > selected.length || [...related].some((id) => !grouped.has(id)),
+    }).length > selected.length ||
+      [...related].some((id) => !grouped.has(id)) ||
+      unresolvedWindowScope,
   };
 }
 
@@ -602,7 +646,6 @@ export function resetReviewEvidenceValid(review, anchor, observations, config) {
   const related = collectNativeChain([statusId(anchor)], grouped, MAX_NATIVE_RELATION_DEPTH, { requirePresent: false });
   if (hasFutureScheduleSelfReply(anchor, grouped, authorityIds)) return false;
   if (hasNativeLimitedOrNarrowResetAncestor(anchor, related, grouped)) return false;
-  if (hasExplicitNonCodexProductOnly(text(anchor))) return false;
 
   const { nonAuthorityReply, hasResetContext } = anchorResetContext(
     anchor,
@@ -671,11 +714,16 @@ export function resetReviewEvidenceValid(review, anchor, observations, config) {
   const subject = String(review.subject ?? "").trim().toLowerCase();
   const productNamed = /\bcodex\b/i.test(scope.quote);
   if (!productNamed) {
-    if (
-      hasExplicitNonCodexProductOnly(scope.evidence.text) ||
+    const scopeResetClauses = splitClauses(scope.evidence.text).filter((segment) => RESET.test(segment));
+    const scopeHasNonCodexResetRestriction =
       hasExplicitNonCodexProductOnly(scope.quote) ||
-      hasExplicitNonCodexProductOnly(subject)
-    ) {
+      hasExplicitNonCodexProductOnly(subject) ||
+      (
+        scopeResetClauses.length > 0 &&
+        scopeResetClauses.some((segment) => hasExplicitNonCodexProductOnly(segment)) &&
+        !scopeResetClauses.some((segment) => /\bcodex\b/i.test(segment))
+      );
+    if (scopeHasNonCodexResetRestriction) {
       return false;
     }
     if (generalScopePolicy && isGenericResetSubject(subject)) {
@@ -753,6 +801,44 @@ export function isTransientResetReviewFailure(entry) {
   );
 }
 
+function isObservationEligibleResetReviewAnchor(
+  observation,
+  allGrouped,
+  primaryGrouped,
+  config,
+  authorityIds,
+) {
+  const id = statusId(observation);
+  if (
+    !observation ||
+    !exact(observation) ||
+    !id ||
+    !authorityIds.has(observation.data.author.identity_id) ||
+    observation.data.selection_context?.feature_eligible === false ||
+    observation.data.selection_context?.outcome_conditioned
+  ) {
+    return false;
+  }
+  const policy = config.extractor.reset_review;
+  const contextGrouped = anchorRequiresPrimaryOnlyContext(observation, config)
+    ? primaryGrouped
+    : allGrouped;
+  const related = collectNativeChain([id], contextGrouped, MAX_NATIVE_RELATION_DEPTH, { requirePresent: false });
+  if (hasFutureScheduleSelfReply(observation, contextGrouped, authorityIds)) return false;
+  if (hasNativeLimitedOrNarrowResetAncestor(observation, related, contextGrouped)) return false;
+  const { nonAuthorityReply, hasResetContext } = anchorResetContext(
+    observation,
+    related,
+    contextGrouped,
+    config,
+    authorityIds,
+    policy.window_hours,
+  );
+  if (nonAuthorityReply && !ownResetCompletion(text(observation), false)) return false;
+  if (!ownResetCompletion(text(observation), hasResetContext)) return false;
+  return true;
+}
+
 export async function reviewResetClaims(store, config, {
   now = new Date(),
   assessor = null,
@@ -763,9 +849,10 @@ export async function reviewResetClaims(store, config, {
   if (!policy?.enabled || !config.extractor.semantic_assistance.enabled) return { reviewed: 0, confirmed: 0, pending: 0 };
   const cutoff = new Date(now).toISOString();
   const cutoffMs = Date.parse(cutoff);
+  const expectedExtractor = extractorContract(config);
   const observations = await store.all("raw_observation", { latestOnly: false });
   const signals = await store.all("normalized_signal");
-  const current = selectCurrentSignals(signals).filter((signal) => matchesExtractorContract(signal, extractorContract(config)));
+  const current = selectCurrentSignals(signals).filter((signal) => matchesExtractorContract(signal, expectedExtractor));
   const cache = await store.readState("reset-review", { reviews: {} });
   const authorityIds = confirmationIdentityIds(config);
   const allGrouped = groupObservationsForCutoff(observations, config, cutoff);
@@ -779,28 +866,9 @@ export async function reviewResetClaims(store, config, {
   for (const observation of allGrouped.values()) {
     const id = statusId(observation);
     const age = cutoffMs - Date.parse(observation.data.published_at);
-    if (!exact(observation) || !id || age < 0 ||
-        (!fullHistory && age > policy.lookback_days * 24 * HOUR && !cache.reviews[id]) ||
-        !authorityIds.has(observation.data.author.identity_id) ||
-        observation.data.selection_context?.feature_eligible === false ||
-        observation.data.selection_context?.outcome_conditioned) continue;
-    if (hasExplicitNonCodexProductOnly(text(observation))) continue;
-    const contextGrouped = anchorRequiresPrimaryOnlyContext(observation, config)
-      ? primaryGrouped
-      : allGrouped;
-    const related = collectNativeChain([id], contextGrouped, MAX_NATIVE_RELATION_DEPTH, { requirePresent: false });
-    if (hasFutureScheduleSelfReply(observation, contextGrouped, authorityIds)) continue;
-    if (hasNativeLimitedOrNarrowResetAncestor(observation, related, contextGrouped)) continue;
-    const { nonAuthorityReply, hasResetContext } = anchorResetContext(
-      observation,
-      related,
-      contextGrouped,
-      config,
-      authorityIds,
-      policy.window_hours,
-    );
-    if (nonAuthorityReply && !ownResetCompletion(text(observation), false)) continue;
-    if (!ownResetCompletion(text(observation), hasResetContext)) continue;
+    if (!id || age < 0) continue;
+    if (!fullHistory && age > policy.lookback_days * 24 * HOUR && !cache.reviews[id]) continue;
+    if (!isObservationEligibleResetReviewAnchor(observation, allGrouped, primaryGrouped, config, authorityIds)) continue;
     candidates.set(id, observation);
   }
 
@@ -812,9 +880,10 @@ export async function reviewResetClaims(store, config, {
   const refreshMs = Number(policy.refresh_interval_hours ?? 6) * HOUR;
 
   // Reconcile cached reviews (and any prior confirmed review signals) whose
-  // anchor is present at this cutoff but is no longer eligible (e.g.,
+  // anchor is present at this cutoff and is genuinely no longer eligible (e.g.,
   // disqualified by a late-arriving clarifying self-reply or banked ancestor):
-  // withdraw any premature confirmation and clear pending retries.
+  // withdraw any premature confirmation and clear pending retries. Never withdraw
+  // an eligible >14d confirmed signal merely because cache.reviews[id] is absent.
   const reconciledIds = new Set(Object.keys(cache.reviews ?? {}));
   for (const signal of signals) {
     if (!signal.data.extraction?.reset_review) continue;
@@ -832,11 +901,15 @@ export async function reviewResetClaims(store, config, {
     if (candidates.has(id)) continue;
     const anchor = allGrouped.get(id);
     if (!anchor) continue;
+    if (isObservationEligibleResetReviewAnchor(anchor, allGrouped, primaryGrouped, config, authorityIds)) {
+      continue;
+    }
     const alreadyDeterministicallyConfirmed = current.some((signal) =>
       !signal.data.extraction.reset_review &&
       signal.data.claim.phase === "completed" &&
       signal.data.claim.scope.product === config.target.product &&
       signal.data.claim.scope.population === "platform" &&
+      signal.data.provenance.derivation === "primary_statement" &&
       signal.data.provenance.canonical_source_url?.endsWith(`/status/${id}`)
     );
     if (alreadyDeterministicallyConfirmed) continue;
@@ -950,6 +1023,7 @@ export async function reviewResetClaims(store, config, {
     const prior = cache.reviews[id];
     if (current.some((signal) => !signal.data.extraction.reset_review && signal.data.claim.phase === "completed" &&
         signal.data.claim.scope.product === config.target.product && signal.data.claim.scope.population === "platform" &&
+        signal.data.provenance.derivation === "primary_statement" &&
         signal.data.provenance.canonical_source_url?.endsWith(`/status/${id}`))) {
       if (prior?.pending_recheck_after || prior?.pending_input_hash) {
         const cleaned = { ...prior };
@@ -960,9 +1034,19 @@ export async function reviewResetClaims(store, config, {
       }
       continue;
     }
+    const reviewSignalId = makeRecordId("sig", `authority-reset-review:${id}:${expectedPolicyHash}`);
+    const existingCurrentContractSignal = signals.find((signal) =>
+      signal.record_id === reviewSignalId &&
+      matchesExtractorContract(signal, expectedExtractor)
+    ) ?? null;
     const bundle = buildResetReviewBundle(anchor, observations, config, cutoff);
     const inputHash = hashLabel({ bundle, policy: resetReviewPolicy(config) });
-    if (!prior?.disqualified_at && prior?.input_hash === inputHash && prior.decision === "confirmed") {
+    if (
+      !prior?.disqualified_at &&
+      prior?.input_hash === inputHash &&
+      prior.decision === "confirmed" &&
+      existingCurrentContractSignal?.data?.claim?.phase === "completed"
+    ) {
       if (prior.pending_recheck_after || prior.pending_input_hash) {
         const cleaned = { ...prior };
         delete cleaned.pending_recheck_after;
@@ -972,6 +1056,121 @@ export async function reviewResetClaims(store, config, {
       }
       continue;
     }
+
+    // Deterministically carry forward an already-confirmed prior review (e.g.,
+    // from authority-reset-review/1 or an earlier extractor version) whenever
+    // it was already known at or before cutoff and its citations and subject
+    // still pass current v2 evidence validation.
+    const isCausalPriorConfirmedReview = (review) => {
+      if (
+        !review ||
+        review.decision !== "confirmed" ||
+        review.model !== config.extractor.semantic_assistance.model ||
+        !Array.isArray(review.citations) ||
+        review.citations.length < 2
+      ) {
+        return false;
+      }
+      const completedMs = Date.parse(review.completed_at);
+      const reviewCutoffMs = Date.parse(review.knowledge_cutoff);
+      return Number.isFinite(completedMs) &&
+        completedMs <= cutoffMs &&
+        Number.isFinite(reviewCutoffMs) &&
+        reviewCutoffMs <= cutoffMs;
+    };
+    const priorConfirmedSignal = signals
+      .filter((signal) =>
+        isCausalPriorConfirmedReview(signal.data.extraction?.reset_review) &&
+        (
+          signal.data.observation_refs?.[0]?.record_id === anchor.record_id ||
+          signal.data.provenance?.canonical_source_url?.endsWith(`/status/${id}`)
+        )
+      )
+      .sort((left, right) =>
+        right.created_at.localeCompare(left.created_at) ||
+        right.revision - left.revision
+      )[0] ?? null;
+    const priorConfirmedReview = !prior?.disqualified_at
+      ? (isCausalPriorConfirmedReview(prior)
+          ? prior
+          : priorConfirmedSignal?.data?.extraction?.reset_review ?? null)
+      : null;
+    if (
+      priorConfirmedReview &&
+      !bundle.incomplete
+    ) {
+      const priorSignalForKey = signals.find((signal) => signal.record_id === reviewSignalId) ?? null;
+      const priorCompletedMs = Date.parse(priorConfirmedReview.completed_at);
+      const priorKeyCreatedMs = Date.parse(priorSignalForKey?.created_at);
+      const carriedCompletedAt = new Date(Math.max(
+        cutoffMs,
+        Number.isFinite(priorCompletedMs) ? priorCompletedMs : cutoffMs,
+        Number.isFinite(priorKeyCreatedMs) ? priorKeyCreatedMs : cutoffMs,
+      )).toISOString();
+      const carriedReview = {
+        policy_version: RESET_REVIEW_POLICY,
+        policy_hash: expectedPolicyHash,
+        model: config.extractor.semantic_assistance.model,
+        decision: "confirmed",
+        subject: priorConfirmedReview.subject ?? "",
+        confidence: priorConfirmedReview.confidence,
+        reason: String(priorConfirmedReview.reason ?? "复用历史已验证的权威重置确认。").slice(0, 1000),
+        knowledge_cutoff: cutoff,
+        completed_at: carriedCompletedAt,
+        input_hash: inputHash,
+        response_hash: priorConfirmedReview.response_hash ?? hashLabel({
+          decision: "confirmed",
+          subject: priorConfirmedReview.subject ?? "",
+          confidence: priorConfirmedReview.confidence,
+          citations: priorConfirmedReview.citations,
+        }),
+        citations: priorConfirmedReview.citations.map(({ observation_ref, quote, purpose }) => ({
+          observation_ref: { record_id: observation_ref.record_id, revision: observation_ref.revision },
+          quote,
+          purpose,
+        })),
+        window: halfOpenRange(
+          addHours(floorHour(anchor.data.published_at), -policy.window_hours),
+          addHours(floorHour(anchor.data.published_at), 1),
+          "unknown",
+          "unresolved authority reset window",
+        ),
+      };
+      if (resetReviewEvidenceValid(carriedReview, anchor, observations, config)) {
+        const auditBlobRef = await store.writeBlob(
+          "semantic-reset-reviews",
+          `${inputHash}:${carriedCompletedAt}:carryover`,
+          {
+            bundle,
+            carried_over_from: {
+              policy_version: priorConfirmedReview.policy_version,
+              policy_hash: priorConfirmedReview.policy_hash,
+              knowledge_cutoff: priorConfirmedReview.knowledge_cutoff,
+              completed_at: priorConfirmedReview.completed_at,
+            },
+            review: carriedReview,
+          },
+        );
+        carriedReview.audit_blob_ref = auditBlobRef;
+        const signal = reviewSignal(anchor, carriedReview, config, priorSignalForKey);
+        await store.append(signal);
+        cache.reviews[id] = {
+          ...carriedReview,
+          attempted_at: carriedCompletedAt,
+          failure: null,
+          transient_failure: false,
+          signal_ref: recordRef(signal),
+        };
+        await store.writeState("reset-review", cache);
+        cacheDirty = false;
+        summary.confirmed += 1;
+        if (!summary.completed_at || carriedCompletedAt > summary.completed_at) {
+          summary.completed_at = carriedCompletedAt;
+        }
+        continue;
+      }
+    }
+
     if (!prior?.disqualified_at && prior?.input_hash === inputHash && prior.response_hash) {
       if (prior.pending_recheck_after || prior.pending_input_hash) {
         const cleaned = { ...prior };

@@ -16,6 +16,7 @@ import {
   authorityReplyCommitmentSegment,
   isFirstPersonFutureResetReply,
 } from "../core/authority-reply.mjs";
+import { clauseMatchesUnconditionalPattern } from "../core/reset-clause-policy.mjs";
 import {
   assessTopicRelevance,
   TOPIC_RELEVANCE_POLICY_VERSION,
@@ -54,11 +55,6 @@ const IMMEDIATE_RESET_COMPLETION_TERMS = new RegExp([
   String.raw`\bwe\s+did\b[^.!?\n]{0,48}\b(?:double|full|hard)?\s*reset\b`,
   String.raw`\b(?:full|hard)\s+reset\s+on\s+us\b`,
 ].join("|"), "i");
-const CLAUSE_WIDE_FUTURE_OR_CONDITIONAL_PREFIX = new RegExp([
-  String.raw`\b(?:if|unless|whether|will|won['’]?t|i['’]?ll|we['’]?ll|going\s+to|should\s+(?:be|have)|would\s+(?:be|have)|could\s+(?:be|have)|might\s+(?:be|have)|let\s+(?:you|me|us)\s+know)\b`,
-].join("|"), "i");
-const LOCAL_TEMPORAL_CONDITIONAL_PREFIX =
-  /\b(?:when|until|before|after)\b|\bonce\b(?!\s+again\b)/i;
 const RESET_COMPLETION_CLAUSE_PATTERNS = [
   /\b(?:have|has|had|we've|we have|i've|i have)\s+(?:now\s+)?(?:fully\s+)?(?:been\s+)?reset\b/i,
   /\b(?:usage|rate|weekly|five-hour|5-hour)?\s*(?:limits?|quota|allowance)\s+(?:(?:have|has|had)\s+been|were|was|just(?:\s+got)?)\s+(?:fully\s+)?reset\b/i,
@@ -128,29 +124,11 @@ const SIGNAL_MEDIA_TYPES = new Set([
 ]);
 
 function matchesUnconditionalCompletionClause(value, pattern) {
-  const globalPattern = new RegExp(
-    pattern.source,
-    pattern.flags.includes("g") ? pattern.flags : `${pattern.flags}g`,
-  );
   const clauses = String(value ?? "")
     .split(/(?<=[.!?])\s+|\n+/)
     .map((clause) => clause.trim())
     .filter(Boolean);
-  for (const clause of clauses) {
-    if (/\?/.test(clause)) continue;
-    for (const match of clause.matchAll(globalPattern)) {
-      const prefix = clause.slice(0, match.index);
-      const localPrefix = prefix.split(/[,;:]/).at(-1) ?? "";
-      if (
-        CLAUSE_WIDE_FUTURE_OR_CONDITIONAL_PREFIX.test(prefix) ||
-        LOCAL_TEMPORAL_CONDITIONAL_PREFIX.test(localPrefix)
-      ) {
-        continue;
-      }
-      return true;
-    }
-  }
-  return false;
+  return clauses.some((clause) => clauseMatchesUnconditionalPattern(clause, pattern));
 }
 
 function resetScopeSegments(text) {

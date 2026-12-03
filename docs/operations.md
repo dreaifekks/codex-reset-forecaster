@@ -645,11 +645,12 @@ Without explicit `coverage_providers` authorization, a reference archive cannot
 revise training coverage. When `coverage_providers` explicitly authorizes
 `historical_monitor` (as in `config/tibo-authority-live.json`) and X oEmbed
 verification plus a valid daily completeness attestation are active, it keeps
-existing stored pre-cutover coverage assertions (`end <= effective_at`) immutable
-and promotes unattested UTC days (including any unpromoted pre-cutover gap days
-and all post-cutover days) through the 36-hour day-close lag, 6-hour two-fetch
-stability gate, and `observed-*`/clock-drift exclusions while still writing zero
-`raw_observation` records. Missing or ineligible coverage remains pending/censored; a finite RSS feed never supplies automatic negative
+existing stored pre-cutover coverage assertions (`asserted_at < effective_at`)
+immutable and promotes unattested UTC days (including any unpromoted pre-cutover
+gap days and all post-cutover days) through the 36-hour day-close lag, 6-hour
+two-fetch stability gate, and `observed-*`/clock-drift exclusions (and continues
+to revoke post-cutover-asserted days if `observed-*` or ledger changes appear)
+while still writing zero `raw_observation` records. Missing or ineligible coverage remains pending/censored; a finite RSS feed never supplies automatic negative
 labels.
 
 `/api/health` reports every configured provider separately, including its role,
