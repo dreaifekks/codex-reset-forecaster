@@ -431,6 +431,35 @@ export function featureVectorForPreparedTarget(context, targetTime) {
       : [];
   });
   const supports = recent.filter(({ signal }) => signal.data.claim.stance === "supports");
+  const incidentByGroup = new Map();
+  for (const { signal, age, weight } of supports) {
+    if (
+      signal.data.provenance.source_role === "aggregator" ||
+      !isPrimaryStatement(signal) ||
+      signal.data.claim.scope?.vendor === "other"
+    ) {
+      continue;
+    }
+    const eventType = signal.data.claim.event_type;
+    const isUnrecoveredIncident =
+      ["incident", "experience_issue"].includes(eventType) &&
+      signal.data.claim.impact?.kind !== "recovery";
+    if (!isUnrecoveredIncident) continue;
+    const isOfficial =
+      confirmationIdentityIds.has(signal.data.provenance.source_identity_id) ||
+      ["official", "product_lead", "product_team_member"].includes(
+        signal.data.provenance.source_role,
+      );
+    const roleWeight = isOfficial ? 1.0 : 0.5;
+    const contribution = roleWeight * weight * exponentialDecay(age, 24);
+    const groupId = signal.data.provenance.independence_group_id;
+    const previous = incidentByGroup.get(groupId) ?? 0;
+    if (contribution > previous) incidentByGroup.set(groupId, contribution);
+  }
+  const officialIncidentDecay = [...incidentByGroup.values()].reduce(
+    (sum, value) => sum + value,
+    0,
+  );
   const features = {
     weekly_sin_1: Math.sin(angle),
     weekly_cos_1: Math.cos(angle),
@@ -443,16 +472,13 @@ export function featureVectorForPreparedTarget(context, targetTime) {
     daily_cos_1: Math.cos(dailyAngle),
     daily_sin_2: Math.sin(2 * dailyAngle),
     daily_cos_2: Math.cos(2 * dailyAngle),
-    official_incident_decay: supports.reduce((sum, { signal, age, weight }) =>
-      sum + (confirmationIdentityIds.has(signal.data.provenance.source_identity_id) &&
-        signal.data.provenance.source_role !== "aggregator" &&
-        isPrimaryStatement(signal) &&
-        ["incident", "capacity_restore"].includes(signal.data.claim.event_type)
-        ? weight * exponentialDecay(age, 24)
-        : 0), 0),
+    official_incident_decay: officialIncidentDecay,
     asserted_time_overlap: signalMeta.reduce((sum, entry) => {
       const { signal, eventTime, usesAuthorityTiming, matchesTarget, isTimingSignal } = entry;
       if (signal.data.claim.stance !== "supports") return sum;
+      if (["experience_issue", "experience_recovery", "incident", "capacity_restore"].includes(signal.data.claim.event_type)) {
+        return sum;
+      }
       if (!matchesTarget) return sum;
       if (usesAuthorityTiming) return sum;
       if (isTimingSignal && !activeResetTimingSignals.has(signal)) return sum;

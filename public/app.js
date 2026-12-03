@@ -54,12 +54,11 @@ const sourceRoleLabels = {
   unknown: tr("角色未知", "Unknown role"),
 };
 
-const impactSeverityLabels = {
-  critical: tr("严重级 · S1", "Severity · S1"),
-  high: tr("严重级 · S2", "Severity · S2"),
-  medium: tr("严重级 · S3", "Severity · S3"),
-  low: tr("严重级 · S4", "Severity · S4"),
-  unknown: tr("严重级待确认", "Severity pending"),
+const impactKindLabels = {
+  incident: tr("故障", "Incident"),
+  degradation: tr("体验降级", "Degradation"),
+  quota_issue: tr("额度异常", "Quota issue"),
+  recovery: tr("已恢复", "Recovered"),
 };
 
 const timelineRelevanceLabels = {
@@ -67,45 +66,6 @@ const timelineRelevanceLabels = {
   irrelevant: tr("已筛除", "Filtered out"),
   pending_context: tr("等待上下文", "Awaiting context"),
   unclassified: tr("未形成信号", "Not classified as signal"),
-};
-
-const episodeStateLabels = {
-  active: tr("持续中", "Active"),
-  investigating: tr("调查中", "Investigating"),
-  mitigating: tr("缓解中", "Mitigating"),
-  resolved: tr("已缓解", "Resolved"),
-  reopened: tr("再次出现", "Reopened"),
-  unknown: tr("状态待确认", "State pending"),
-};
-
-const episodeTrendLabels = {
-  rising: tr("升温", "Rising"),
-  stable: tr("持平", "Stable"),
-  falling: tr("降温", "Falling"),
-  resolved: tr("已解决", "Resolved"),
-  unknown: tr("趋势待确认", "Trend pending"),
-};
-
-const impactCategoryLabels = {
-  availability: tr("可用性", "Availability"),
-  performance: tr("性能", "Performance"),
-  correctness: tr("正确性", "Correctness"),
-  tool_execution: tr("工具执行", "Tool execution"),
-  session_state: tr("会话状态", "Session state"),
-  quota_accounting: tr("额度计量", "Quota accounting"),
-  auth: tr("认证", "Authentication"),
-  client_ux: tr("客户端体验", "Client UX"),
-  security_privacy: tr("安全与隐私", "Security and privacy"),
-  data_integrity: tr("数据完整性", "Data integrity"),
-  compatibility: tr("兼容性", "Compatibility"),
-  other: tr("其他问题", "Other issue"),
-};
-
-const impactScopeLabels = {
-  individual: tr("单个用户", "Individual user"),
-  multiple_users: tr("多个用户", "Multiple users"),
-  platform: tr("平台范围", "Platform-wide"),
-  unknown: tr("范围待确认", "Scope pending"),
 };
 
 const publicationBlockerLabels = {
@@ -756,9 +716,9 @@ function renderEvidence(targetSelector, items, emptyText, tier) {
     const pending = item.pending_next_forecast
       ? `<span class="signal-badge pending">${tr("待下一轮纳入", "Pending next run")}</span>`
       : "";
-    const impact = item.impact?.severity
-      ? `<span class="signal-badge severity-${escapeHtml(item.impact.severity)}">${escapeHtml(
-          impactSeverityLabels[item.impact.severity] ?? tr("严重级待确认", "Severity pending"),
+    const impact = item.impact?.kind
+      ? `<span class="signal-badge impact-${escapeHtml(item.impact.kind)}">${escapeHtml(
+          impactKindLabels[item.impact.kind] ?? item.impact.kind,
         )}</span>`
       : "";
     const competitionStage = item.competitive_context?.stage
@@ -871,100 +831,6 @@ function renderTimeline(items) {
       });
       row.querySelector(".signal-footer")?.before(toggle);
     }
-    target.append(row);
-  }
-}
-
-function pressureScore(value) {
-  if (value === null || value === undefined || value === "") return "—";
-  const number = Number(value);
-  return Number.isFinite(number) ? number.toFixed(2) : "—";
-}
-
-function impactSummary(value) {
-  if (typeof value === "string" && value.trim()) return value.trim();
-  if (!value || typeof value !== "object") return tr("当前影响尚待补充", "Current impact pending");
-  if (typeof value.summary === "string" && value.summary.trim()) {
-    return value.summary.trim();
-  }
-  if (typeof value.description === "string" && value.description.trim()) {
-    return value.description.trim();
-  }
-  const fields = [
-    value.severity ? impactSeverityLabels[value.severity] ?? value.severity : null,
-    value.category
-      ? impactCategoryLabels[value.category] ?? value.category
-      : null,
-    value.lifecycle
-      ? episodeStateLabels[value.lifecycle] ?? value.lifecycle
-      : null,
-    value.affected_scope
-      ? impactScopeLabels[value.affected_scope] ?? value.affected_scope
-      : null,
-  ].filter(Boolean);
-  return fields.length > 0 ? fields.join(" · ") : tr("当前影响尚待补充", "Current impact pending");
-}
-
-function renderImpactEpisodes(items, tracking = {}) {
-  const targetSelector = "#impact-episode-list";
-  const target = document.querySelector(targetSelector);
-  target.replaceChildren();
-  if (tracking.enabled === false) {
-    setListMessage(targetSelector, tr("问题发酵追踪当前已关闭", "Issue-momentum tracking is disabled"));
-    return;
-  }
-  if (!Array.isArray(items) || items.length === 0) {
-    setListMessage(targetSelector, tr("暂无形成持续发酵的问题", "No sustained issue momentum yet"));
-    return;
-  }
-  for (const item of items.slice(0, 8)) {
-    const row = document.createElement("li");
-    row.className = "impact-episode-item";
-    const current = Number(item.current_pressure);
-    const peak = Number(item.peak_pressure);
-    const denominator = Number.isFinite(peak) && peak > 0
-      ? peak
-      : Number.isFinite(current) && current > 0
-        ? current
-        : 1;
-    const relativeWidth = Number.isFinite(current)
-      ? Math.max(0, Math.min(100, (current / denominator) * 100))
-      : 0;
-    const state = episodeStateLabels[item.state] ?? item.state ?? tr("状态未知", "Unknown state");
-    const trend = episodeTrendLabels[item.trend] ?? item.trend ?? tr("趋势未知", "Unknown trend");
-    const category = impactCategoryLabels[item.category] ??
-      String(item.category ?? tr("其他问题", "Other issue")).replaceAll("_", " ");
-    const evidenceCount = Array.isArray(item.evidence)
-      ? item.evidence.length
-      : item.evidence && typeof item.evidence === "object"
-        ? Object.keys(item.evidence).length
-        : 0;
-    const lastUpdate = item.last_independent_update_at
-      ? formatCompactTime(item.last_independent_update_at)
-      : tr("更新时间未知", "Update time unknown");
-    const firstObserved = item.first_observed_at
-      ? formatCompactTime(item.first_observed_at)
-      : tr("时间未知", "Unknown time");
-    const computedAt = item.as_of
-      ? formatCompactTime(item.as_of)
-      : tr("计算时间未知", "Calculation time unknown");
-    row.innerHTML = `
-      <div class="episode-heading">
-        <div>
-          <span class="episode-category">${escapeHtml(category)}</span>
-          <span class="signal-badge secondary">${escapeHtml(state)}</span>
-          <span class="signal-badge trend-${escapeHtml(String(item.trend ?? "unknown"))}">${escapeHtml(trend)}</span>
-        </div>
-        <time>${escapeHtml(lastUpdate)}</time>
-      </div>
-      <p class="episode-impact">${escapeHtml(impactSummary(item.current_impact))}</p>
-      <div class="pressure-row">
-        <span>${tr("当前压力", "Current pressure")} <strong>${escapeHtml(pressureScore(item.current_pressure))}</strong></span>
-        <span>${tr("峰值", "Peak")} ${escapeHtml(pressureScore(item.peak_pressure))}</span>
-      </div>
-      <div class="pressure-track" aria-hidden="true"><i style="width:${relativeWidth.toFixed(1)}%"></i></div>
-      <small>${tr("首次观察", "First observed")} ${escapeHtml(firstObserved)} · ${evidenceCount} ${tr("条独立证据", evidenceCount === 1 ? "independent evidence item" : "independent evidence items")} · ${tr("压力计算于", "pressure calculated at")} ${escapeHtml(computedAt)}</small>
-    `;
     target.append(row);
   }
 }
@@ -1433,7 +1299,6 @@ function renderEvidenceResponse(result) {
     setListMessage("#competition-signal-list", tr(`竞争动态加载失败：${result.error}`, `Competing releases failed to load: ${result.error}`), "error");
     setListMessage("#pending-signal-list", tr(`待纳入信号加载失败：${result.error}`, `Pending signals failed to load: ${result.error}`), "error");
     setListMessage("#tibo-timeline-list", tr(`Tibo 动态加载失败：${result.error}`, `Tibo updates failed to load: ${result.error}`), "error");
-    setListMessage("#impact-episode-list", tr(`问题追踪加载失败：${result.error}`, `Issue tracking failed to load: ${result.error}`), "error");
     return;
   }
   const evidence = result.data;
@@ -1454,7 +1319,6 @@ function renderEvidenceResponse(result) {
   renderEvidence("#competition-signal-list", competition, tr("截止时间前暂无新的竞争模型发布", "No new competing model releases before the cutoff"), "competition");
   renderEvidence("#pending-signal-list", pending, tr("当前没有晚于截止时间的新信号", "No new signals after the cutoff"), "pending");
   renderTimeline(evidence.timeline);
-  renderImpactEpisodes(evidence.impact_episodes, evidence.impact_tracking);
 }
 
 let refreshTimer = null;

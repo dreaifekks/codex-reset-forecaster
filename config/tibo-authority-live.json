@@ -19,7 +19,42 @@
   "providers": {
     "rsshub_x_timeline": {
       "enabled": true,
-      "base_url": "https://rss.dreaife.tokyo"
+      "base_url": "https://rss.dreaife.tokyo",
+      "context_refresh_interval_minutes": 30,
+      "confirmation_identities": [
+        {
+          "username": "thsottiaux",
+          "identity_id": "person_tibo_sottiaux",
+          "source_role": "product_lead"
+        }
+      ],
+      "context_identities": [
+        {
+          "username": "OpenAI",
+          "identity_id": "org_openai",
+          "source_role": "official"
+        },
+        {
+          "username": "OpenAIDevs",
+          "identity_id": "org_openai_devs",
+          "source_role": "official"
+        },
+        {
+          "username": "AnthropicAI",
+          "identity_id": "org_anthropic",
+          "source_role": "official"
+        },
+        {
+          "username": "claudeai",
+          "identity_id": "org_claude",
+          "source_role": "official"
+        },
+        {
+          "username": "GoogleDeepMind",
+          "identity_id": "org_google_deepmind",
+          "source_role": "official"
+        }
+      ]
     },
     "historical_monitor": {
       "enabled": true,

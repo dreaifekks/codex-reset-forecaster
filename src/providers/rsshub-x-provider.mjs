@@ -813,6 +813,9 @@ export class RsshubXProvider {
     this.requestTimeoutMs = Number(
       config.request_timeout_ms ?? DEFAULT_REQUEST_TIMEOUT_MS,
     );
+    this.contextRefreshIntervalMinutes = Number(
+      config.context_refresh_interval_minutes ?? 0,
+    );
     rsshubXFeedUrl(config.base_url, this.identities[0].username, {
       count: this.count,
       includeReplies: this.includeReplies,
@@ -823,7 +826,9 @@ export class RsshubXProvider {
       !Number.isInteger(this.maximumResponseBytes) ||
       this.maximumResponseBytes < 1 ||
       !Number.isFinite(this.requestTimeoutMs) ||
-      this.requestTimeoutMs <= 0
+      this.requestTimeoutMs <= 0 ||
+      !Number.isFinite(this.contextRefreshIntervalMinutes) ||
+      this.contextRefreshIntervalMinutes < 0
     ) {
       throw new TypeError("RSSHub X provider limits are invalid");
     }
@@ -1185,7 +1190,7 @@ export class RsshubXProvider {
     };
   }
 
-  async collect(store) {
+  async collect(store, { forceContext = false } = {}) {
     const startedAt = new Date(this.now());
     const priorState = await store.readState(this.stateKey, {
       schema_version: STATE_VERSION,
@@ -1193,12 +1198,46 @@ export class RsshubXProvider {
       feeds: {},
     });
     try {
+      const confirmationIdentities = this.identities.filter(
+        (identity) => identity.kind === "confirmation",
+      );
+      const contextIdentities = this.identities.filter(
+        (identity) => identity.kind !== "confirmation",
+      );
       const feeds = [];
-      for (const identity of this.identities) {
+      // Core confirmation accounts are strict: any failure fails the timeline.
+      for (const identity of confirmationIdentities) {
         feeds.push(await this.fetchFeed(
           identity,
           priorState.feeds?.[identity.username.toLowerCase()] ?? {},
         ));
+      }
+      // Context accounts are isolated: failures are recorded as warnings without
+      // failing Tibo's core feed or site health, and preserve the prior cursor.
+      const contextRefreshMs = this.contextRefreshIntervalMinutes * 60_000;
+      const contextFeedErrors = {};
+      let contextSkipped = 0;
+      for (const identity of contextIdentities) {
+        const key = identity.username.toLowerCase();
+        const priorFeed = priorState.feeds?.[key] ?? {};
+        const lastSuccessMs = Date.parse(priorFeed.last_success_at ?? "");
+        if (
+          !forceContext &&
+          contextRefreshMs > 0 &&
+          priorFeed.valid_snapshot === true &&
+          Number.isFinite(lastSuccessMs) &&
+          startedAt.getTime() - lastSuccessMs < contextRefreshMs
+        ) {
+          contextSkipped += 1;
+          continue;
+        }
+        try {
+          feeds.push(await this.fetchFeed(identity, priorFeed));
+        } catch (error) {
+          contextFeedErrors[identity.username] = String(
+            error?.message ?? error,
+          ).slice(0, 300);
+        }
       }
       const fetchedAt = new Date(this.now());
       let inserted = 0;
@@ -1252,6 +1291,12 @@ export class RsshubXProvider {
           `${quarantined} RSSHub item(s) quarantined because exact relation metadata was ambiguous`,
         );
       }
+      const failedContextHandles = Object.keys(contextFeedErrors);
+      if (failedContextHandles.length > 0) {
+        warnings.push(
+          `${failedContextHandles.length} optional context feed(s) failed (${failedContextHandles.join(", ")}) without affecting core collection`,
+        );
+      }
       if (replyContexts.errors.length > 0) {
         warnings.push(
           `${replyContexts.errors.length} authority reply parent context request(s) failed without failing the timeline`,
@@ -1278,6 +1323,7 @@ export class RsshubXProvider {
         provider: this.providerName,
         format_version: FORMAT_VERSION,
         feeds: nextFeeds,
+        context_feed_errors: contextFeedErrors,
         reply_contexts: replyContexts.entries,
         reply_context_resolution: {
           max_attempts: REPLY_CONTEXT_MAX_ATTEMPTS,
@@ -1324,6 +1370,8 @@ export class RsshubXProvider {
         records,
         quarantined,
         feeds: feeds.length,
+        context_skipped: contextSkipped,
+        context_feed_errors: contextFeedErrors,
         coverage_created: false,
         health,
       };

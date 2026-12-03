@@ -65,7 +65,15 @@ const RESET_COMPLETION_CLAUSE_PATTERNS = [
   /\b(?:full|hard)\s+reset\s+on\s+us\b/i,
 ];
 const ENJOY_RESET_COMPLETION_PATTERN = /\benjoy\b[\s\S]{0,40}\breset(?:ted)?\b/i;
-const COMPETITOR_TERMS = /\b(anthropic|claude|google|gemini|xai|grok|deepseek|mistral)\b/i;
+const COMPETITOR_TERMS = /\b(anthropic|claude|opus|sonnet|haiku|google|deepmind|gemini|xai|grok|deepseek|mistral)\b/i;
+const COMPETITOR_IDENTITY_IDS = new Set([
+  "org_anthropic",
+  "org_claude",
+  "org_google_deepmind",
+  "org_xai",
+  "org_deepseek",
+  "org_mistral",
+]);
 const RELEASE_TERMS = /\b(launch(?:ed|ing)?|release(?:d|s|ing)?|new model|announce(?:d|ment)?|rollout)\b/i;
 const NON_RELEASE_LAUNCH_CONTEXT = new RegExp([
   String.raw`\b(?:on|at|during|after|before)\s+(?:app\s+|client\s+)?launch\b`,
@@ -246,15 +254,17 @@ function sourceRole(observation, config) {
   return sourceRoleForIdentity(config, observation.data.author.identity_id);
 }
 
-function classifyEvent(text) {
+function classifyEvent(text, { isCompetitorAuthor = false } = {}) {
   const releaseClaim =
     RELEASE_TERMS.test(text) && !NON_RELEASE_LAUNCH_CONTEXT.test(text);
   const codexExperienceIssue =
     CODEX_TERMS.test(text) && EXPERIENCE_ISSUE_TERMS.test(text);
+  const mentionsCompetitor = isCompetitorAuthor || COMPETITOR_TERMS.test(text);
   if (CODEX_TERMS.test(text) && QUOTA_ANOMALY_TERMS.test(text)) {
     return "experience_issue";
   }
   if (
+    !isCompetitorAuthor &&
     RESET_TERMS.test(text) &&
     (
       QUOTA_TERMS.test(text) ||
@@ -265,9 +275,12 @@ function classifyEvent(text) {
   ) {
     return /\brefill/i.test(text) ? "quota_refill" : "quota_reset";
   }
-  if (COMPETITOR_TERMS.test(text) && QUOTA_TERMS.test(text)) return "competitor_limit_change";
-  if (COMPETITOR_TERMS.test(text) && releaseClaim) {
+  if (mentionsCompetitor && QUOTA_TERMS.test(text)) return "competitor_limit_change";
+  if (mentionsCompetitor && releaseClaim) {
     return "competitor_model_release";
+  }
+  if (isCompetitorAuthor && !CODEX_TERMS.test(text)) {
+    return null;
   }
   if (
     codexExperienceIssue &&
@@ -299,128 +312,33 @@ function classifyEvent(text) {
   return null;
 }
 
-function impactKind(text) {
-  if (
-    /\b(?:security|privacy)\s+(?:incident|issue|bug|flaw|regression|vulnerabilit(?:y|ies))\b/i
-      .test(text) ||
-    /\b(?:cve-\d{4}-\d+|exploit(?:ed|able)?|(?:authentication\s+)?credentials?|tokens?|secrets?|api\s+keys?|private\s+(?:customer\s+)?data)\b[^.!?\n]{0,48}\b(?:leak(?:s|ed|ing)?|expos(?:e|es|ed|ing|ure)|compromis(?:e|es|ed|ing))\b/i
-      .test(text) ||
-    /\b(?:leak(?:s|ed|ing)?|expos(?:e|es|ed|ing|ure)|compromis(?:e|es|ed|ing))\b[^.!?\n]{0,48}\b(?:authentication\s+)?(?:credentials?|tokens?|secrets?|api\s+keys?|private\s+(?:customer\s+)?data)\b/i
-      .test(text)
-  ) return "security_privacy";
-  if (
-    /\b(?:data|files?|changes?|work)\b[^.!?\n]{0,36}\b(?:loss|lost|corrupt(?:ed|ion)?|overwrit(?:e|ten)|truncat(?:ed|ion))\b/i
-      .test(text) ||
-    /\b(?:lost|losing|corrupt(?:s|ed|ing|ion)?|overwrit(?:e|es|ten|ing)|truncat(?:e|es|ed|ing|ion))\b[^.!?\n]{0,48}\b(?:data|files?|changes?|work|workspace|repositor(?:y|ies)|repos?|projects?|sessions?|context|state)\b/i
-      .test(text)
-  ) return "data_integrity";
-  if (
-    /\b(?:incompatib(?:le|ility)|compatibility\s+(?:issue|bug|regression)|version\s+mismatch)\b/i
-      .test(text)
-  ) return "compatibility";
-  if (/\b(?:outage|down|unavailable|service disruption)\b/i.test(text)) return "availability";
-  if (/\b(?:slow|slower|latency|laggy|timeout)\b/i.test(text)) return "performance";
-  if (/\b(?:mcp|tool(?:\s+call|\s+use|\s+execution)?)\b/i.test(text)) return "tool_execution";
-  if (/\b(?:session|context|state|lost|corrupt)\b/i.test(text)) return "session_state";
-  if (/\b(?:usage|quota|allowance|429|rate limit)\b/i.test(text)) return "quota_accounting";
-  if (/\b(?:login|auth|authentication)\b/i.test(text)) return "auth";
-  if (/\b(?:cli|ide|extension|desktop|web|ui|ux)\b/i.test(text)) return "client_ux";
-  if (/\b(?:wrong|incorrect|hallucinat|regress)\b/i.test(text)) return "correctness";
-  return "other";
-}
-
-function affectedSurfaces(text) {
-  const surfaces = [
-    [/\bcli\b/i, "cli"],
-    [/\b(?:ide|extension|vscode|jetbrains)\b/i, "ide"],
-    [/\bapi\b/i, "api"],
-    [/\bweb\b/i, "web"],
-    [/\b(?:agent loop|agent run|run)\b/i, "agent_loop"],
-    [/\btool(?:\s+call|\s+use|\s+execution)?\b/i, "tool_use"],
-    [/\bmcp\b/i, "mcp"],
-    [/\b(?:login|auth|authentication)\b/i, "auth"],
-    [/\b(?:\/fast|fast mode)\b/i, "fast_mode"],
-  ].filter(([pattern]) => pattern.test(text)).map(([, surface]) => surface);
-  return surfaces.length > 0 ? [...new Set(surfaces)] : ["unknown"];
-}
-
-function impactScope(text) {
-  if (
-    PLATFORM_SCOPE_TERMS.test(text) ||
-    /\b(?:platform[-\s]?wide|service[-\s]?wide|across\s+the\s+platform|globally|widespread|almost global)\b/i.test(text)
-  ) return "platform";
-  if (/\b(?:many|multiple|several|some)\s+users\b|\bothers?\s+(?:are\s+)?seeing\b/i.test(text)) {
-    return "multiple_users";
-  }
-  if (/\b(?:i|my|me|for me)\b/i.test(text)) return "individual";
-  return "unknown";
-}
-
-function impactLifecycle(text, eventType) {
-  if (eventType === "capacity_restore") return "resolved";
-  if (CONTINUING_EXPERIENCE_ISSUE_TERMS.test(text)) {
-    return EXPERIENCE_MITIGATION_TERMS.test(text) ? "mitigating" : "active";
-  }
-  if (EXPERIENCE_RESOLUTION_TERMS.test(text)) return "resolved";
-  if (EXPERIENCE_MITIGATION_TERMS.test(text)) return "mitigating";
-  if (/\binvestigat(?:e|es|ed|ing|ion)\b/i.test(text)) return "investigating";
-  if (eventType === "experience_recovery") return "resolved";
-  if (["incident", "experience_issue"].includes(eventType)) return "active";
-  return "unknown";
-}
-
-function impactSeverity(text, scope, lifecycle) {
-  if (lifecycle === "resolved") return "unknown";
-  const hardBlock = /\b(?:outage|down|unavailable|unusable|cannot|can['’]?t|crash|stuck|hang(?:s|ing)?|login|auth)\b/i.test(text);
-  const destructive =
-    /\b(?:lost|losing|corrupt(?:s|ed|ing|ion)?|data\s+loss|overwrit(?:e|es|ten|ing)|truncat(?:e|es|ed|ing|ion))\b/i
-      .test(text);
-  const securityExposure =
-    /\b(?:security|privacy)\s+(?:incident|issue|bug|flaw|regression|vulnerabilit(?:y|ies))\b/i
-      .test(text) ||
-    /\b(?:cve-\d{4}-\d+|exploit(?:ed|able)?|(?:authentication\s+)?credentials?|tokens?|secrets?|api\s+keys?|private\s+(?:customer\s+)?data)\b[^.!?\n]{0,48}\b(?:leak(?:s|ed|ing)?|expos(?:e|es|ed|ing|ure)|compromis(?:e|es|ed|ing))\b/i
-      .test(text) ||
-    /\b(?:leak(?:s|ed|ing)?|expos(?:e|es|ed|ing|ure)|compromis(?:e|es|ed|ing))\b[^.!?\n]{0,48}\b(?:authentication\s+)?(?:credentials?|tokens?|secrets?|api\s+keys?|private\s+(?:customer\s+)?data)\b/i
-      .test(text);
-  const degraded = /\b(?:degrad(?:ed|ation)|fail(?:s|ed|ing|ure)?|errors?|broken|usage drain)\b/i.test(text);
-  const performanceOnly = /\b(?:slow|slower|latency|laggy)\b/i.test(text) &&
-    !hardBlock && !destructive && !degraded;
-  if (scope === "platform" && (hardBlock || destructive)) return "critical";
-  if (
-    ["platform", "multiple_users"].includes(scope) &&
-    (hardBlock || destructive || securityExposure || degraded)
-  ) return "high";
-  if (hardBlock || destructive || securityExposure || degraded) return "medium";
-  if (performanceOnly || /\b(?:minor|cosmetic|annoying|friction)\b/i.test(text)) return "low";
-  return "unknown";
-}
-
-function classifyImpact(text, eventType, sourceRole) {
+function classifyImpact(text, eventType) {
   if (![
     "incident",
     "capacity_restore",
     "experience_issue",
     "experience_recovery",
   ].includes(eventType)) return null;
-  const affectedScope = impactScope(text);
-  const lifecycle = impactLifecycle(text, eventType);
-  return {
-    category: impactKind(text),
-    severity: impactSeverity(text, affectedScope, lifecycle),
-    lifecycle,
-    affected_scope: affectedScope,
-    affected_surfaces: affectedSurfaces(text),
-    workaround: /\b(?:workaround|can still|use .+ instead|switch(?:ed)? to)\b/i.test(text)
-      ? "available"
-      : /\b(?:partial(?:ly)?|intermittent)\b/i.test(text)
-        ? "partial"
-        : "unknown",
-    evidence_basis: ["official", "product_lead", "product_team_member"].includes(sourceRole)
-      ? "official_incident"
-      : /\b(?:repro|reproduce|steps to reproduce)\b/i.test(text)
-        ? "reproduction"
-        : "first_party_report",
-  };
+  if (
+    eventType === "capacity_restore" ||
+    eventType === "experience_recovery" ||
+    (
+      EXPERIENCE_RESOLUTION_TERMS.test(text) &&
+      !CONTINUING_EXPERIENCE_ISSUE_TERMS.test(text)
+    )
+  ) {
+    return { kind: "recovery" };
+  }
+  if (
+    QUOTA_ANOMALY_TERMS.test(text) ||
+    /\b(?:429|rate\s*limit|usage\s+drain|quota\s+(?:wrong|incorrect|miscount|exhausted))\b/i.test(text)
+  ) {
+    return { kind: "quota_issue" };
+  }
+  if (eventType === "incident" || OFFICIAL_INCIDENT_TERMS.test(text)) {
+    return { kind: "incident" };
+  }
+  return { kind: "degradation" };
 }
 
 function competitiveStage(text) {
@@ -453,10 +371,10 @@ function classifyCompetitiveContext(text, eventType) {
   };
 }
 
-function classifyProductScope(text, config) {
+function classifyProductScope(text, config, { isCompetitorAuthor = false } = {}) {
   const codex = CODEX_TERMS.test(text) || CODEX_MODE_ALIAS_TERMS.test(text);
   const chatgptWork = CHATGPT_WORK_TERMS.test(text);
-  const competitor = COMPETITOR_TERMS.test(text);
+  const competitor = isCompetitorAuthor || COMPETITOR_TERMS.test(text);
   if (competitor && (codex || chatgptWork)) {
     return {
       vendor: "multi_vendor",
@@ -1073,9 +991,12 @@ export function extractSignal(observation, config, {
     : relevance.basis === "self"
       ? text
       : relevance.matched_segments.join("\n");
+  const isCompetitorAuthor = COMPETITOR_IDENTITY_IDS.has(
+    observation.data.author.identity_id,
+  );
   const eventType = appliedSemanticAssistance
     ? (/\brefill/i.test(claimText) ? "quota_refill" : "quota_reset")
-    : classifyEvent(claimText) ?? (
+    : classifyEvent(claimText, { isCompetitorAuthor }) ?? (
       authorityReplyClaim
       ? (/\brefill/i.test(claimText) ? "quota_refill" : "quota_reset")
       : null
@@ -1090,8 +1011,8 @@ export function extractSignal(observation, config, {
     ? appliedSemanticAssistance.target_scope
     : authorityReplyClaim
     ? { vendor: config.target.vendor, product: config.target.product }
-    : classifyProductScope(claimText, config);
-  const impact = classifyImpact(claimText, eventType, role);
+    : classifyProductScope(claimText, config, { isCompetitorAuthor });
+  const impact = classifyImpact(claimText, eventType);
   const competitiveContext = classifyCompetitiveContext(claimText, eventType);
   let root = evidenceRootOverride ?? evidenceRoot(observation, role);
   if (relevance.basis === "reply_parent") {
@@ -1108,7 +1029,13 @@ export function extractSignal(observation, config, {
   }
   const narrowScope = hasNarrowScopeQualifier(claimText);
   const bankedResetOnly = isBankedResetOnly(claimText);
-  const platform = impact?.affected_scope === "platform" ||
+  const impactPlatformWide = Boolean(
+    impact && (
+      PLATFORM_SCOPE_TERMS.test(claimText) ||
+      /\b(?:platform[-\s]?wide|service[-\s]?wide|across\s+the\s+platform|globally|widespread|almost global)\b/i.test(claimText)
+    ),
+  );
+  const platform = impactPlatformWide ||
     (!bankedResetOnly && !narrowScope && (
       hasExplicitPlatformScope(claimText) ||
       policyAllowsAuthorityGenericScope({
@@ -1200,12 +1127,14 @@ export function extractSignal(observation, config, {
           plans: platform ? ["paid"] : ["unknown"],
           quota_bucket: platform ? config.target.quota_bucket : null,
         }),
-        asserted_time_range: assertedRange(
-          claimText,
-          observation.data.published_at,
-          phase,
-          { allowNamedWeekday: authorityReplyClaim },
-        ),
+        asserted_time_range: ["experience_issue", "experience_recovery"].includes(eventType)
+          ? null
+          : assertedRange(
+              claimText,
+              observation.data.published_at,
+              phase,
+              { allowNamedWeekday: authorityReplyClaim },
+            ),
         author_certainty: explicit ? "explicit" : phase === "expected" ? "probable" : "possible",
         impact,
         competitive_context: competitiveContext,
@@ -1223,7 +1152,7 @@ export function extractSignal(observation, config, {
             relevance.basis === "reply_parent" &&
             ["quota_reset", "quota_refill"].includes(eventType)
           ) &&
-          !["experience_issue", "experience_recovery"].includes(eventType) &&
+          eventType !== "experience_recovery" &&
           competitiveContext?.stage !== "rumor",
         selection_bias: observation.data.selection_context?.outcome_conditioned
           ? "outcome_conditioned_archive_link"

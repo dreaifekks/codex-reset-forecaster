@@ -1769,20 +1769,20 @@ nav a:focus-visible {
   color: #fde047;
 }
 
-.signal-badge.severity-critical {
+.signal-badge.impact-incident {
   color: #fca5a5;
 }
 
-.signal-badge.severity-high {
+.signal-badge.impact-quota_issue {
   color: #fdba74;
 }
 
-.signal-badge.severity-medium {
+.signal-badge.impact-degradation {
   color: #fde047;
 }
 
-.signal-badge.severity-low {
-  color: #bfdbfe;
+.signal-badge.impact-recovery {
+  color: #86efac;
 }
 
 .signal-dialog {
@@ -1967,18 +1967,11 @@ nav a:focus-visible {
 
 .context-grid {
   align-items: start;
-  grid-template-columns: minmax(0, 1.15fr) minmax(320px, 0.85fr);
+  grid-template-columns: minmax(0, 1fr);
 }
 
-.timeline-panel,
-.impact-panel {
+.timeline-panel {
   min-width: 0;
-}
-
-.impact-panel {
-  background:
-    linear-gradient(180deg, rgba(245, 158, 11, 0.025), transparent 180px),
-    #0d0e11;
 }
 
 .context-disclaimer {
@@ -1990,13 +1983,7 @@ nav a:focus-visible {
   line-height: 1.55;
 }
 
-.pressure-disclaimer {
-  border-left-color: #f59e0b;
-  color: #fcd34d;
-}
-
-.timeline-list,
-.impact-episode-list {
+.timeline-list {
   max-height: 620px;
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -2027,74 +2014,6 @@ nav a:focus-visible {
   color: #f4f4f5;
   text-decoration: underline;
   text-underline-offset: 3px;
-}
-
-.episode-heading,
-.pressure-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-}
-
-.episode-heading > div {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
-.episode-category {
-  color: #e4e4e7;
-  font-size: 11px;
-  font-weight: 620;
-  text-transform: capitalize;
-}
-
-.signal-badge.trend-rising,
-.signal-badge.trend-increasing,
-.signal-badge.trend-escalating {
-  color: #fdba74;
-}
-
-.signal-badge.trend-falling,
-.signal-badge.trend-decreasing,
-.signal-badge.trend-improving {
-  color: #86efac;
-}
-
-.episode-impact {
-  margin: 9px 0 10px;
-  color: #d4d4d8;
-  font-size: 11px;
-  line-height: 1.55;
-}
-
-.pressure-row {
-  color: #a1a1aa;
-  font-family: var(--font-mono);
-  font-size: 9px;
-}
-
-.pressure-row strong {
-  color: #fcd34d;
-  font-size: 11px;
-  font-weight: 650;
-}
-
-.pressure-track {
-  height: 3px;
-  margin: 7px 0 8px;
-  overflow: hidden;
-  border-radius: 999px;
-  background: #27272a;
-}
-
-.pressure-track i {
-  display: block;
-  height: 100%;
-  border-radius: inherit;
-  background: linear-gradient(90deg, #a16207, #f59e0b);
 }
 
 .empty-state {

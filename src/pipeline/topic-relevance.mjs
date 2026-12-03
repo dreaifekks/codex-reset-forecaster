@@ -7,8 +7,8 @@ const TARGET_AUTHORITY_ALIAS_TERMS = /(?:\/fast\b|\bultra\b)/i;
 const CODEX_PRODUCT_TERMS = /\bcodex(?:er|ers)?\b/i;
 const CHATGPT_WORK_PRODUCT_TERMS = /\bchatgpt\s+work\b/i;
 const ECOSYSTEM_PRODUCT_TERMS =
-  /\b(?:anthropic|claude(?:\s+code)?|gemini|google\s+ai|xai|grok|deepseek|mistral)\b/i;
-const NAMED_PRODUCT_PATTERN = String.raw`(?:codex(?:er|ers)?|chatgpt\s+work|anthropic|claude(?:\s+code)?|gemini|google\s+ai|xai|grok|deepseek|mistral)`;
+  /\b(?:anthropic|claude(?:\s+code)?|opus|sonnet|haiku|gemini|google\s+ai|deepmind|xai|grok|deepseek|mistral)\b/i;
+const NAMED_PRODUCT_PATTERN = String.raw`(?:codex(?:er|ers)?|chatgpt\s+work|anthropic|claude(?:\s+code)?|opus|sonnet|haiku|gemini|google\s+ai|deepmind|xai|grok|deepseek|mistral)`;
 const QUOTA_TERMS = new RegExp([
   String.raw`\busage(?:\s+limits?)?\b`,
   String.raw`\brate[_\s-]?limits?\b`,
