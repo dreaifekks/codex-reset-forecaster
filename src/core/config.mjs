@@ -103,6 +103,20 @@ function validateSourcePolicies(config) {
       !Number.isFinite(Date.parse(policy.effective_at)))) {
     throw new TypeError("live_evidence_policy must declare primary-full-text/1, primary providers and a UTC effective_at");
   }
+  if (
+    policy?.coverage_providers !== undefined &&
+    (
+      !validIds(policy.coverage_providers) ||
+      policy.coverage_providers.some((provider) =>
+        String(provider).startsWith("x_search_gateway_") ||
+        String(provider) === "rsshub_x_timeline"
+      )
+    )
+  ) {
+    throw new TypeError(
+      "live_evidence_policy.coverage_providers must name non-empty configured non-discovery coverage provider IDs",
+    );
+  }
 }
 
 function validateProvisionalBootstrap(config) {
@@ -204,14 +218,15 @@ function validateSemanticAssistance(config) {
 
 function validateResetReview(config) {
   const policy = config.extractor.reset_review;
-  if (!policy || policy.policy_version !== "authority-reset-review/1" ||
+  if (!policy || policy.policy_version !== "authority-reset-review/2" ||
       typeof policy.enabled !== "boolean" ||
       (policy.enabled && config.outcome_definition.event_semantics !== "qualifying_authority_completion_statement") ||
       !Number.isFinite(policy.minimum_confidence) || policy.minimum_confidence < 0.5 || policy.minimum_confidence > 1 ||
-      [["window_hours", 1, 48], ["background_days", 1, 90], ["lookback_days", 1, 30],
-       ["refresh_interval_hours", 1, 24], ["maximum_posts", 4, 40], ["maximum_reviews_per_run", 1, 8]]
+      [["window_hours", 1, 72], ["background_days", 1, 90], ["lookback_days", 1, 30],
+       ["refresh_interval_hours", 1, 24], ["transient_retry_minutes", 1, 360],
+       ["maximum_posts", 4, 40], ["maximum_reviews_per_run", 1, 8]]
         .some(([key, min, max]) => !Number.isInteger(policy[key]) || policy[key] < min || policy[key] > max)) {
-    throw new TypeError("extractor.reset_review must use the bounded authority-reset-review/1 policy");
+    throw new TypeError("extractor.reset_review must use the bounded authority-reset-review/2 policy");
   }
 }
 

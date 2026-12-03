@@ -356,6 +356,7 @@ export function createPublicationProjector({
     snapshot = null,
     emittedAt = new Date(),
     allowInitialize = true,
+    baselineOnly = false,
   } = {}) {
     const emitted = iso(emittedAt);
     if (!policy.enabled) return { initialized: false, events: [], cursor: await ledger.getCursor() };
@@ -379,6 +380,7 @@ export function createPublicationProjector({
         return {
           initialized: false,
           deferred: true,
+          ...(baselineOnly ? { baselined: false, baselined_outcomes: 0 } : {}),
           events: [],
           cursor: await ledger.getCursor(),
         };
@@ -393,7 +395,12 @@ export function createPublicationProjector({
         openThreshold: policy.probability_alert.open_threshold,
       });
       await store.writeState(STATE_KEY, state);
-      return { initialized: true, events: [], cursor: await ledger.getCursor() };
+      return {
+        initialized: true,
+        ...(baselineOnly ? { baselined: true, baselined_outcomes: outcomeItems.length } : {}),
+        events: [],
+        cursor: await ledger.getCursor(),
+      };
     }
     if (
       state.schema_version !== STATE_SCHEMA_VERSION ||
@@ -404,6 +411,33 @@ export function createPublicationProjector({
     }
     if (!Array.isArray(state.seen_authority_fingerprints)) {
       state.seen_authority_fingerprints = [];
+    }
+
+    if (baselineOnly) {
+      for (const item of outcomeItems) {
+        const outcome = item.outcome;
+        const status = outcomeStatus(item);
+        const row = outcomeRow(item);
+        const previous = state.outcomes[outcome.record_id] ?? null;
+        state.outcomes[outcome.record_id] = {
+          revision: outcome.revision,
+          status,
+          row,
+          delivery_status: status,
+          delivery_row: row,
+          published_event_id: previous?.published_event_id ?? null,
+        };
+      }
+      state.policy_hash = policyDescriptor.hash;
+      state.updated_at = emitted;
+      await store.writeState(STATE_KEY, state);
+      return {
+        initialized: false,
+        baselined: true,
+        baselined_outcomes: outcomeItems.length,
+        events: [],
+        cursor: await ledger.getCursor(),
+      };
     }
 
     const pending = [];

@@ -561,7 +561,10 @@
               ],
               "properties": {
                 "policy_version": {
-                  "const": "authority-reset-review/1"
+                  "enum": [
+                    "authority-reset-review/1",
+                    "authority-reset-review/2"
+                  ]
                 },
                 "policy_hash": {
                   "type": "string",

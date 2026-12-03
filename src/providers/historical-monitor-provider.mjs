@@ -240,6 +240,7 @@ export class HistoricalMonitorProvider {
     fetchedAt,
     attestation,
     coverageContractHash,
+    protectedEndMs = null,
   }) {
     const closeLagMs = attestation.day_close_lag_hours * 3_600_000;
     const stabilityMs = attestation.minimum_stability_hours * 3_600_000;
@@ -258,8 +259,15 @@ export class HistoricalMonitorProvider {
     candidateState.schema_version = "historical-coverage-candidates/1";
     candidateState.days ??= {};
     const coveredDates = new Set(parsed.coverageDates);
+    const isProtectedDay = (date) => {
+      if (!Number.isFinite(protectedEndMs)) return false;
+      const dayEndMs = Date.parse(`${date}T00:00:00.000Z`) + DAY_MS;
+      return Number.isFinite(dayEndMs) && dayEndMs <= protectedEndMs;
+    };
     for (const date of Object.keys(candidateState.days)) {
-      if (!coveredDates.has(date)) delete candidateState.days[date];
+      if (!coveredDates.has(date) || isProtectedDay(date)) {
+        delete candidateState.days[date];
+      }
     }
     const ledgersByDate = new Map(parsed.coverageDates.map((date) => {
       const dayItems = verifiedItems
@@ -291,6 +299,9 @@ export class HistoricalMonitorProvider {
       assertion.adequacy === COVERAGE_ADEQUACY.NEGATIVE_LABEL_ELIGIBLE &&
       assertion.revoked !== true
     )) {
+      if (Number.isFinite(protectedEndMs) && Date.parse(previous.end) <= protectedEndMs) {
+        continue;
+      }
       const date = previous.start.slice(0, 10);
       const ledger = ledgersByDate.get(date);
       const stillMatches = !coverageIneligibleDates.has(date) &&
@@ -329,6 +340,10 @@ export class HistoricalMonitorProvider {
     for (const date of parsed.coverageDates) {
       const start = `${date}T00:00:00.000Z`;
       const end = new Date(Date.parse(start) + DAY_MS).toISOString();
+      if (Number.isFinite(protectedEndMs) && Date.parse(end) <= protectedEndMs) {
+        delete candidateState.days[date];
+        continue;
+      }
       if (Date.parse(end) + candidateLeadMs > fetchedAt.getTime()) continue;
       const { ledger: dayLedger, hash: dayLedgerHash } =
         ledgersByDate.get(date);
@@ -504,6 +519,7 @@ export class HistoricalMonitorProvider {
   async invalidateIncompatibleAuthorityCoverage(store, {
     coverageContractHash,
     assertedAt,
+    protectedEndMs = null,
   }) {
     const mode = "authoritative_daily_tibo_ledger";
     const assertions = await coverageAssertions(store, [this.providerName]);
@@ -513,6 +529,9 @@ export class HistoricalMonitorProvider {
       entry.adequacy === COVERAGE_ADEQUACY.NEGATIVE_LABEL_ELIGIBLE &&
       entry.revoked !== true
     )) {
+      if (Number.isFinite(protectedEndMs) && Date.parse(assertion.end) <= protectedEndMs) {
+        continue;
+      }
       const evidence = assertion.evidence_refs?.find((entry) =>
         entry.kind === "independent_completeness_attestation"
       );
@@ -548,9 +567,11 @@ export class HistoricalMonitorProvider {
     );
     let candidatesChanged = false;
     for (const [date, candidate] of Object.entries(candidateState.days ?? {})) {
+      const dayEndMs = Date.parse(`${date}T00:00:00.000Z`) + DAY_MS;
       if (
         coverageContractHash === null ||
-        candidate.coverage_contract_hash !== coverageContractHash
+        candidate.coverage_contract_hash !== coverageContractHash ||
+        (Number.isFinite(protectedEndMs) && Number.isFinite(dayEndMs) && dayEndMs <= protectedEndMs)
       ) {
         delete candidateState.days[date];
         candidatesChanged = true;
@@ -720,11 +741,26 @@ export class HistoricalMonitorProvider {
               .filter(Boolean),
           })
         : null;
+    const referenceCoverageAuthorized = Boolean(
+      referenceOnly &&
+      Array.isArray(this.evidencePolicy?.coverage_providers) &&
+      this.evidencePolicy.coverage_providers.includes(this.providerName) &&
+      this.config.verify_x_oembed !== false &&
+      requestedAdequacy === COVERAGE_ADEQUACY.NEGATIVE_LABEL_ELIGIBLE &&
+      completenessAttestation &&
+      coverageContractHash !== null,
+    );
+    const protectedEndMs = referenceCoverageAuthorized
+      ? Date.parse(this.evidencePolicy.effective_at)
+      : null;
     const invalidatedCoverageAssertions =
-      referenceOnly ? 0 : await this.invalidateIncompatibleAuthorityCoverage(store, {
-        coverageContractHash,
-        assertedAt: startedAt,
-      });
+      referenceOnly && !referenceCoverageAuthorized
+        ? 0
+        : await this.invalidateIncompatibleAuthorityCoverage(store, {
+            coverageContractHash,
+            assertedAt: startedAt,
+            protectedEndMs,
+          });
     const refreshMs = (this.config.refresh_interval_hours ?? 24) * 3_600_000;
     // A failed fetch also consumes the interval; do not retry a broken archive
     // on every forecast run or mistake a deferred attempt for source recovery.
@@ -745,11 +781,14 @@ export class HistoricalMonitorProvider {
     const currentContractAlreadyObserved =
       Object.hasOwn(previousState, "coverage_contract_hash") &&
       previousState.coverage_contract_hash === coverageContractHash;
-    const pendingCoverageWaiting = referenceOnly ? null : await this.coverageWaiting(
-      store,
-      completenessAttestation,
-      startedAt,
-    );
+    const pendingCoverageWaiting =
+      referenceOnly && !referenceCoverageAuthorized
+        ? null
+        : await this.coverageWaiting(
+            store,
+            completenessAttestation,
+            startedAt,
+          );
     const coverageRecheckDue = Boolean(
       pendingCoverageWaiting &&
       Date.parse(pendingCoverageWaiting.earliest_recheck_at) <=
@@ -806,7 +845,9 @@ export class HistoricalMonitorProvider {
       const coverageGridHash = hashLabel(coverageGrid);
       const snapshotPayload = {
         source_url: this.config.base_url,
-        ...(referenceOnly ? {} : { fetched_at: fetchedAt.toISOString() }),
+        ...(!referenceOnly || referenceCoverageAuthorized
+          ? { fetched_at: fetchedAt.toISOString() }
+          : {}),
         format: this.config.format,
         html_sha256: htmlHash,
         coverage_grid_sha256: coverageGridHash,
@@ -821,7 +862,7 @@ export class HistoricalMonitorProvider {
         htmlHash,
         snapshotPayload,
       );
-      if (referenceOnly) {
+      if (referenceOnly && !referenceCoverageAuthorized) {
         // Keep the reference snapshot for inspection. Existing canonical evidence
         // and coverage remain intact; this source cannot create or revise labels.
         const delaySeconds = Math.max(0, Math.round((fetchedAt - startedAt) / 1000));
@@ -848,6 +889,89 @@ export class HistoricalMonitorProvider {
         return {
           collected: 0, verified_items: verified.length, reference_only: true,
           coverage_waiting: null, archive_snapshot_ref: archiveSnapshotRef,
+          health: { ok: true, delay_seconds: delaySeconds },
+        };
+      }
+      if (referenceCoverageAuthorized) {
+        // Authorized post-cutover daily ledger coverage only: writes zero
+        // raw_observation records and keeps pre-cutover coverage immutable.
+        const runCoverageAssertions = await this.authoritativeDailyCoverage(store, {
+          parsed,
+          verifiedItems: baseItems,
+          archiveSnapshotRef,
+          htmlHash,
+          coverageGridHash,
+          fetchedAt,
+          attestation: completenessAttestation,
+          coverageContractHash,
+          protectedEndMs,
+        });
+        const coverageAssertion = runCoverageAssertions.at(-1) ?? null;
+        const effectiveCoverageStart = runCoverageAssertions[0]?.start ?? null;
+        const effectiveCoverageEnd = coverageAssertion?.end ?? null;
+        const coverageWaiting = await this.coverageWaiting(
+          store,
+          completenessAttestation,
+          fetchedAt,
+        );
+        const delaySeconds = Math.max(0, Math.round((fetchedAt - startedAt) / 1000));
+        await store.writeState("historical-monitor-provider", {
+          ...previousState,
+          provider: this.providerName,
+          source_url: this.config.base_url,
+          parser: this.config.format,
+          reference_only: true,
+          coverage_authorized: true,
+          evidence_policy: this.evidencePolicy,
+          reference_snapshot_ref: archiveSnapshotRef,
+          archive_snapshot_ref: archiveSnapshotRef,
+          archive_html_sha256: htmlHash,
+          archive_coverage_grid_sha256: coverageGridHash,
+          verified_items: verified.length,
+          verified_archive_items: baseItems.length,
+          discovered_linked_items: 0,
+          linked_item_errors: linkedErrors,
+          coverage_start: effectiveCoverageStart,
+          coverage_end: effectiveCoverageEnd,
+          coverage_mode: coverageAssertion?.mode ?? null,
+          coverage_adequacy: coverageAssertion?.adequacy ?? null,
+          coverage_assertion_id: coverageAssertion?.assertion_id ?? null,
+          coverage_assertion_revision: coverageAssertion?.revision ?? null,
+          coverage_assertion_count: runCoverageAssertions.length,
+          coverage_contract_hash: coverageContractHash,
+          coverage_waiting: coverageWaiting,
+          timestamp_mismatches: parsed.timestampMismatches,
+          observed_entries: parsed.observedEntries,
+          coverage_ineligible_dates: parsed.coverageIneligibleDates,
+          last_warning: parsed.coverageIneligibleDates.length > 0
+            ? `${parsed.timestampMismatches.length} archive timestamp mismatch(es) and ` +
+              `${parsed.observedEntries.length} observed archive entr(ies) excluded from negative coverage`
+            : null,
+          last_success_at: fetchedAt.toISOString(),
+          last_error: null,
+          last_health: {
+            ok: true,
+            delay_seconds: delaySeconds,
+            error: null,
+            observed_at: fetchedAt.toISOString(),
+          },
+        });
+        return {
+          collected: 0,
+          verified_items: verified.length,
+          verified_archive_items: baseItems.length,
+          reference_only: true,
+          coverage_authorized: true,
+          coverage: { start: effectiveCoverageStart, end: effectiveCoverageEnd },
+          coverage_assertion: coverageAssertion,
+          coverage_assertions: runCoverageAssertions,
+          coverage_pending: runCoverageAssertions.length === 0,
+          coverage_waiting: coverageWaiting,
+          timestamp_mismatches: parsed.timestampMismatches,
+          observed_entries: parsed.observedEntries,
+          coverage_ineligible_dates: parsed.coverageIneligibleDates,
+          invalidated_coverage_assertions: invalidatedCoverageAssertions,
+          archive_snapshot_ref: archiveSnapshotRef,
           health: { ok: true, delay_seconds: delaySeconds },
         };
       }

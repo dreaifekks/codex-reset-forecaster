@@ -1,13 +1,13 @@
 {
-  "config_version": "provider-config/0.3.8",
+  "config_version": "provider-config/0.3.9",
   "taxonomy_version": "reset-taxonomy/0.3.1",
   "feature_schema_version": "reset-features/0.3.1",
   "deduplication_version": "reset-dedup/0.2.3",
   "timezone_database_version": "utc",
   "extractor": {
     "model": "deterministic-rules",
-    "model_version": "0.3.4",
-    "prompt_version": "reset-extract/rules-0.3.4",
+    "model_version": "0.3.5",
+    "prompt_version": "reset-extract/rules-0.3.5",
     "topic_relevance_policy_version": "reset-topic-relevance/6",
     "authority_reply_identity_ids": [],
     "semantic_assistance": {
@@ -27,12 +27,13 @@
       "maximum_observation_age_hours": 6
     },
     "reset_review": {
-      "policy_version": "authority-reset-review/1",
+      "policy_version": "authority-reset-review/2",
       "enabled": false,
-      "window_hours": 24,
+      "window_hours": 36,
       "background_days": 30,
       "lookback_days": 14,
       "refresh_interval_hours": 6,
+      "transient_retry_minutes": 10,
       "maximum_posts": 24,
       "maximum_reviews_per_run": 4,
       "minimum_confidence": 0.85

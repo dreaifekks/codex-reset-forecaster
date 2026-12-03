@@ -141,13 +141,18 @@ follows from that fit. The `validated` status still requires at least 1,008
 evaluated hourly windows, 20 eligible events, and a compatible challenger that
 passes the fixed-policy walk-forward and calibration gates.
 
-The current checked-in configuration contract is `provider-config/0.3.8`, with
-`reset-taxonomy/0.3.1`, `reset-features/0.3.1`, `reset-dedup/0.2.3`, and extractor
-rules `0.3.4` (`reset-extract/rules-0.3.4`). The historical-monitor adapter is
-producer version `0.4.0`, which reads `observed-*` archive cards as asserted
-observation times; it changes no observation material, day ledger, or coverage
-contract hash, so existing records and attestations are not revised. The model
-contract also binds the `winsorized-zscore/1` transform:
+The current checked-in configuration contract is `provider-config/0.3.9`, with
+`reset-taxonomy/0.3.1`, `reset-features/0.3.1`, `reset-dedup/0.2.3`, extractor
+rules `0.3.5` (`reset-extract/rules-0.3.5`), and semantic reset review policy
+`authority-reset-review/2` (`window_hours: 36`, `transient_retry_minutes: 10`).
+The historical-monitor adapter is producer version `0.4.0`, which reads
+`observed-*` archive cards as asserted observation times; under
+`live_evidence_policy.coverage_providers: ["historical_monitor"]`, it writes zero
+post-cutover `raw_observation` records and leaves pre-cutover coverage assertions
+(`end <= effective_at`) immutable while continuing to evaluate and stabilize
+post-cutover UTC days (`end > effective_at`) via X oEmbed plus the 36-hour lag
+and six-hour two-fetch stability gate. The model contract also binds the
+`winsorized-zscore/1` transform:
 standardized feature values are clipped to `[-3, 3]` during fitting and live
 inference. Coefficient priors use raw-feature logit units and are converted into
 the standardized training coordinates recorded in each artifact.

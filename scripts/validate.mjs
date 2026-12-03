@@ -239,8 +239,10 @@ if (
   !providerSchema.$defs?.xOutcomeExhaustivenessAttestation ||
   !providerSchema.$defs?.historicalDailyLedgerAttestation ||
   !providerSchema.$defs?.outcomeDefinition ||
+  !providerSchema.$defs?.liveEvidencePolicy ||
   !providerSchema.$defs?.extractorPolicy ||
   !providerSchema.$defs?.semanticAssistancePolicy ||
+  !providerSchema.$defs?.resetReviewPolicy ||
   !providerSchema.$defs?.impactTrackingPolicy ||
   !providerSchema.$defs?.authorityTimingPolicy
 ) {
@@ -298,18 +300,22 @@ if (
 const defaultConfig = readJson(path.join(root, "config", "default.json"));
 const defaultExtractor = extractorContract(defaultConfig);
 if (
-  defaultConfig.config_version !== "provider-config/0.3.8" ||
+  defaultConfig.config_version !== "provider-config/0.3.9" ||
   defaultConfig.taxonomy_version !== "reset-taxonomy/0.3.1" ||
   defaultConfig.feature_schema_version !== "reset-features/0.3.1" ||
   defaultConfig.deduplication_version !== "reset-dedup/0.2.3" ||
-  defaultExtractor.model_version !== "0.3.4" ||
-  defaultExtractor.prompt_version !== "reset-extract/rules-0.3.4" ||
+  defaultExtractor.model_version !== "0.3.5" ||
+  defaultExtractor.prompt_version !== "reset-extract/rules-0.3.5" ||
   defaultExtractor.topic_relevance_policy_version !== "reset-topic-relevance/6" ||
   !Array.isArray(defaultConfig.extractor?.authority_reply_identity_ids) ||
   defaultConfig.extractor.authority_reply_identity_ids.length !== 0 ||
   defaultConfig.extractor?.semantic_assistance?.policy_version !==
     "semantic-timing-assistance/1" ||
   defaultConfig.extractor.semantic_assistance.enabled !== false ||
+  defaultConfig.extractor?.reset_review?.policy_version !==
+    "authority-reset-review/2" ||
+  defaultConfig.extractor.reset_review.window_hours !== 36 ||
+  defaultConfig.extractor.reset_review.transient_retry_minutes !== 10 ||
   defaultConfig.model?.standardized_feature_clip !== 3 ||
   defaultConfig.model?.authority_timing?.version !==
     "authority-timing-first-event-mixture/2" ||

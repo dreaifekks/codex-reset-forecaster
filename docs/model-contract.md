@@ -207,15 +207,20 @@ parent cannot supply authority, phase, timing, or outcome semantics. Indirect,
 uncertain, negative, mixed-phase, personal-scope, and unresolved-parent cases fail
 closed.
 
-`authority-reset-review/1` additionally supports source-verified completion
-statements whose scope is supplied by native context and authoritative product
-background. The authority wrapper must itself assert completion. The AI proposes
-verbatim evidence citations; deterministic source, phase, scope, identity and
-knowledge-time checks must pass before the existing outcome adjudicator confirms
-an event. Copies and quoted chains are not independent votes. Unresolved reviews
-censor negatives across training, walk-forward, issued evaluation and settlement;
-review confidence never enters the reset probability. Both review policy and
-semantic model configuration are bound into the extractor/model contract.
+`authority-reset-review/2` additionally supports source-verified completion
+statements whose scope is supplied by multi-hop native quote/reply context (up to
+four hops), a prior within-window non-banked authority reset announcement (and
+its quoted parent), and authoritative product background. The authority wrapper
+must itself assert completion in a non-conditional, non-negated clause (a later
+sentence teasing another future reset does not negate today's completed clause,
+nor does a later single-tier bug report). The AI proposes verbatim evidence
+citations; deterministic source, clause-level completion, scope, banked-parent,
+identity, and knowledge-time checks must pass before the existing outcome
+adjudicator confirms an event. Copies and quoted chains are not independent votes.
+Unresolved reviews censor negatives across training, walk-forward, issued
+evaluation and settlement; review confidence never enters the reset probability.
+Both review policy and semantic model configuration are bound into the
+extractor/model contract.
 
 These values and the within-window allocation basis are deliberately recorded as
 `versioned_prior_non_exhaustive_statement_history`, not learned reliability.

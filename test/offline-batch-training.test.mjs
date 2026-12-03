@@ -264,3 +264,152 @@ test("reprocessCanonical dry-run never mutates canonical/ and --apply runs idemp
   assert.equal(applied.applied, true);
   assert.equal(applied.revisions_appended.normalized_signal, 0);
 });
+
+test("reprocessCanonical --apply --baseline-notifications drains fullHistory (>14d, >4 cap) with zero emitted notifications even for <24h outcomes", async (t) => {
+  const { rawObservationFromItem } = await import("../src/providers/raw.mjs");
+  const { recordRef } = await import("../src/core/records.mjs");
+  const { createPublicationLedger } = await import("../src/notifications/ledger.mjs");
+  const { createPublicationProjector } = await import("../src/notifications/projector.mjs");
+  const { createForecastInputStream } = await import("../src/notifications/forecast-input.mjs");
+  const { processRecords } = await import("../src/pipeline/run.mjs");
+
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "reset-reprocess-baseline-"));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const config = await loadConfig({
+    configPath: "config/tibo-authority-live.json",
+    overrides: {
+      runtime: {
+        data_dir: directory,
+        publication: { enabled: true },
+      },
+      extractor: {
+        semantic_assistance: { enabled: true, token_file: "/unused-test-token" },
+      },
+    },
+  });
+  const store = await new SqliteStore(directory).init();
+  t.after(() => store.close());
+
+  const makeObs = (id, content, at, relations = []) => rawObservationFromItem({
+    provider_item_id: id,
+    canonical_url: `https://x.com/thsottiaux/status/${id}`,
+    published_at: at,
+    author: { identity_id: "person_tibo_sottiaux", provider_author_id: "thsottiaux", display_handle: "@thsottiaux" },
+    content: { text: content, media_type: "text/plain", language: "en" },
+    native_relations: relations,
+  }, {
+    providerName: "rsshub_x_timeline",
+    providerVersion: "test",
+    config: config.providers.rsshub_x_timeline,
+    firstSeenAt: at,
+    fetchedAt: at,
+  });
+
+  // Seed an initial pre-existing publication-projection state (simulating live production)
+  await store.writeState("publication-projection", {
+    schema_version: "publication-projection-state/1",
+    initialized_at: "2026-09-10T00:00:00.000Z",
+    updated_at: "2026-11-30T00:00:00.000Z",
+    policy_hash: "sha256:" + "0".repeat(64),
+    outcomes: {},
+    seen_authority_signal_refs: [],
+    seen_authority_fingerprints: [],
+    active_authority_signal_ref: null,
+    probability_watch: null,
+    last_prediction_ref: null,
+  });
+
+  // 6 reset completion anchors spanning 60 days down to 1 hour before now (exceeds lookback_days=14 AND maximum_reviews_per_run=4)
+  const reprocessNow = new Date("2026-12-03T09:00:00.000Z");
+  const bg = makeObs("2120000000000000000", "Global Codex and ChatGPT Work resets for all paid accounts.", "2026-10-01T00:00:00.000Z");
+  const bgRecent = makeObs("2120000000000000099", "Global Codex and ChatGPT Work resets for all paid accounts continue.", "2026-11-20T00:00:00.000Z");
+  const dates = [
+    "2026-10-05T06:00:00.000Z", // 59d ago (>14d lookback)
+    "2026-10-20T06:00:00.000Z", // 44d ago (>14d lookback)
+    "2026-11-22T06:00:00.000Z", // 11d ago
+    "2026-11-26T06:00:00.000Z", // 7d ago
+    "2026-12-01T06:00:00.000Z", // 2d ago
+    "2026-12-03T08:00:00.000Z", // 1h ago (<24h deliverable window!)
+  ];
+  const pairs = dates.map((at, idx) => {
+    const planAt = new Date(Date.parse(at) - 4 * 3_600_000).toISOString();
+    const plan = makeObs(`21200000000000001${idx}0`, `Global reset #${idx + 1} landing soon.`, planAt);
+    const anchor = makeObs(`21200000000000001${idx}1`, "Reset all propagated.", at, [
+      { type: "quotes", provider_item_id: plan.data.provider_item_id, url: plan.data.canonical_url },
+    ]);
+    return { plan, anchor, bgObs: idx < 2 ? bg : bgRecent };
+  });
+  await store.appendMany([bg, bgRecent, ...pairs.flatMap(({ plan, anchor }) => [plan, anchor])]);
+
+  const makeAssessor = () => ({
+    requestContent: async (bundle) => {
+      const pair = pairs.find(({ anchor }) => anchor.record_id === bundle.anchor_ref.record_id);
+      return JSON.stringify({
+        decision: "confirmed",
+        subject: "Global reset",
+        confidence: 0.95,
+        reason: "确认完成。",
+        citations: [
+          { observation_ref: recordRef(pair.anchor), quote: "Reset all propagated.", purpose: "completion" },
+          { observation_ref: recordRef(pair.plan), quote: pair.plan.data.content.text, purpose: "scope" },
+          { observation_ref: recordRef(pair.bgObs), quote: pair.bgObs.data.content.text, purpose: "product" },
+        ],
+      });
+    },
+  });
+
+  // Dry-run rejects baselineNotifications without apply
+  await assert.rejects(
+    reprocessCanonical(store, config, { apply: false, baselineNotifications: true, now: reprocessNow }),
+    /requires apply=true/,
+  );
+
+  // First verify online processRecords respects lookback_days=14 & maximum_reviews_per_run=4 (reviews only 4 recent, skips 2 older >14d)
+  const dryShadow = await reprocessCanonical(store, config, {
+    apply: false,
+    fullHistory: false,
+    now: reprocessNow,
+    resetReviewAssessor: makeAssessor(),
+    resetReviewClock: () => reprocessNow.toISOString(),
+  });
+  assert.equal(dryShadow.processing_summary.reset_review.reviewed, 4);
+
+  // Now run fullHistory apply + baselineNotifications: drains ALL 6 and emits 0 notifications!
+  const applied = await reprocessCanonical(store, config, {
+    apply: true,
+    fullHistory: true,
+    baselineNotifications: true,
+    now: reprocessNow,
+    resetReviewAssessor: makeAssessor(),
+    resetReviewClock: () => reprocessNow.toISOString(),
+  });
+  assert.equal(applied.applied, true);
+  assert.equal(applied.full_history, true);
+  assert.equal(applied.processing_summary.reset_review.reviewed, 6);
+  assert.equal(applied.processing_summary.reset_review.confirmed, 6);
+  assert.equal(applied.revisions_appended.reset_outcome, 6);
+  assert.equal(applied.notification_baseline.baselined, true);
+  assert.equal(applied.notification_baseline.notifications_emitted, 0);
+  assert.equal(applied.notification_baseline.baselined_outcomes, 6);
+  assert.ok(applied.notification_baseline.outcome_revision_gate_token);
+
+  const ledger = createPublicationLedger(store);
+  assert.equal((await ledger.all()).length, 0, "no publication events may be appended during baseline reprocess");
+  const projState = await store.readState("publication-projection");
+  assert.equal(Object.keys(projState.outcomes).length, 6);
+  const inputStream = createForecastInputStream(store, { clock: () => reprocessNow });
+  const tail = await inputStream.tail();
+  assert.equal(
+    tail.outcome_revision_gate.revision_token,
+    applied.notification_baseline.outcome_revision_gate_token,
+  );
+
+  // Subsequent normal projector tick 5 minutes later must ALSO emit 0 events for the <24h baselined outcome
+  const normalProjector = createPublicationProjector({ store, config, ledger });
+  const nextTick = await normalProjector.project({
+    snapshot: null,
+    emittedAt: new Date("2026-12-03T09:05:00.000Z"),
+  });
+  assert.equal(nextTick.events.length, 0);
+  assert.equal((await ledger.all()).length, 0);
+});

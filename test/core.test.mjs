@@ -70,15 +70,18 @@ test("demo seed and demo server share one explicit model contract", async () => 
   assert.equal(modelContractHash(seed), modelContractHash(server));
   assert.notEqual(modelContractHash(seed), modelContractHash(live));
   assert.deepEqual(live.model.outcome_coverage_providers, ["x"]);
-  assert.equal(live.config_version, "provider-config/0.3.8");
+  assert.equal(live.config_version, "provider-config/0.3.9");
   assert.equal(live.taxonomy_version, "reset-taxonomy/0.3.1");
   assert.equal(live.feature_schema_version, "reset-features/0.3.1");
   assert.equal(live.deduplication_version, "reset-dedup/0.2.3");
-  assert.equal(live.extractor.model_version, "0.3.4");
+  assert.equal(live.extractor.model_version, "0.3.5");
   assert.equal(
     live.extractor.prompt_version,
-    "reset-extract/rules-0.3.4",
+    "reset-extract/rules-0.3.5",
   );
+  assert.equal(live.extractor.reset_review.policy_version, "authority-reset-review/2");
+  assert.equal(live.extractor.reset_review.window_hours, 36);
+  assert.equal(live.extractor.reset_review.transient_retry_minutes, 10);
   assert.equal(
     live.model.coefficient_priors.renewal_periodic_kernel ?? 0,
     0,
@@ -1022,6 +1025,54 @@ test("collector scheduler schedules on ten-minute boundaries and wakes early for
   assert.equal(scheduler.nextRunAt, "2026-07-22T18:35:05.000Z");
 });
 
+test("collector scheduler wakes early for outcome_coverage_providers even when not in required_source_providers", async (t) => {
+  const store = await temporaryStore(t);
+  const scheduler = startScheduler({
+    store,
+    config: {
+      model: { outcome_coverage_providers: ["historical_monitor"] },
+      runtime: {
+        required_source_providers: ["rsshub_x_timeline"],
+        run_on_start: false,
+        scheduler_delay_seconds: 5,
+        scheduler_interval_minutes: 10,
+      },
+    },
+    now: () => new Date("2026-07-22T18:31:00.000Z"),
+    logger: { info() {}, error() {} },
+    heartbeatIntervalMs: 0,
+    run: async () => ({
+      status: "completed",
+      coverage_waiting: null,
+      forecast: null,
+      collection: {
+        historical_monitor: {
+          ok: true,
+          required: false,
+          provider: "historical_monitor",
+          coverage_waiting: {
+            schema_version: "coverage-waiting/1",
+            status: "observing",
+            reason_code: "coverage_stability_observation_pending",
+            provider_id: "historical_monitor",
+            candidate_count: 10,
+            earliest_first_observed_at: "2026-07-22T12:34:00.000Z",
+            earliest_recheck_at: "2026-07-22T18:34:00.000Z",
+            observed_at: "2026-07-22T18:31:00.000Z",
+          },
+        },
+      },
+    }),
+  });
+  t.after(async () => {
+    scheduler.stop();
+    await scheduler.waitForIdle();
+  });
+
+  await scheduler.runNow();
+  assert.equal(scheduler.nextRunAt, "2026-07-22T18:34:05.000Z");
+});
+
 test("as-of selection cannot leak a later correction into an old cutoff", () => {
   const records = [
     { record_id: "sig_1", revision: 1, created_at: "2026-01-01T01:00:00Z", data: { available_at: "2026-01-01T01:00:00Z" } },
@@ -1244,6 +1295,22 @@ test("RSSHub provider identity and capabilities cannot be reconfigured", async (
   await assert.rejects(loadConfig({ overrides: {
     live_evidence_policy: { version: "primary-full-text/1", primary_providers: ["rsshub_x_timeline"], effective_at: "yesterday" },
   } }), /live_evidence_policy/);
+  await assert.rejects(loadConfig({ overrides: {
+    live_evidence_policy: {
+      version: "primary-full-text/1",
+      primary_providers: ["rsshub_x_timeline"],
+      coverage_providers: ["rsshub_x_timeline"],
+      effective_at: "2026-09-16T03:35:00.000Z",
+    },
+  } }), /live_evidence_policy\.coverage_providers/);
+  await assert.rejects(loadConfig({ overrides: {
+    live_evidence_policy: {
+      version: "primary-full-text/1",
+      primary_providers: ["rsshub_x_timeline"],
+      coverage_providers: [],
+      effective_at: "2026-09-16T03:35:00.000Z",
+    },
+  } }), /live_evidence_policy\.coverage_providers/);
   await assert.rejects(
     loadConfig({ overrides: {
       providers: {

@@ -503,20 +503,36 @@ must be fitted before serving.
 
 ## Multi-source reset review
 
-The Tibo-authority profile enables `extractor.reset_review` using the existing
-protected semantic-assistance token. The configured gateway model is
-`deepseek-flash`, with thinking disabled for bounded structured extraction.
-After deterministic normalization, the pipeline reviews previously unrecognized
-completion statements from the last 14 days. Each evidence bundle includes a
-24-hour window on each side plus up to 30 days of older authoritative product
-background, deduplicated by exact status ID. Native quote/reply context is retained;
-missing context, ambiguous scope, contradictory evidence or API failures stay pending.
-At most four statements are reviewed per run. Unchanged successful responses are
-cached; changed evidence and failures are rechecked no more often than every six
-hours. Raw citations are validated again when outcomes are consumed. The website
-marks unresolved statements as “重置待确认” / “Reset awaiting confirmation”.
+The Tibo-authority profile enables `extractor.reset_review`
+(`authority-reset-review/2`) using the existing protected semantic-assistance
+token. The configured gateway model is `deepseek-flash`, with thinking disabled
+for bounded structured extraction. After deterministic normalization, online
+collector ticks review previously unrecognized completion statements from the
+last 14 days (at most four per run). Each evidence bundle includes a 36-hour
+window on each side (plus up to 3-hop quoted/reply ancestors of within-window
+authority reset posts) and up to 30 days of older authoritative Codex product
+background, deduplicated by exact status ID. Multi-hop native quote/reply chains
+(up to 4 hops) and prior within-window non-banked authority reset announcements
+are retained; banked/narrow resets, missing native context, ambiguous scope,
+contradictory evidence, or API failures stay pending. Unchanged successful
+responses are cached; transient API failures (no valid JSON response, excluding
+budget exhaustion and incomplete evidence windows) retry after
+`transient_retry_minutes` (10 minutes), while changed-evidence semantic rechecks
+and incomplete-window retries wait `refresh_interval_hours` (6 hours). Raw
+citations are validated again when outcomes are consumed. The website marks
+unresolved statements as “重置待确认” / “Reset awaiting confirmation”.
 This review is enabled only for the authority-completion operational target; it
 cannot turn announcements into independently observed physical resets.
+
+For offline full-history data repair after a rule or review-policy upgrade, run
+`node src/cli.mjs batch reprocess --apply --baseline-notifications` (with the
+collector stopped). Offline `batch reprocess` enables `fullHistory` by default
+(ignoring `lookback_days` and draining all pending review candidates without the
+per-run cap of 4). Passing `--baseline-notifications` with `--apply` silently
+updates `state/publication-projection.json` outcome baselines and the
+`forecast-inputs` outcome revision gate without emitting any events to
+`published/publication-events.jsonl`, even for recovered outcomes within the
+last 24 hours.
 
 ## Scheduled website service
 
@@ -618,14 +634,23 @@ continues to identify stored training-coverage evidence; it is not an online
 dependency list. Profiles without an explicit required-source list retain the
 legacy freshness checks.
 
-`live_evidence_policy` (`primary-full-text/1`) records the UTC cutover and primary
-provider IDs. From the cutover, only RSS full-text observations and RSS-sourced
-context may drive new automatic judgments in the live profile. The eligibility
-clock is the latest of creation, first-seen and fetch time, never a backfilled
-publication date. Already verified historical evidence/outcomes remain usable.
-Reference archives retain inspectable snapshots and health diagnostics but cannot
-create or revise outcomes or training coverage. Missing future coverage remains
-pending/censored; a finite RSS feed never supplies automatic negative labels.
+`live_evidence_policy` (`primary-full-text/1`) records the UTC cutover, primary
+provider IDs, and optional `coverage_providers`. From the cutover, only RSS
+full-text observations and RSS-sourced context may drive new automatic judgments
+in the live profile. The eligibility clock is the latest of creation, first-seen
+and fetch time, never a backfilled publication date. Already verified historical
+evidence/outcomes remain usable. Reference archives retain inspectable snapshots
+and health diagnostics and write zero post-cutover `raw_observation` records.
+Without explicit `coverage_providers` authorization, a reference archive cannot
+revise training coverage. When `coverage_providers` explicitly authorizes
+`historical_monitor` (as in `config/tibo-authority-live.json`) and X oEmbed
+verification plus a valid daily completeness attestation are active, it keeps
+pre-cutover coverage (`end <= effective_at`) immutable and continues promoting
+post-cutover UTC days (`end > effective_at`) through the 36-hour day-close lag,
+6-hour two-fetch stability gate, and `observed-*`/clock-drift exclusions while
+still writing zero `raw_observation` records. Missing or ineligible coverage
+remains pending/censored; a finite RSS feed never supplies automatic negative
+labels.
 
 `/api/health` reports every configured provider separately, including its role,
 last success, latest unresolved error, age threshold, and effective stale state.

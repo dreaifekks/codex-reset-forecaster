@@ -11,11 +11,17 @@ function compareSignalRank(left, right) {
   if (leftRef.revision !== rightRef.revision) return leftRef.revision - rightRef.revision;
   const created = left.created_at.localeCompare(right.created_at);
   if (created !== 0) return created;
-  if (left.revision !== right.revision) return left.revision - right.revision;
+  if (left.record_id === right.record_id && left.revision !== right.revision) {
+    return left.revision - right.revision;
+  }
   const model = compareVersion(left.data.extraction.model_version, right.data.extraction.model_version);
   if (model !== 0) return model;
   const prompt = compareVersion(left.data.extraction.prompt_version, right.data.extraction.prompt_version);
   if (prompt !== 0) return prompt;
+  const reviewRank = Number(Boolean(left.data.extraction.reset_review)) -
+    Number(Boolean(right.data.extraction.reset_review));
+  if (reviewRank !== 0) return reviewRank;
+  if (left.revision !== right.revision) return left.revision - right.revision;
   return String(left.record_id).localeCompare(String(right.record_id));
 }
 

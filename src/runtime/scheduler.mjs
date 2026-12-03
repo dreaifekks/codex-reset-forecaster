@@ -228,9 +228,15 @@ export function startScheduler({
             now: finishedAt,
           })
         : null;
+      const outcomeCoverageProviders = new Set(
+        config.model?.outcome_coverage_providers ?? [],
+      );
       const pendingCoverageRecheck = aggregateCoverageWaiting(
         Object.values(result.collection ?? {})
-          .filter((entry) => entry?.required === true)
+          .filter((entry) =>
+            entry?.required === true ||
+            (entry?.provider && outcomeCoverageProviders.has(entry.provider))
+          )
           .map((entry) => entry.coverage_waiting),
         { now: finishedAt },
       );

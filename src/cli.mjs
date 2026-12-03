@@ -65,8 +65,8 @@ Commands:
   batch optimize [--publish] [--force] [--force-provisional] [--keep-artifacts DIR] [--now ISO]
       Run export-dataset -> Node CPU train -> optional publish-model in one command.
 
-  batch reprocess [--apply] [--now ISO]
-      Re-run canonical extraction/adjudication rules (read-only dry-run by default).
+  batch reprocess [--apply] [--baseline-notifications] [--no-full-history] [--now ISO]
+      Re-run canonical extraction/adjudication rules (read-only dry-run by default; full-history reset review enabled).
 
   batch s3-push-dataset [--now ISO] [--min-training-days N]
       Export training-bundle/1 (read-only) and upload <prefix>datasets/latest.tar.gz.
@@ -350,8 +350,15 @@ try {
         }
       }
     } else if (subcommand === "reprocess") {
+      const apply = process.argv.includes("--apply");
+      const baselineNotifications = process.argv.includes("--baseline-notifications");
+      if (baselineNotifications && !apply) {
+        throw new TypeError("batch reprocess --baseline-notifications requires --apply");
+      }
       output(await reprocessCanonical(store, config, {
-        apply: process.argv.includes("--apply"),
+        apply,
+        fullHistory: !process.argv.includes("--no-full-history"),
+        baselineNotifications,
         now,
       }));
     } else if (subcommand === "s3-push-dataset") {

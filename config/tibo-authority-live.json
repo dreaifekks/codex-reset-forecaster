@@ -2,7 +2,8 @@
   "live_evidence_policy": {
     "version": "primary-full-text/1",
     "effective_at": "2026-09-16T03:35:00.000Z",
-    "primary_providers": ["rsshub_x_timeline"]
+    "primary_providers": ["rsshub_x_timeline"],
+    "coverage_providers": ["historical_monitor"]
   },
   "extractor": {
     "authority_reply_identity_ids": ["person_tibo_sottiaux"],

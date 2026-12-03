@@ -77,7 +77,11 @@ been validated.
   snowflake `published_at`; the asserted time stays in the raw payload, never
   becomes an outcome, and its archive day is reconciled against the grid count
   but remains outcome-only. Its display text is the archive's summary, so the
-  post text must come from X oEmbed.
+  post text must come from X oEmbed. Under `live_evidence_policy`, an archive
+  explicitly listed in `coverage_providers` (with X oEmbed verification enabled
+  and a valid daily completeness attestation) may continue asserting post-cutover
+  UTC day coverage (`end > effective_at`) while writing zero post-cutover raw
+  observations and leaving pre-cutover coverage assertions immutable.
 - Text models extract stable claims. A statistical hazard model produces the final
   probability.
 - Search matches are candidates, not signals. A versioned provider-neutral

@@ -976,3 +976,189 @@ test("a newly observed card revokes an already eligible asserted day", async (t)
   assert.equal(revised.revision, before.revision + 1);
   assert.match(revised.rationale, /observed reset time/);
 });
+
+test("live_evidence_policy.coverage_providers unlocks post-cutover daily coverage while keeping zero raw writes, pre-cutover immutability, and observed-* exclusion", async (t) => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "reset-historical-post-cutover-"));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+
+  const POST_CUTOVER_OBSERVED = {
+    entry: "observed-20260714T170000Z",
+    id: "2077185000000000001",
+    at: "2026-07-14T17:00:00.000Z",
+    archiveText: "Observed reset on July 14.",
+    text: "Day 14 update",
+  };
+  const postCutoverHtml = (preText = ITEMS[1].text) => {
+    const coverage = [
+      ["2026-07-09", 1],
+      ["2026-07-10", 1],
+      ["2026-07-11", 0],
+      ["2026-07-12", 0],
+      ["2026-07-13", 0],
+      ["2026-07-14", 1],
+      ["2026-07-15", 0],
+    ].map(([date, count]) => `<button data-date="${date}" data-count="${count}"></button>`).join("");
+    const items = [
+      `
+      <li class="log-item">
+        <span data-datetime="${ITEMS[0].at}"></span>
+        <p class="log-item-text">${ITEMS[0].text.replaceAll("&", "&amp;")}</p>
+        <a href="https://x.com/thsottiaux/status/${ITEMS[0].id}">View</a>
+      </li>`,
+      `
+      <li class="log-item">
+        <span data-datetime="${ITEMS[1].at}"></span>
+        <p class="log-item-text">${preText.replaceAll("&", "&amp;")}</p>
+        <a href="https://x.com/thsottiaux/status/${ITEMS[1].id}">View</a>
+      </li>`,
+      `
+      <li class="log-item" data-tweet-id="${POST_CUTOVER_OBSERVED.entry}">
+        <span data-datetime="${POST_CUTOVER_OBSERVED.at}"></span>
+        <p class="log-item-text">${POST_CUTOVER_OBSERVED.archiveText}</p>
+        <a href="https://x.com/thsottiaux/status/${POST_CUTOVER_OBSERVED.id}">View</a>
+      </li>`,
+    ].join("");
+    return `${coverage}<ol>${items}</ol>`;
+  };
+
+  const clock = {
+    now: new Date("2026-07-12T12:00:00.000Z"),
+    html: archiveHtml(),
+  };
+  const fetchFn = async (input) => {
+    const url = new URL(input);
+    if (url.origin === "https://archive.example") return new Response(clock.html);
+    const id = url.searchParams.get("url").match(/status\/(\d+)/)[1];
+    const item = [...ITEMS, POST_CUTOVER_OBSERVED].find((entry) => entry.id === id);
+    return Response.json(oembed(item));
+  };
+
+  // Phase 1: Pre-cutover collection establishes eligible coverage for 2026-07-09 and 2026-07-10
+  const preConfig = await loadConfig({ overrides: {
+    runtime: { data_dir: directory },
+    outcome_definition: AUTHORITY_OUTCOME_DEFINITION,
+    target: AUTHORITY_TARGET,
+    providers: { historical_monitor: {
+      enabled: true,
+      base_url: "https://archive.example/",
+      x_oembed_url: "https://oembed.example/",
+      verify_x_oembed: true,
+      discover_linked_posts: false,
+      coverage_adequacy: "negative_label_eligible",
+      coverage_completeness_attestation: AUTHORITY_ATTESTATION,
+    } },
+    model: { outcome_coverage_providers: ["historical_monitor"] },
+  } });
+  const store = await new SqliteStore(directory).init();
+  t.after(() => store.close());
+  const preProvider = new HistoricalMonitorProvider({
+    config: preConfig.providers.historical_monitor,
+    target: preConfig.target,
+    outcomeDefinition: preConfig.outcome_definition,
+    fetchFn,
+    now: () => new Date(clock.now),
+  });
+  await preProvider.collect(store, { force: true });
+  clock.now = new Date("2026-07-12T18:00:00.000Z");
+  await preProvider.collect(store, { force: true });
+  const preCutoverAssertions = await coverageAssertions(store, ["historical_monitor"]);
+  assert.deepEqual(
+    preCutoverAssertions.map((a) => `${a.start.slice(0, 10)}@r${a.revision}`),
+    ["2026-07-09@r1", "2026-07-10@r1"],
+  );
+  const preRawCount = (await store.all("raw_observation", { latestOnly: false })).length;
+  assert.equal(preRawCount, 2);
+
+  // Phase 2: Post-cutover with live_evidence_policy.coverage_providers: ["historical_monitor"]
+  const cutoverPolicy = {
+    version: "primary-full-text/1",
+    effective_at: "2026-07-12T03:35:00.000Z",
+    primary_providers: ["rsshub_x_timeline"],
+    coverage_providers: ["historical_monitor"],
+  };
+  const postConfig = await loadConfig({ overrides: {
+    runtime: { data_dir: directory },
+    live_evidence_policy: cutoverPolicy,
+    outcome_definition: AUTHORITY_OUTCOME_DEFINITION,
+    target: AUTHORITY_TARGET,
+    providers: { historical_monitor: {
+      enabled: true,
+      base_url: "https://archive.example/",
+      x_oembed_url: "https://oembed.example/",
+      verify_x_oembed: true,
+      discover_linked_posts: false,
+      refresh_interval_hours: 6,
+      coverage_adequacy: "negative_label_eligible",
+      coverage_completeness_attestation: AUTHORITY_ATTESTATION,
+    } },
+    model: { outcome_coverage_providers: ["historical_monitor"] },
+  } });
+  const postProvider = new HistoricalMonitorProvider({
+    config: postConfig.providers.historical_monitor,
+    target: postConfig.target,
+    outcomeDefinition: postConfig.outcome_definition,
+    evidencePolicy: postConfig.live_evidence_policy,
+    fetchFn,
+    now: () => new Date(clock.now),
+  });
+
+  // Mutate pre-cutover day text in HTML to prove pre-cutover assertions remain immutable
+  clock.html = postCutoverHtml("We have not reset usage limits across Codex.");
+  clock.now = new Date("2026-07-17T06:00:00.000Z");
+  const firstPost = await postProvider.collect(store, { force: true });
+  assert.equal(firstPost.collected, 0, "must write zero post-cutover raw observations");
+  assert.equal(firstPost.reference_only, true);
+  assert.equal(firstPost.coverage_authorized, true);
+  assert.ok(firstPost.coverage_waiting, "must seed post-cutover coverage_waiting for scheduler wakeup");
+  assert.equal(firstPost.coverage_waiting.earliest_recheck_at, "2026-07-17T12:00:00.000Z");
+  assert.equal((await store.all("raw_observation", { latestOnly: false })).length, preRawCount);
+
+  // Second fetch after 6h stability window (without force: coverageRecheckDue triggers fetch!)
+  clock.now = new Date("2026-07-17T12:00:00.000Z");
+  const secondPost = await postProvider.collect(store);
+  assert.equal(secondPost.skipped, undefined);
+  assert.equal(secondPost.collected, 0, "still writes zero raw observations");
+  assert.equal(secondPost.reference_only, true);
+  assert.equal(secondPost.coverage_authorized, true);
+  assert.equal(secondPost.coverage_waiting, null);
+  assert.equal((await store.all("raw_observation", { latestOnly: false })).length, preRawCount);
+
+  const allAssertions = await coverageAssertions(store, ["historical_monitor"]);
+  // Pre-cutover assertions (end <= 2026-07-12T03:35:00Z, i.e. 07-09 and 07-10) must be untouched at revision 1!
+  for (const pre of preCutoverAssertions) {
+    const current = allAssertions.find((a) => a.assertion_id === pre.assertion_id);
+    assert.deepEqual(current, pre, `Pre-cutover assertion ${pre.start} must remain immutable`);
+  }
+  // Post-cutover eligible days: 07-12 (end 07-13 > cutover), 07-13, 07-15; 07-11 (end 07-12T00:00Z <= cutover) skipped; 07-14 (observed-*) excluded!
+  const eligibleDays = allAssertions
+    .filter((a) => a.adequacy === "negative_label_eligible")
+    .map((a) => a.start.slice(0, 10))
+    .sort();
+  assert.deepEqual(eligibleDays, ["2026-07-09", "2026-07-10", "2026-07-12", "2026-07-13", "2026-07-15"]);
+
+  // Every post-cutover assertion must pass full cryptographic evidence re-verification
+  const intervals = await adequateCoverageIntervals(store, ["historical_monitor"], { config: postConfig });
+  assert.deepEqual(intervals, [
+    { start: "2026-07-09T00:00:00.000Z", end: "2026-07-11T00:00:00.000Z" },
+    { start: "2026-07-12T00:00:00.000Z", end: "2026-07-14T00:00:00.000Z" },
+    { start: "2026-07-15T00:00:00.000Z", end: "2026-07-16T00:00:00.000Z" },
+  ]);
+  const state = await store.readState("historical-monitor-provider");
+  assert.equal(state.coverage_start, "2026-07-09T00:00:00.000Z");
+  assert.equal(state.coverage_end, "2026-07-16T00:00:00.000Z");
+  assert.equal(state.coverage_waiting, null);
+
+  // Phase 3: verify_x_oembed: false must NOT unlock post-cutover coverage even if coverage_providers lists historical_monitor
+  const noOembedProvider = new HistoricalMonitorProvider({
+    config: { ...postConfig.providers.historical_monitor, verify_x_oembed: false },
+    target: postConfig.target,
+    outcomeDefinition: postConfig.outcome_definition,
+    evidencePolicy: postConfig.live_evidence_policy,
+    fetchFn: async () => new Response(archiveHtml()),
+    now: () => new Date("2026-07-18T12:00:00.000Z"),
+  });
+  const blocked = await noOembedProvider.collect(store, { force: true });
+  assert.equal(blocked.reference_only, true);
+  assert.equal(blocked.coverage_authorized, undefined);
+  assert.equal(blocked.collected, 0);
+});

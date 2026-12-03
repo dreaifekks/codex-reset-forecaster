@@ -20,6 +20,12 @@ import { assessLiveForecastPromotionGuard } from "./live-forecast-guard.mjs";
 import { verifiedCoverageAssertionRevisions } from "../pipeline/coverage.mjs";
 import { processRecords } from "../pipeline/run.mjs";
 import { assessEvaluationLineageFreshness } from "../runtime/readiness.mjs";
+import { createPublicationLedger } from "../notifications/ledger.mjs";
+import { createPublicationProjector } from "../notifications/projector.mjs";
+import {
+  createForecastInputProjector,
+  createForecastInputStream,
+} from "../notifications/forecast-input.mjs";
 
 const SAME_FOLD_REGRESSION_TOLERANCE = 1e-12;
 
@@ -719,10 +725,17 @@ async function copyDirRecursiveIfExists(src, dst) {
 export async function reprocessCanonical(store, config, {
   apply = false,
   now = new Date(),
+  fullHistory = true,
+  baselineNotifications = false,
+  resetReviewAssessor = null,
+  resetReviewClock = undefined,
 } = {}) {
   const reprocessAt = new Date(now);
   if (Number.isNaN(reprocessAt.getTime())) {
     throw new TypeError("Invalid reprocess timestamp");
+  }
+  if (baselineNotifications && !apply) {
+    throw new TypeError("reprocessCanonical baselineNotifications requires apply=true");
   }
   if (apply) {
     const beforeCounts = {
@@ -731,15 +744,70 @@ export async function reprocessCanonical(store, config, {
       outcomes: (await store.all("reset_outcome", { latestOnly: false })).length,
     };
     await store.clearNormalizationCursors();
-    const processing = await processRecords(store, config, { now: reprocessAt });
+    const processing = await processRecords(store, config, {
+      now: reprocessAt,
+      fullHistory,
+      ...(resetReviewAssessor ? { resetReviewAssessor } : {}),
+      ...(resetReviewClock ? { resetReviewClock } : {}),
+    });
     const afterCounts = {
       signals: (await store.all("normalized_signal", { latestOnly: false })).length,
       event_candidates: (await store.all("event_candidate", { latestOnly: false })).length,
       outcomes: (await store.all("reset_outcome", { latestOnly: false })).length,
     };
+    let notificationBaseline = null;
+    if (baselineNotifications) {
+      const completedMs = Date.parse(processing.resetReview?.completed_at);
+      const baselineAt = new Date(
+        Math.max(
+          reprocessAt.getTime(),
+          Number.isFinite(completedMs) ? completedMs : reprocessAt.getTime(),
+        ),
+      );
+      if (config.runtime?.publication?.enabled === true) {
+        const ledger = createPublicationLedger(store);
+        const pubProjector = createPublicationProjector({
+          store,
+          config,
+          ledger,
+        });
+        const pubResult = await pubProjector.project({
+          snapshot: null,
+          emittedAt: baselineAt,
+          allowInitialize: true,
+          baselineOnly: true,
+        });
+        const inputStream = createForecastInputStream(store, {
+          retainedInputs:
+            config.runtime?.publication?.forecast_input_retention ?? 2016,
+          clock: () => baselineAt,
+        });
+        const inputProjector = createForecastInputProjector({
+          store,
+          config,
+          stream: inputStream,
+        });
+        const outcomeGate = await inputProjector.stream.currentOutcomeRevisionGate();
+        notificationBaseline = {
+          baselined: true,
+          notifications_emitted: pubResult.events.length,
+          publication_cursor: pubResult.cursor,
+          baselined_outcomes: pubResult.baselined_outcomes ?? 0,
+          outcome_revision_gate_token: outcomeGate.revision_token,
+          baselined_at: baselineAt.toISOString(),
+        };
+      } else {
+        notificationBaseline = {
+          baselined: false,
+          reason: "publication_disabled",
+          notifications_emitted: 0,
+        };
+      }
+    }
     return {
       mode: "apply",
       applied: true,
+      full_history: fullHistory,
       reprocessed_at: reprocessAt.toISOString(),
       revisions_appended: {
         normalized_signal: afterCounts.signals - beforeCounts.signals,
@@ -748,8 +816,10 @@ export async function reprocessCanonical(store, config, {
       },
       processing_summary: {
         normalized: processing.normalized?.normalized ?? 0,
+        reset_review: processing.resetReview ?? { reviewed: 0, confirmed: 0, pending: 0 },
         outcomes_appended: processing.outcomes?.adjudicated ?? 0,
       },
+      ...(notificationBaseline ? { notification_baseline: notificationBaseline } : {}),
     };
   }
 
@@ -763,6 +833,9 @@ export async function reprocessCanonical(store, config, {
       await store.backupTo(shadowStore.dbPath);
     }
     await copyDirRecursiveIfExists(store.blobsDir, shadowStore.blobsDir);
+    if (store.stateDir) {
+      await copyDirRecursiveIfExists(store.stateDir, shadowStore.stateDir);
+    }
     await shadowStore.init();
     await shadowStore.clearNormalizationCursors();
 
@@ -771,7 +844,12 @@ export async function reprocessCanonical(store, config, {
       event_candidates: (await shadowStore.all("event_candidate", { latestOnly: false })).length,
       outcomes: (await shadowStore.all("reset_outcome", { latestOnly: false })).length,
     };
-    const processing = await processRecords(shadowStore, config, { now: reprocessAt });
+    const processing = await processRecords(shadowStore, config, {
+      now: reprocessAt,
+      fullHistory,
+      ...(resetReviewAssessor ? { resetReviewAssessor } : {}),
+      ...(resetReviewClock ? { resetReviewClock } : {}),
+    });
     const afterCounts = {
       signals: (await shadowStore.all("normalized_signal", { latestOnly: false })).length,
       event_candidates: (await shadowStore.all("event_candidate", { latestOnly: false })).length,
@@ -780,6 +858,7 @@ export async function reprocessCanonical(store, config, {
     return {
       mode: "dry_run",
       applied: false,
+      full_history: fullHistory,
       reprocessed_at: reprocessAt.toISOString(),
       would_append_revisions: {
         normalized_signal: afterCounts.signals - beforeCounts.signals,
@@ -788,6 +867,8 @@ export async function reprocessCanonical(store, config, {
       },
       processing_summary: {
         normalized: processing.normalized?.normalized ?? 0,
+        reset_review: processing.resetReview ?? { reviewed: 0, confirmed: 0, pending: 0 },
+        outcomes_appended: processing.outcomes?.adjudicated ?? 0,
       },
     };
   } finally {

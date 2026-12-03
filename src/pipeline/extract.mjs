@@ -32,6 +32,9 @@ const SEMANTIC_RESET_TERMS =
   /\b(?:reset(?:s|ting|ing|ted)?|refill(?:s|ed|ing)?)\b/i;
 const QUOTA_TERMS = /\b(usage|rate|quota|limit|limits|allowance)\b/i;
 const TARGET_RESET_TERMS = /\b(codex(?:er|ers)?|global|all paid|paid users|paid plans|chatgpt work)\b/i;
+const EXPLICIT_RESET_COMPLETION_EVENT = new RegExp([
+  String.raw`\b(?:the\s+)?(?:resets?|refills?)\s+(?:(?:has|have|had)\s+(?:now\s+|just\s+|also\s+)?been\s+(?:processed|propagated|completed|finished|applied)|(?:is|are)\s+(?:now\s+|all\s+)?(?:processed|propagated|completed|finished|done|live|complete)|all\s+(?:propagated|done|processed|completed))\b`,
+].join("|"), "i");
 const PLATFORM_SCOPE_TERMS = /\b(all paid|paid users|paid plans|all plans|all accounts|all users|all codex users|all paid chatgpt subscriptions|everyone(?:'s)?|everybody|across all|codex and chatgpt work|chatgpt work and codex|all (?:our )?(?:chatgpt work and codex|codex and chatgpt work) users)\b/i;
 const GLOBAL_RESET_SCOPE = /(?:\bglobal(?:\s+codex)?\s+reset\b|\breset(?:s|ting|ing|ted)?\b[^.!?\n]{0,48}\bglobally\b)/i;
 const NARROW_SCOPE_TERMS = new RegExp([
@@ -236,7 +239,8 @@ function classifyEvent(text) {
     (
       QUOTA_TERMS.test(text) ||
       TARGET_RESET_TERMS.test(text) ||
-      CODEX_MODE_ALIAS_TERMS.test(text)
+      CODEX_MODE_ALIAS_TERMS.test(text) ||
+      EXPLICIT_RESET_COMPLETION_EVENT.test(text)
     )
   ) {
     return /\brefill/i.test(text) ? "quota_refill" : "quota_reset";
@@ -476,7 +480,8 @@ function classifyPhase(text, eventType) {
   }
   if (/\b(?:have|has|had|we've|we have|i've|i have)\s+(?:now\s+)?(?:fully\s+)?(?:been\s+)?reset\b/i.test(text)) return "completed";
   if (/\b(?:usage|rate|weekly|five-hour|5-hour)?\s*(?:limits?|quota|allowance)\s+(?:(?:have|has|had)\s+been|were|was|just(?:\s+got)?)\s+(?:fully\s+)?reset\b/i.test(text)) return "completed";
-  if (/\b(?:reset|refill)\s+(?:is\s+)?(?:complete|completed|done|live)\b/i.test(text)) return "completed";
+  if (/\b(?:reset|refill)\s+(?:is\s+)?(?:complete|completed|done|live)\b/i.test(text) ||
+      EXPLICIT_RESET_COMPLETION_EVENT.test(text)) return "completed";
   if (/\b(?:reset button (?:has been )?pressed|(?:allowed|let)\s+codex\s+to\s+reset)\b/i.test(text)) return "completed";
   if (/\bwe\s+did\b[^.!?\n]{0,48}\b(?:double|full|hard)?\s*reset\b/i.test(text) ||
       /\b(?:full|hard)\s+reset\s+on\s+us\b/i.test(text)) return "completed";

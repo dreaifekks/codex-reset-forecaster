@@ -13,6 +13,7 @@
   ],
   "properties": {
     "config_version": { "type": "string", "minLength": 1 },
+    "live_evidence_policy": { "$ref": "#/$defs/liveEvidencePolicy" },
     "extractor": { "$ref": "#/$defs/extractorPolicy" },
     "outcome_definition": { "$ref": "#/$defs/outcomeDefinition" },
     "target": { "$ref": "#/$defs/scope" },
@@ -146,6 +147,31 @@
     }
   },
   "$defs": {
+    "liveEvidencePolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "effective_at", "primary_providers"],
+      "properties": {
+        "version": { "const": "primary-full-text/1" },
+        "effective_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        },
+        "primary_providers": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "coverage_providers": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
     "extractorPolicy": {
       "type": "object",
       "additionalProperties": false,
@@ -155,7 +181,8 @@
         "prompt_version",
         "topic_relevance_policy_version",
         "authority_reply_identity_ids",
-        "semantic_assistance"
+        "semantic_assistance",
+        "reset_review"
       ],
       "properties": {
         "model": { "type": "string", "minLength": 1 },
@@ -172,7 +199,38 @@
         },
         "semantic_assistance": {
           "$ref": "#/$defs/semanticAssistancePolicy"
+        },
+        "reset_review": {
+          "$ref": "#/$defs/resetReviewPolicy"
         }
+      }
+    },
+    "resetReviewPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "policy_version",
+        "enabled",
+        "window_hours",
+        "background_days",
+        "lookback_days",
+        "refresh_interval_hours",
+        "transient_retry_minutes",
+        "maximum_posts",
+        "maximum_reviews_per_run",
+        "minimum_confidence"
+      ],
+      "properties": {
+        "policy_version": { "const": "authority-reset-review/2" },
+        "enabled": { "type": "boolean" },
+        "window_hours": { "type": "integer", "minimum": 1, "maximum": 72 },
+        "background_days": { "type": "integer", "minimum": 1, "maximum": 90 },
+        "lookback_days": { "type": "integer", "minimum": 1, "maximum": 30 },
+        "refresh_interval_hours": { "type": "integer", "minimum": 1, "maximum": 24 },
+        "transient_retry_minutes": { "type": "integer", "minimum": 1, "maximum": 360 },
+        "maximum_posts": { "type": "integer", "minimum": 4, "maximum": 40 },
+        "maximum_reviews_per_run": { "type": "integer", "minimum": 1, "maximum": 8 },
+        "minimum_confidence": { "type": "number", "minimum": 0.5, "maximum": 1 }
       }
     },
     "semanticAssistancePolicy": {

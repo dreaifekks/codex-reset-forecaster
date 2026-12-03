@@ -453,15 +453,20 @@ corrected current claim changes a previously confirmed outcome interval,
 adjudication appends a new outcome revision and points to the exact superseded
 revision.
 
-The optional `extraction.reset_review` field records `authority-reset-review/1`:
+The optional `extraction.reset_review` field records `authority-reset-review/2`
+(retaining schema compatibility for historical `authority-reset-review/1` records):
 model and policy/input/response hashes, the frozen knowledge cutoff, actual
 completion time, a bounded uncertain event window, extraction confidence, and
 verbatim citations to exact observation revisions. Its decision is `confirmed`
 or `pending`; it is never a reset probability. Full input and response are retained
 in immutable `semantic-reset-reviews` blobs. The anchor's own completed-reset
-statement, authority identity, native context, and exact product/scope passages
-are independently checked before normal outcome adjudication may confirm it.
-Search summaries cannot supply those citations. A pending review is
+statement (evaluated clause-by-clause so later-sentence future teasers do not
+invalidate a completed clause), authority identity, multi-hop native quote/reply
+context (or a prior within-window non-banked authority reset announcement and its
+quoted parent), and exact product/scope passages are independently checked before
+normal outcome adjudication may confirm it. Banked/voucher/narrow resets and
+anchors whose native parents are banked resets remain excluded; search summaries
+cannot supply completion, scope, or product citations. A pending review is
 feature-ineligible and censors overlapping negative training/evaluation/settlement
 windows only after its actual `available_at`; it does not invent a reset outcome.
 Retrospective review never backdates `available_at`, `known_at`, or replay labels.

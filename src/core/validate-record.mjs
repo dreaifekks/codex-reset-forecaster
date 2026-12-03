@@ -556,7 +556,7 @@ export function assertCanonicalRecord(record) {
     );
     if (data.extraction?.reset_review !== undefined) {
       const review = data.extraction.reset_review;
-      invariant(review.policy_version === "authority-reset-review/1" &&
+      invariant(["authority-reset-review/1", "authority-reset-review/2"].includes(review.policy_version) &&
         ["confirmed", "pending"].includes(review.decision) &&
         typeof review.model === "string" && review.model.length > 0 &&
         typeof review.subject === "string" && review.subject.length <= 100 &&

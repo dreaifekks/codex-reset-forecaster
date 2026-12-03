@@ -378,6 +378,8 @@ function compareTimelineObservations(left, right) {
 
 function compareTimelineSignals(left, right) {
   return left.created_at.localeCompare(right.created_at) ||
+    Number(Boolean(left.data?.extraction?.reset_review)) -
+      Number(Boolean(right.data?.extraction?.reset_review)) ||
     left.revision - right.revision ||
     left.record_id.localeCompare(right.record_id);
 }
