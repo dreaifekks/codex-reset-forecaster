@@ -6,9 +6,6 @@ readonly SHA_RE='^[0-9a-f]{40}$'
 readonly COMPOSE_PROFILES=(--profile telegram --profile telegram-en)
 readonly SERVICES=(forecaster-web forecaster-collector reset-forecaster-bot reset-forecaster-bot-en)
 
-_CRF_DOCKER_CFG=""
-trap '[[ -n "${_CRF_DOCKER_CFG:-}" ]] && rm -rf "$_CRF_DOCKER_CFG"' EXIT
-
 validate_args() {
   local tag="$1" sha="$2" mode="${3:-}"
   [[ "$tag" =~ $TAG_RE ]] || { echo "deploy: invalid tag: $tag" >&2; exit 2; }
@@ -81,13 +78,8 @@ run_ci() {
     exit 2
   fi
 
-  local auth_payload=""
-  if [[ -n "${CRF_GHCR_USER:-}" && -n "${CRF_GHCR_TOKEN:-}" ]]; then
-    auth_payload="${CRF_GHCR_USER}:${CRF_GHCR_TOKEN}"$'\n'
-  fi
-
-  printf '%s' "$auth_payload" | ssh -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=yes \
-    "${ssh_opts[@]}" "$ssh_target" "deploy ${tag} ${sha}${mode:+ ${mode}}"
+  ssh -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=yes \
+    "${ssh_opts[@]}" "$ssh_target" "deploy ${tag} ${sha}${mode:+ ${mode}}" </dev/null
 }
 
 run_live() {
@@ -114,17 +106,7 @@ run_live() {
   local image_repo="${CRF_IMAGE_REPO:-ghcr.io/dreaifekks/codex-reset-forecaster}"
   local target_image="${image_repo}:${tag}"
 
-  if [[ -n "${CRF_GHCR_TOKEN:-}" ]]; then
-    _CRF_DOCKER_CFG="$(mktemp -d "${TMPDIR:-/tmp}/crf-docker-cfg-XXXXXX")"
-    chmod 700 "$_CRF_DOCKER_CFG"
-    printf '%s\n' "$CRF_GHCR_TOKEN" | DOCKER_CONFIG="$_CRF_DOCKER_CFG" \
-      docker login ghcr.io -u "${CRF_GHCR_USER:-dreaifekks}" --password-stdin >/dev/null
-    DOCKER_CONFIG="$_CRF_DOCKER_CFG" docker pull "$target_image"
-    rm -rf "$_CRF_DOCKER_CFG"
-    _CRF_DOCKER_CFG=""
-  else
-    docker pull "$target_image"
-  fi
+  docker pull "$target_image"
 
   if [[ "${s3_sync_enabled,,}" == "true" ]]; then
     echo "deploy: running pre-cutover S3/R2 backup..."

@@ -188,7 +188,6 @@ jobs:
       cancel-in-progress: false
     permissions:
       contents: read
-      packages: read
     steps:
       - name: Checkout verified release commit
         uses: actions/checkout@v4
@@ -205,8 +204,6 @@ jobs:
       - name: Trigger restricted production deployment
         env:
           CRF_DEPLOY_HOST: ${{ vars.DEPLOY_HOST }}
-          CRF_GHCR_USER: ${{ github.repository_owner }}
-          CRF_GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           DEPLOY_TAG: ${{ needs.verify-and-publish.outputs.tag }}
           DEPLOY_SHA: ${{ needs.verify-and-publish.outputs.sha }}
           DEPLOY_MODE: ${{ (github.event_name == 'workflow_dispatch' && inputs.reprocess) && 'reprocess' || '' }}

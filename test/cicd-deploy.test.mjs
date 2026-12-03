@@ -85,8 +85,6 @@ node -e '
     marker: "TARGET_V090_DEPLOY",
     args: process.argv.slice(1),
     live_dir: process.env.CRF_LIVE_DIR,
-    ghcr_user: process.env.CRF_GHCR_USER,
-    ghcr_token: process.env.CRF_GHCR_TOKEN,
   }));
 ' "$@"
 `;
@@ -109,7 +107,7 @@ node -e '
   return { liveDir, captureFile, shaV1, shaV2, shaRogue };
 }
 
-test("scripts/deploy-gate.sh enforces strict SSH command, ancestry, tag, and stdin credential boundaries", async (t) => {
+test("scripts/deploy-gate.sh enforces strict SSH command, ancestry, and tag boundaries", async (t) => {
   const { liveDir, captureFile, shaV1, shaV2, shaRogue } = await createGateFixture(t);
   const gatePath = path.join(liveDir, "scripts", "deploy-gate.sh");
 
@@ -149,44 +147,19 @@ test("scripts/deploy-gate.sh enforces strict SSH command, ancestry, tag, and std
   assert.equal(rogue.code, 2);
   assert.match(rogue.stderr, /not an ancestor of origin\/master/);
 
-  // Reject invalid stdin credentials without leaking the secret payload.
-  const secretLeakMarker = "SUPER_SECRET_TOKEN_DO_NOT_ECHO_98765";
-  for (const badCred of [
-    `bad user:${secretLeakMarker}`,
-    `${secretLeakMarker}`,
-    `user:${secretLeakMarker}!@#`,
-    `user:${"a".repeat(360)}`,
-  ]) {
-    const res = await runGate(`deploy v0.9.0 ${shaV2}`, `${badCred}\n`);
-    assert.equal(res.code, 2);
-    assert.equal(
-      res.stderr.includes(secretLeakMarker),
-      false,
-      "stderr must never echo invalid stdin credential content",
-    );
-  }
+  // Allow valid deploy; must execute target commit's deploy.sh (not checked-out v1) with stdin closed.
+  const okStandard = await runGate(`deploy v0.9.0 ${shaV2}`);
+  assert.equal(okStandard.code, 0, okStandard.stderr);
+  const capturedStandard = JSON.parse(await fs.readFile(captureFile, "utf8"));
+  assert.equal(capturedStandard.marker, "TARGET_V090_DEPLOY");
+  assert.deepEqual(capturedStandard.args, ["live", "v0.9.0", shaV2]);
+  assert.equal(capturedStandard.live_dir, await fs.realpath(liveDir));
 
-  // Allow valid deploy with empty stdin; must execute target commit's deploy.sh (not checked-out v1).
-  const okEmpty = await runGate(`deploy v0.9.0 ${shaV2}`, "");
-  assert.equal(okEmpty.code, 0, okEmpty.stderr);
-  const capturedEmpty = JSON.parse(await fs.readFile(captureFile, "utf8"));
-  assert.equal(capturedEmpty.marker, "TARGET_V090_DEPLOY");
-  assert.deepEqual(capturedEmpty.args, ["live", "v0.9.0", shaV2]);
-  assert.equal(capturedEmpty.live_dir, await fs.realpath(liveDir));
-  assert.equal(capturedEmpty.ghcr_user, "");
-  assert.equal(capturedEmpty.ghcr_token, "");
-
-  // Allow valid deploy with reprocess and valid user:token stdin passed via env only.
-  const okCred = await runGate(
-    `deploy v0.9.0 ${shaV2} reprocess`,
-    "dreaifekks:ghs_ValidToken_0123456789\r\n",
-  );
-  assert.equal(okCred.code, 0, okCred.stderr);
-  const capturedCred = JSON.parse(await fs.readFile(captureFile, "utf8"));
-  assert.deepEqual(capturedCred.args, ["live", "v0.9.0", shaV2, "reprocess"]);
-  assert.equal(capturedCred.args.join(" ").includes("ghs_ValidToken"), false);
-  assert.equal(capturedCred.ghcr_user, "dreaifekks");
-  assert.equal(capturedCred.ghcr_token, "ghs_ValidToken_0123456789");
+  // Allow valid deploy with reprocess flag.
+  const okReprocess = await runGate(`deploy v0.9.0 ${shaV2} reprocess`);
+  assert.equal(okReprocess.code, 0, okReprocess.stderr);
+  const capturedReprocess = JSON.parse(await fs.readFile(captureFile, "utf8"));
+  assert.deepEqual(capturedReprocess.args, ["live", "v0.9.0", shaV2, "reprocess"]);
 });
 
 async function createMockLiveFixture(t, { healthStatus = "healthy", failHealthEndpoint = false } = {}) {
@@ -290,8 +263,6 @@ test("scripts/deploy.sh live performs S3 backup, dual-profile no-build cutover, 
       PATH: `${binDir}:${process.env.PATH}`,
       MOCK_LOG: logFile,
       CRF_LIVE_DIR: repoDir,
-      CRF_GHCR_USER: "dreaifekks",
-      CRF_GHCR_TOKEN: "ghs_TempToken_999",
       CRF_HEALTH_TIMEOUT_SECONDS: "5",
       CRF_HEALTH_INTERVAL_SECONDS: "1",
     },
@@ -303,8 +274,7 @@ test("scripts/deploy.sh live performs S3 backup, dual-profile no-build cutover, 
   assert.equal(await fs.readFile(path.join(repoDir, "compose.override.yaml"), "utf8"), "services: {}\n");
 
   const log = await fs.readFile(logFile, "utf8");
-  assert.match(log, /DOCKER .*DOCKER_CONFIG=\/.*crf-docker-cfg-.* ARGS=login ghcr\.io -u dreaifekks --password-stdin/);
-  assert.match(log, /DOCKER .*DOCKER_CONFIG=\/.*crf-docker-cfg-.* ARGS=pull ghcr\.io\/dreaifekks\/codex-reset-forecaster:v0\.9\.0/);
+  assert.match(log, /DOCKER .*ARGS=pull ghcr\.io\/dreaifekks\/codex-reset-forecaster:v0\.9\.0/);
   assert.match(log, /ARGS=compose exec -T forecaster-collector node --disable-warning=ExperimentalWarning src\/cli\.mjs batch s3-backup/);
   assert.match(log, /ARGS=image tag sha256:previmage123456 crf-rollback:previous/);
   assert.match(
@@ -318,11 +288,6 @@ test("scripts/deploy.sh live performs S3 backup, dual-profile no-build cutover, 
     /ARGS=image tag ghcr\.io\/dreaifekks\/codex-reset-forecaster:v0\.9\.0 ghcr\.io\/dreaifekks\/codex-reset-forecaster:latest/,
   );
   assert.match(log, /ARGS=image rm -f crf-rollback:previous/);
-
-  // Verify temporary DOCKER_CONFIG directory was cleaned up.
-  const cfgMatch = log.match(/DOCKER_CONFIG=([^\s]+)/);
-  assert.ok(cfgMatch);
-  await assert.rejects(() => fs.stat(cfgMatch[1]), { code: "ENOENT" });
 });
 
 test("scripts/deploy.sh live reprocess mode runs baseline-notifications reprocess, optimize, and collector-once before cutover", async (t) => {
@@ -469,7 +434,7 @@ test("compose.yaml and GitHub Actions workflows uphold CI/CD and image parameter
   assert.match(releaseYaml, /git merge-base --is-ancestor/);
   assert.match(releaseYaml, /container-smoke-test\.sh/);
   assert.match(releaseYaml, /environments\/production/);
-  assert.match(releaseYaml, /packages:\s*read/);
+  assert.match(releaseYaml, /packages:\s*write/);
   assert.match(releaseYaml, /scripts\/ci-ssh\.sh/);
   assert.match(releaseYaml, /scripts\/deploy\.sh ci/);
 });
