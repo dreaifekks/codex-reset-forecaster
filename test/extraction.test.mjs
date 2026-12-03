@@ -239,6 +239,85 @@ test("experience severity and competitive releases are semantic categories, not 
     relevance: "direct",
     stage: "general_availability",
   });
+
+  const competitorPhrasings = [
+    {
+      id: "2082000000000000021",
+      identityId: "org_anthropic",
+      handle: "AnthropicAI",
+      text: "Introducing Claude Opus 5, our strongest model for coding.",
+      expected: {
+        kind: "coding_agent_release",
+        relevance: "direct",
+        stage: "announced",
+      },
+    },
+    {
+      id: "2082000000000000022",
+      identityId: "org_google_deepmind",
+      handle: "GoogleDeepMind",
+      text: "Introducing Gemini 3 Pro for developers.",
+      expected: {
+        kind: "model_release",
+        relevance: "adjacent",
+        stage: "announced",
+      },
+    },
+    {
+      id: "2082000000000000023",
+      identityId: "org_google_deepmind",
+      handle: "GoogleDeepMind",
+      text: "Gemini 3 Pro is rolling out across the Gemini app.",
+      expected: {
+        kind: "model_release",
+        relevance: "adjacent",
+        stage: "rolled_out",
+      },
+    },
+    {
+      id: "2082000000000000024",
+      identityId: "org_claude",
+      handle: "claudeai",
+      text: "Claude Sonnet 5 is now available in Claude Code.",
+      expected: {
+        kind: "coding_agent_release",
+        relevance: "direct",
+        stage: "rolled_out",
+      },
+    },
+    {
+      id: "2082000000000000025",
+      identityId: "org_anthropic",
+      handle: "AnthropicAI",
+      text: "Claude Opus 5 is available today in Claude Code.",
+      expected: {
+        kind: "coding_agent_release",
+        relevance: "direct",
+        stage: "rolled_out",
+      },
+    },
+    {
+      id: "2082000000000000026",
+      identityId: "org_google_deepmind",
+      handle: "GoogleDeepMind",
+      text: "Gemini 3.5 Pro is generally available today.",
+      expected: {
+        kind: "model_release",
+        relevance: "adjacent",
+        stage: "general_availability",
+      },
+    },
+  ];
+  for (const sample of competitorPhrasings) {
+    const sig = signalForConfig(sample.text, sample.id, config, {
+      identityId: sample.identityId,
+      handle: sample.handle,
+    });
+    assert.ok(sig, `expected signal for: ${sample.text}`);
+    assert.equal(sig.data.claim.event_type, "competitor_model_release", sample.text);
+    assert.equal(sig.data.provenance.feature_eligible, true, sample.text);
+    assert.deepEqual(sig.data.claim.competitive_context, sample.expected, sample.text);
+  }
 });
 
 test("resolved reply context is bound by exact reference and cannot be backdated", async (t) => {

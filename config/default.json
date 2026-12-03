@@ -1,13 +1,13 @@
 {
   "config_version": "provider-config/0.3.9",
   "taxonomy_version": "reset-taxonomy/0.3.1",
-  "feature_schema_version": "reset-features/0.3.1",
+  "feature_schema_version": "reset-features/0.3.2",
   "deduplication_version": "reset-dedup/0.2.3",
   "timezone_database_version": "utc",
   "extractor": {
     "model": "deterministic-rules",
-    "model_version": "0.3.7",
-    "prompt_version": "reset-extract/rules-0.3.7",
+    "model_version": "0.3.8",
+    "prompt_version": "reset-extract/rules-0.3.8",
     "topic_relevance_policy_version": "reset-topic-relevance/6",
     "authority_reply_identity_ids": [],
     "semantic_assistance": {

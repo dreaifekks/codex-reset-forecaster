@@ -4,14 +4,19 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { loadConfig } from "../src/core/config.mjs";
+import { extractorContract } from "../src/core/extractor-contract.mjs";
 import { hashLabel, makeRecordId } from "../src/core/hash.mjs";
 import { createRecord, producer, recordRef } from "../src/core/records.mjs";
-import { primaryEvidenceAllowed } from "../src/core/sources.mjs";
+import { confirmationIdentityIds, primaryEvidenceAllowed } from "../src/core/sources.mjs";
 import { addHours, floorHour, halfOpenRange } from "../src/core/time.mjs";
 import { latestSignalsAsOf } from "../src/model/as-of.mjs";
+import { latestRecurrenceAnchorAsOf } from "../src/model/authority-timing.mjs";
+import { exportTrainingBundle } from "../src/model/dataset-export.mjs";
 import { causalWindowLabel } from "../src/model/evaluation.mjs";
+import { prepareAsOfFeatureContext } from "../src/model/features.mjs";
 import { buildTrainingExamples } from "../src/model/training.mjs";
-import { extractSignal } from "../src/pipeline/extract.mjs";
+import { addCoverageAssertion, COVERAGE_ADEQUACY } from "../src/pipeline/coverage.mjs";
+import { extractSignal, normalizeNewObservations } from "../src/pipeline/extract.mjs";
 import { linkEventCandidates } from "../src/pipeline/link.mjs";
 import {
   adjudicateOutcomes,
@@ -737,4 +742,280 @@ test("authority-reset-review/2 confirmed records stay read-only valid before rep
   const historyAfter = await loadConfirmedHistoryResults(store, config);
   assert.equal(historyAfter.length, 1);
   assert.equal(historyAfter[0].source.canonical_url, anchor.data.canonical_url);
+});
+
+test("legacy extractor + authority-reset-review/2 outcome (>30d old) stays valid across extractor upgrade with LLM disabled in features, training, and processRecords", async (t) => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "reset-v2-upgrade-compat-"));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const store = await new SqliteStore(directory).init();
+  t.after(() => store.close());
+
+  const oldConfig = await loadConfig({
+    configPath: "config/tibo-authority-live.json",
+    overrides: {
+      runtime: { data_dir: directory },
+      extractor: {
+        model_version: "0.3.7",
+        prompt_version: "reset-extract/rules-0.3.7",
+        semantic_assistance: { enabled: false },
+      },
+      model: { outcome_coverage_providers: ["demo"] },
+    },
+  });
+  const upgradedConfig = await loadConfig({
+    configPath: "config/tibo-authority-live.json",
+    overrides: {
+      runtime: { data_dir: directory },
+      extractor: {
+        model_version: "0.3.8",
+        prompt_version: "reset-extract/rules-0.3.8",
+        semantic_assistance: { enabled: false },
+      },
+      model: { outcome_coverage_providers: ["demo"] },
+    },
+  });
+
+  const makeObs = (id, content, at, relations = []) =>
+    rawObservationFromItem(
+      {
+        provider_item_id: id,
+        canonical_url: `https://x.com/thsottiaux/status/${id}`,
+        published_at: at,
+        author: {
+          identity_id: "person_tibo_sottiaux",
+          provider_author_id: "thsottiaux",
+          display_handle: "@thsottiaux",
+        },
+        content: { text: content, media_type: "text/plain", language: "en" },
+        native_relations: relations,
+      },
+      {
+        providerName: "rsshub_x_timeline",
+        providerVersion: "test",
+        config: oldConfig.providers.rsshub_x_timeline,
+        firstSeenAt: at,
+        fetchedAt: at,
+      },
+    );
+
+  // Anchor is 40 days before UPGRADE_NOW (> 30 days, well beyond 14-day lookback_days).
+  const upgradeNow = "2026-09-14T14:00:00.000Z";
+  const midHistoryCutoff = "2026-08-25T12:00:00.000Z";
+  const anchorPublished = "2026-08-05T08:09:17.852Z";
+  const legacyCompletedAt = "2026-08-05T08:15:00.000Z";
+
+  const product = makeObs(
+    "2095001185262997556",
+    "We are progressing through the rollout of Astra across ChatGPT Work and Codex.",
+    "2026-08-01T19:44:22.299Z",
+  );
+  const parent = makeObs(
+    "2095612714704891959",
+    "Hi Astra users. A reset is landing by midnight today.",
+    "2026-08-05T03:20:36.181Z",
+  );
+  const anchor = makeObs(
+    "2095685367058612394",
+    "Reset all propagated. Sweet dreams.",
+    anchorPublished,
+    [
+      {
+        type: "quotes",
+        provider_item_id: parent.data.provider_item_id,
+        url: parent.data.canonical_url,
+      },
+    ],
+  );
+  await store.appendMany([product, parent, anchor]);
+
+  for (const [start, end] of [
+    ["2026-07-15T00:00:00.000Z", midHistoryCutoff],
+    [midHistoryCutoff, upgradeNow],
+  ]) {
+    const manifest = {
+      method: "verified_source_exhaustion",
+      exhausted_at: end,
+      start,
+      end,
+    };
+    const manifestHash = hashLabel(manifest);
+    const manifestRef = await store.writeBlob("coverage-test", manifestHash, manifest);
+    await addCoverageAssertion(store, {
+      provider: "demo",
+      start,
+      end,
+      mode: "verified_complete",
+      adequacy: COVERAGE_ADEQUACY.NEGATIVE_LABEL_ELIGIBLE,
+      evidenceRefs: [{
+        kind: "complete_poll",
+        ref: manifestRef,
+        sha256: manifestHash,
+        method: manifest.method,
+        exhausted_at: manifest.exhausted_at,
+      }],
+      assertedAt: end,
+    });
+  }
+
+  // Seed legacy 0.3.7 + authority-reset-review/2 confirmed signal and adjudicate under oldConfig.
+  const legacyPolicyHash = hashLabel({ legacy: "authority-reset-review/2-prod-policy" });
+  const oldExtractor = extractorContract(oldConfig);
+  const occurred = halfOpenRange(
+    floorHour(anchorPublished),
+    addHours(floorHour(anchorPublished), 1),
+    "interval_observed",
+    "authority completion notification hour",
+  );
+  const legacyReviewV2 = {
+    policy_version: LEGACY_RESET_REVIEW_POLICY_V2,
+    policy_hash: legacyPolicyHash,
+    model: "deepseek-flash",
+    decision: "confirmed",
+    subject: "Astra",
+    confidence: 0.95,
+    reason: "历史 v2 已确认：完成声明引用同次预告并确认 Codex 范围。",
+    knowledge_cutoff: legacyCompletedAt,
+    completed_at: legacyCompletedAt,
+    input_hash: hashLabel({ legacy_input: anchor.record_id }),
+    response_hash: hashLabel({ legacy_response: "confirmed-v2-old" }),
+    citations: [
+      {
+        observation_ref: recordRef(anchor),
+        quote: "Reset all propagated.",
+        purpose: "completion",
+      },
+    ],
+    window: halfOpenRange(
+      addHours(floorHour(anchorPublished), -12),
+      addHours(floorHour(anchorPublished), 1),
+      "unknown",
+      "unresolved authority reset window",
+    ),
+  };
+  const legacySignalV2 = createRecord({
+    recordType: "normalized_signal",
+    naturalKey: `authority-reset-review:${anchor.data.provider_item_id}:${legacyPolicyHash}`,
+    createdAt: legacyCompletedAt,
+    producer: producer("rule-claim-extractor", oldExtractor.model_version, {
+      semantic_policy_hash: oldExtractor.semantic_policy_hash,
+    }),
+    data: {
+      observation_refs: [recordRef(anchor), recordRef(parent), recordRef(product)],
+      available_at: legacyCompletedAt,
+      taxonomy_version: oldConfig.taxonomy_version,
+      claim: {
+        event_type: "quota_reset",
+        phase: "completed",
+        stance: "supports",
+        scope: oldConfig.target,
+        asserted_time_range: occurred,
+        author_certainty: "explicit",
+      },
+      provenance: {
+        source_identity_id: "person_tibo_sottiaux",
+        source_role: "product_lead",
+        root_evidence_id: `x_post:${anchor.data.provider_item_id}`,
+        derivation: "primary_statement",
+        independence_group_id: makeRecordId("ind", `x_post:${anchor.data.provider_item_id}`),
+        feature_eligible: true,
+        selection_bias: null,
+        source_published_at: anchorPublished,
+        first_seen_at: anchor.data.first_seen_at,
+        recency_basis: "source_publication",
+        canonical_source_url: anchor.data.canonical_url,
+      },
+      extraction: {
+        model: oldExtractor.model,
+        model_version: oldExtractor.model_version,
+        prompt_version: oldExtractor.prompt_version,
+        semantic_policy_hash: oldExtractor.semantic_policy_hash,
+        confidence: 0.95,
+        reset_review: legacyReviewV2,
+      },
+    },
+  });
+  await store.append(legacySignalV2);
+  await linkEventCandidates(store, oldConfig, { asOf: new Date(legacyCompletedAt) });
+  await adjudicateOutcomes(store, oldConfig, { now: new Date(legacyCompletedAt) });
+
+  const assertFeatureAndBundleValid = async (cutoffIso, label) => {
+    const [signals, outcomes, observations] = await Promise.all([
+      store.all("normalized_signal", { latestOnly: false }),
+      store.all("reset_outcome", { latestOnly: false }),
+      store.all("raw_observation", { latestOnly: false }),
+    ]);
+    const featureCtx = prepareAsOfFeatureContext({
+      config: upgradedConfig,
+      knowledgeCutoff: cutoffIso,
+      signals,
+      outcomes,
+      observations,
+      confirmationIdentityIds: confirmationIdentityIds(upgradedConfig),
+      expectedExtractor: extractorContract(upgradedConfig),
+      targetScope: upgradedConfig.target,
+    });
+    assert.equal(featureCtx.knownOutcomes.length, 1, `${label}: knownOutcomes.length`);
+
+    const recurrence = latestRecurrenceAnchorAsOf({
+      signals,
+      observations,
+      outcomes,
+      config: upgradedConfig,
+      knowledgeCutoff: cutoffIso,
+    });
+    assert.ok(recurrence, `${label}: latestRecurrenceAnchorAsOf must find outcome`);
+
+    const bundleDir = await fs.mkdtemp(path.join(os.tmpdir(), "reset-v2-bundle-"));
+    try {
+      await exportTrainingBundle(store, upgradedConfig, {
+        outputDir: bundleDir,
+        now: new Date(cutoffIso),
+      });
+      const dataset = JSON.parse(
+        await fs.readFile(path.join(bundleDir, "train_dataset.json"), "utf8"),
+      );
+      assert.equal(dataset.event_intervals.length, 1, `${label}: event_intervals.length`);
+      const excerptOutcomes = JSON.parse(
+        await fs.readFile(path.join(bundleDir, "canonical_excerpt/outcomes.json"), "utf8"),
+      );
+      assert.equal(excerptOutcomes.length, 1, `${label}: canonical_excerpt outcomes`);
+    } finally {
+      await fs.rm(bundleDir, { recursive: true, force: true });
+    }
+  };
+
+  // 1. Read-only BEFORE any re-extraction under upgraded 0.3.8 config
+  await assertFeatureAndBundleValid(upgradeNow, "read-only before re-extraction");
+
+  // 2. After deterministic re-extraction alone (creates newer 0.3.8 signal that would shadow v2)
+  await normalizeNewObservations(store, upgradedConfig, { now: new Date(upgradeNow) });
+  await assertFeatureAndBundleValid(upgradeNow, "after deterministic re-extraction shadowing v2");
+
+  // 3. Full processRecords with LLM disabled and >30d anchor carries forward v2 -> v3 with zero LLM calls
+  let llmCalls = 0;
+  const processed = await processRecords(store, upgradedConfig, {
+    now: new Date(upgradeNow),
+    fullHistory: false,
+    resetReviewAssessor: {
+      requestContent: async () => {
+        llmCalls += 1;
+        throw new Error("must_not_call_llm_when_disabled");
+      },
+    },
+  });
+  assert.equal(llmCalls, 0, "external LLM must never be invoked");
+  assert.equal(processed.resetReview.confirmed, 1);
+  assert.equal(processed.resetReview.reviewed, 0);
+
+  const carriedV3 = (await store.all("normalized_signal")).find(
+    (s) =>
+      s.data.extraction?.reset_review?.policy_version === RESET_REVIEW_POLICY &&
+      s.data.extraction?.model_version === "0.3.8",
+  );
+  assert.ok(carriedV3, "must carry forward >30d v2 confirmed review to v3 under 0.3.8");
+  assert.equal(carriedV3.data.claim.phase, "completed");
+
+  // Both post-reprocess live cutoff AND pre-reprocess mid-history cutoff preserve the outcome
+  await assertFeatureAndBundleValid(upgradeNow, "after processRecords at upgradeNow");
+  await assertFeatureAndBundleValid(midHistoryCutoff, "after processRecords at historical cutoff");
 });

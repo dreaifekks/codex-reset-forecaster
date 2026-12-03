@@ -23,12 +23,12 @@ const LIMIT_POLICY_ACTION = new RegExp([
   String.raw`\b(?:roll(?:ed|ing)?\s+out|set)\b`,
 ].join("|"), "i");
 const RELEASE_ACTION =
-  /\b(?:officially\s+)?(?:launch(?:es|ed|ing)?|release(?:s|d|ing)?|announce(?:s|d|ment|ing)?|introduc(?:es|ed|ing)?|roll(?:ed|ing)?\s+out)\b/i;
+  /\b(?:officially\s+)?(?:launch(?:es|ed|ing)?|release(?:s|d|ing)?|announce(?:s|d|ment|ing)?|introduc(?:e|es|ed|ing)|roll(?:ed|ing)?\s+out|(?:now|generally)\s+available|available\s+(?:now|today))\b/i;
 const RELEASE_VERB_PATTERN =
-  String.raw`(?:launch(?:es|ed|ing)|release(?:s|d|ing)|announce(?:s|d|ing)|introduc(?:es|ed|ing)|roll(?:ed|ing)?\s+out)`;
+  String.raw`(?:launch(?:es|ed|ing)|release(?:s|d|ing)|announce(?:s|d|ing)|introduc(?:e|es|ed|ing)|roll(?:ed|ing)?\s+out|(?:now|generally)\s+available|available\s+(?:now|today))`;
 const NAMED_RELEASE_ACTION = new RegExp([
-  String.raw`${NAMED_PRODUCT_PATTERN}[^.!?\n]{0,36}\b${RELEASE_VERB_PATTERN}\b`,
-  String.raw`\b${RELEASE_VERB_PATTERN}\b[^.!?\n]{0,36}${NAMED_PRODUCT_PATTERN}`,
+  String.raw`${NAMED_PRODUCT_PATTERN}(?:[^.!?\n]|\.(?=\d)){0,36}\b${RELEASE_VERB_PATTERN}\b`,
+  String.raw`\b${RELEASE_VERB_PATTERN}\b(?:[^.!?\n]|\.(?=\d)){0,36}${NAMED_PRODUCT_PATTERN}`,
 ].join("|"), "i");
 const CREATION_WORKFLOW_LAUNCH =
   /\b(?:idea|startup|business|website|app|product)\b[^.!?\n]{0,32}\bto\s+launch\b/i;

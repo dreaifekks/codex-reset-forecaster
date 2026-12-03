@@ -4,7 +4,6 @@ import { normalizeCoverageIntervals } from "../pipeline/coverage.mjs";
 import { featureVectorAt, featuresToArray } from "./features.mjs";
 import { confirmationIdentityIds } from "../core/sources.mjs";
 import { extractorContract } from "../core/extractor-contract.mjs";
-import { selectCurrentSignals } from "../pipeline/signal-selection.mjs";
 import {
   buildOutcomeEligibilityContext,
   isEligibleConfirmedOutcome,
@@ -155,10 +154,8 @@ export async function buildTrainingExamples(store, config, {
     .sort((left, right) => left.start.localeCompare(right.start));
   const extractor = extractorContract(config);
   const confirmationIds = confirmationIdentityIds(config);
-  const currentSignals = selectCurrentSignals(
-    latestSignalsAsOf(signals, cutoff, resolvedAsOfMode),
-  );
-  const pendingReviewRanges = pendingResetReviewRanges(latestSignalsAsOf(signals, cutoff, resolvedAsOfMode), config);
+  const asOfSignals = latestSignalsAsOf(signals, cutoff, resolvedAsOfMode);
+  const pendingReviewRanges = pendingResetReviewRanges(asOfSignals, config);
   const currentObservations = latestObservationsAsOf(
     observations,
     cutoff,
@@ -166,7 +163,7 @@ export async function buildTrainingExamples(store, config, {
   );
   const outcomeEligibility = buildOutcomeEligibilityContext({
     observations: currentObservations,
-    signals: currentSignals,
+    signals: asOfSignals,
     config,
   });
   const outcomeCandidates = latestOutcomesAsOf(

@@ -972,16 +972,38 @@ function closeStatusTooltip({ dismissed = false } = {}) {
   setStatusTooltipOpen(false, { dismissed });
 }
 
+let statusPointerDown = false;
+
+function isKeyboardFocusVisible(element) {
+  if (!element || typeof element.matches !== "function") return true;
+  try {
+    return element.matches(":focus-visible");
+  } catch {
+    return true;
+  }
+}
+
+sourceStatus?.addEventListener("pointerdown", () => {
+  statusPointerDown = true;
+});
+sourceStatus?.addEventListener("pointercancel", () => {
+  statusPointerDown = false;
+});
 sourceStatus?.addEventListener("click", () => {
+  statusPointerDown = false;
   const open = !statusPopover.classList.contains("open");
   setStatusTooltipOpen(open, { dismissed: !open });
 });
 sourceStatus?.addEventListener("focus", () => {
+  const fromPointer = statusPointerDown;
+  statusPointerDown = false;
+  if (fromPointer || !isKeyboardFocusVisible(sourceStatus)) return;
   if (!statusPopover?.classList.contains("dismissed")) {
     setStatusTooltipOpen(true);
   }
 });
 sourceStatus?.addEventListener("blur", () => {
+  statusPointerDown = false;
   closeStatusTooltip({ dismissed: false });
 });
 statusPopover?.addEventListener("mouseleave", () => {

@@ -23,6 +23,7 @@ import {
 import { selectCurrentSignals } from "./signal-selection.mjs";
 import {
   LEGACY_RESET_REVIEW_POLICY_V2,
+  RESET_REVIEW_POLICY,
   resetReviewEvidenceValid,
 } from "../semantic-assistance/reset-review.mjs";
 import {
@@ -88,7 +89,7 @@ function initialDirectEvidenceReplayAvailableAt({
   return new Date(attestedAt).toISOString();
 }
 
-function isLegacyConfirmedV2ResetReviewSignal(signal) {
+export function isLegacyConfirmedV2ResetReviewSignal(signal) {
   const review = signal?.data?.extraction?.reset_review;
   return Boolean(
     review?.policy_version === LEGACY_RESET_REVIEW_POLICY_V2 &&
@@ -98,39 +99,120 @@ function isLegacyConfirmedV2ResetReviewSignal(signal) {
   );
 }
 
+export function isConfirmedResetReviewSignal(signal) {
+  const review = signal?.data?.extraction?.reset_review;
+  return Boolean(
+    [LEGACY_RESET_REVIEW_POLICY_V2, RESET_REVIEW_POLICY].includes(review?.policy_version) &&
+    review.decision === "confirmed" &&
+    signal.data?.claim?.phase === "completed" &&
+    signal.producer?.name === "rule-claim-extractor",
+  );
+}
+
+function latestSignalsByRecordId(signals) {
+  const latest = new Map();
+  for (const signal of signals) {
+    if (!signal?.record_id) continue;
+    const previous = latest.get(signal.record_id);
+    if (!previous || Number(signal.revision) > Number(previous.revision)) {
+      latest.set(signal.record_id, signal);
+    }
+  }
+  return [...latest.values()];
+}
+
+function compareResetReviewRecency(left, right) {
+  const leftObsRev = Number(left.data?.observation_refs?.[0]?.revision ?? 0);
+  const rightObsRev = Number(right.data?.observation_refs?.[0]?.revision ?? 0);
+  if (leftObsRev !== rightObsRev) return leftObsRev - rightObsRev;
+  const created = String(left.created_at ?? "").localeCompare(String(right.created_at ?? ""));
+  if (created !== 0) return created;
+  const rev = Number(left.revision ?? 0) - Number(right.revision ?? 0);
+  if (rev !== 0) return rev;
+  return String(left.data?.extraction?.reset_review?.policy_version ?? "").localeCompare(
+    String(right.data?.extraction?.reset_review?.policy_version ?? ""),
+  );
+}
+
+function latestResetReviewSignalsByObservationId(signals) {
+  const latest = new Map();
+  for (const signal of latestSignalsByRecordId(signals)) {
+    if (!signal.data?.extraction?.reset_review) continue;
+    const obsId = signal.data.observation_refs?.[0]?.record_id;
+    if (!obsId) continue;
+    const prior = latest.get(obsId);
+    if (!prior || compareResetReviewRecency(prior, signal) < 0) {
+      latest.set(obsId, signal);
+    }
+  }
+  return latest;
+}
+
+export function selectSignalsPreservingConfirmedReviews(
+  filteredSignals,
+  allVisibleSignals = filteredSignals,
+) {
+  const selected = selectCurrentSignals(filteredSignals, { includeIneligible: true });
+  const latestReviewByObsId = latestResetReviewSignalsByObservationId(allVisibleSignals);
+  const allowedById = new Map(filteredSignals.map((signal) => [signal.record_id, signal]));
+  return selected
+    .map((signal) => {
+      const featureEligible = signal.data?.provenance?.feature_eligible !== false;
+      const phase = signal.data?.claim?.phase;
+      if (
+        signal.data?.extraction?.reset_review ||
+        (featureEligible && ["denied", "cancelled"].includes(phase)) ||
+        (featureEligible && phase === "completed" && signal.data?.claim?.scope?.population === "platform")
+      ) {
+        return signal;
+      }
+      const obsRef = signal.data?.observation_refs?.[0];
+      if (!obsRef) return signal;
+      const latestReview = latestReviewByObsId.get(obsRef.record_id);
+      if (
+        !latestReview ||
+        !allowedById.has(latestReview.record_id) ||
+        !isConfirmedResetReviewSignal(latestReview)
+      ) {
+        return signal;
+      }
+      const reviewObsRef = latestReview.data?.observation_refs?.[0];
+      if (!reviewObsRef || reviewObsRef.revision !== obsRef.revision) {
+        return signal;
+      }
+      return allowedById.get(latestReview.record_id);
+    })
+    .filter((signal) => signal.data?.provenance?.feature_eligible !== false);
+}
+
 export function buildOutcomeEligibilityContext({ observations, signals, config = null }) {
   const observationsByExactRef = new Map(
     observations.map((observation) => [exactRefKey(observation), observation]),
   );
+  const latestObservationRevisionById = new Map();
+  for (const observation of observations) {
+    const prev = latestObservationRevisionById.get(observation.record_id);
+    if (prev === undefined || Number(observation.revision) > prev) {
+      latestObservationRevisionById.set(observation.record_id, Number(observation.revision));
+    }
+  }
+  const latestSignals = latestSignalsByRecordId(signals);
   const currentSignalsByObservationId = new Map(
-    selectCurrentSignals(signals).flatMap((signal) =>
+    selectCurrentSignals(latestSignals).flatMap((signal) =>
       signal.data.observation_refs.slice(0, 1).map((reference) => [reference.record_id, signal])
     ),
   );
-  const legacyV2ReviewSignalsByObservationId = new Map();
-  const latestResetReviewByObservationId = new Map();
-  for (const signal of signals) {
-    if (!signal.data.extraction?.reset_review) continue;
-    const obsId = signal.data.observation_refs?.[0]?.record_id;
-    if (!obsId) continue;
-    const prior = latestResetReviewByObservationId.get(obsId);
-    if (
-      !prior ||
-      signal.created_at > prior.created_at ||
-      (signal.created_at === prior.created_at && signal.revision > prior.revision)
-    ) {
-      latestResetReviewByObservationId.set(obsId, signal);
-    }
-  }
-  for (const [obsId, signal] of latestResetReviewByObservationId) {
-    if (isLegacyConfirmedV2ResetReviewSignal(signal)) {
-      legacyV2ReviewSignalsByObservationId.set(obsId, signal);
+  const confirmedResetReviewByObservationId = new Map();
+  for (const [obsId, signal] of latestResetReviewSignalsByObservationId(latestSignals)) {
+    if (isConfirmedResetReviewSignal(signal)) {
+      confirmedResetReviewByObservationId.set(obsId, signal);
     }
   }
   return {
     observationsByExactRef,
+    latestObservationRevisionById,
     currentSignalsByObservationId,
-    legacyV2ReviewSignalsByObservationId,
+    confirmedResetReviewByObservationId,
     expectedExtractor: config ? extractorContract(config) : null,
     expectedAdjudicationContractHash: config
       ? producer(
@@ -146,8 +228,9 @@ export function buildOutcomeEligibilityContext({ observations, signals, config =
 
 export function eligibleConfirmedOutcomeVerifications(outcome, {
   observationsByExactRef = new Map(),
+  latestObservationRevisionById = new Map(),
   currentSignalsByObservationId = new Map(),
-  legacyV2ReviewSignalsByObservationId = new Map(),
+  confirmedResetReviewByObservationId = new Map(),
   confirmationIdentityIds: allowedConfirmationIds = null,
   expectedExtractor = null,
   expectedAdjudicationContractHash = null,
@@ -195,18 +278,30 @@ export function eligibleConfirmedOutcomeVerifications(outcome, {
     if (!primaryEvidenceAllowed(observation, config)) return false;
 
     const currentSignal = currentSignalsByObservationId.get(entry.observation_ref.record_id) ?? null;
-    const legacyV2Signal = legacyV2ReviewSignalsByObservationId.get(entry.observation_ref.record_id) ?? null;
+    const confirmedReviewSignal =
+      confirmedResetReviewByObservationId.get(entry.observation_ref.record_id) ?? null;
+    const currentDeniesOrCancels = Boolean(
+      currentSignal &&
+      matchesExtractorContract(currentSignal, expectedExtractor) &&
+      ["denied", "cancelled"].includes(currentSignal.data.claim.phase),
+    );
     const currentMatches = Boolean(
       matchesCurrentAdjudication &&
       currentSignal &&
-      matchesExtractorContract(currentSignal, expectedExtractor),
+      matchesExtractorContract(currentSignal, expectedExtractor) &&
+      currentSignal.data.claim.phase === "completed",
     );
-    const signal = currentMatches
-      ? currentSignal
-      : (isLegacyConfirmedV2ResetReviewSignal(currentSignal) ? currentSignal : legacyV2Signal);
+    const latestObsRev = latestObservationRevisionById.get(entry.observation_ref.record_id);
+    const reviewMatchesObsRevision = latestObsRev === undefined ||
+      entry.observation_ref.revision === latestObsRev;
+    const fallbackReviewSignal =
+      !currentDeniesOrCancels && reviewMatchesObsRevision
+        ? (confirmedReviewSignal ??
+            (isConfirmedResetReviewSignal(currentSignal) ? currentSignal : null))
+        : null;
+    const signal = currentMatches ? currentSignal : fallbackReviewSignal;
     if (!signal) return false;
-    const usingLegacyV2 = !currentMatches;
-    if (usingLegacyV2 && !isLegacyConfirmedV2ResetReviewSignal(signal)) return false;
+    const usingConfirmedReviewFallback = !currentMatches;
 
     if (signal.data.extraction.reset_review && (!config || !resetReviewEvidenceValid(
       signal.data.extraction.reset_review, observation, [...observationsByExactRef.values()], config,
@@ -228,7 +323,7 @@ export function eligibleConfirmedOutcomeVerifications(outcome, {
       observation.data.content.media_type !== "text/plain" ||
       signal.producer?.name !== "rule-claim-extractor"
     ) return false;
-    if (!usingLegacyV2 && !matchesExtractorContract(signal, expectedExtractor)) {
+    if (!usingConfirmedReviewFallback && !matchesExtractorContract(signal, expectedExtractor)) {
       return false;
     }
     return !allowedConfirmationIds ||
@@ -270,32 +365,33 @@ export async function adjudicateOutcomes(store, config, {
     ]),
   );
   const expectedExtractor = config?.extractor ? extractorContract(config) : null;
-  const signals = selectCurrentSignals(
-    (await store.all("normalized_signal")).filter((signal) => {
-      if (
-        !matchesExtractorContract(signal, expectedExtractor) &&
-        !isLegacyConfirmedV2ResetReviewSignal(signal)
-      ) return false;
-      const availableMs = Date.parse(signal.data.available_at);
-      if (!Number.isFinite(availableMs) || availableMs > stampMs) return false;
-      const review = signal.data.extraction?.reset_review;
-      if (review) {
-        const reviewCutoffMs = Date.parse(review.knowledge_cutoff);
-        if (!Number.isFinite(reviewCutoffMs) || reviewCutoffMs > evidenceCutoffMs) return false;
-        const anchorPublishedMs = Date.parse(signal.data.provenance?.source_published_at);
-        if (Number.isFinite(anchorPublishedMs) && anchorPublishedMs > evidenceCutoffMs) return false;
-        return signal.data.observation_refs.every((reference) => {
-          const obs = observations.get(`${reference.record_id}@${reference.revision}`);
-          if (!obs) return false;
-          const obsMs = evidenceObservedAt(obs);
-          return Number.isFinite(obsMs) && obsMs <= evidenceCutoffMs;
-        });
-      }
-      if (availableMs > evidenceCutoffMs) return false;
-      const firstSeenMs = Date.parse(signal.data.provenance?.first_seen_at);
-      if (Number.isFinite(firstSeenMs) && firstSeenMs > evidenceCutoffMs) return false;
-      return true;
-    }),
+  const visibleSignals = (await store.all("normalized_signal")).filter((signal) => {
+    const availableMs = Date.parse(signal.data.available_at);
+    if (!Number.isFinite(availableMs) || availableMs > stampMs) return false;
+    const review = signal.data.extraction?.reset_review;
+    if (review) {
+      const reviewCutoffMs = Date.parse(review.knowledge_cutoff);
+      if (!Number.isFinite(reviewCutoffMs) || reviewCutoffMs > evidenceCutoffMs) return false;
+      const anchorPublishedMs = Date.parse(signal.data.provenance?.source_published_at);
+      if (Number.isFinite(anchorPublishedMs) && anchorPublishedMs > evidenceCutoffMs) return false;
+      return signal.data.observation_refs.every((reference) => {
+        const obs = observations.get(`${reference.record_id}@${reference.revision}`);
+        if (!obs) return false;
+        const obsMs = evidenceObservedAt(obs);
+        return Number.isFinite(obsMs) && obsMs <= evidenceCutoffMs;
+      });
+    }
+    if (availableMs > evidenceCutoffMs) return false;
+    const firstSeenMs = Date.parse(signal.data.provenance?.first_seen_at);
+    if (Number.isFinite(firstSeenMs) && firstSeenMs > evidenceCutoffMs) return false;
+    return true;
+  });
+  const signals = selectSignalsPreservingConfirmedReviews(
+    visibleSignals.filter((signal) =>
+      matchesExtractorContract(signal, expectedExtractor) ||
+      isConfirmedResetReviewSignal(signal)
+    ),
+    visibleSignals,
   );
   const candidates = [...Map.groupBy(
     await store.all("event_candidate"),

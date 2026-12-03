@@ -2639,3 +2639,41 @@ test("optimizeViaS3 pulls dataset from S3, trains portable ridge bundle in pure 
   const active = await store.readActiveModel();
   assert.equal(active.artifact_hash, optimized.artifact_hash);
 });
+
+test("tar-archive supports extract tempParentDir (with read-only fallback) and safe hardlink staging", async (t) => {
+  const rootTmp = await fs.mkdtemp(path.join(os.tmpdir(), "reset-tar-b3-"));
+  t.after(() => fs.rm(rootTmp, { recursive: true, force: true }));
+
+  const srcDir = path.join(rootTmp, "src");
+  const blobDir = path.join(srcDir, "blobs");
+  await fs.mkdir(blobDir, { recursive: true });
+  const fileA = path.join(blobDir, "a.json");
+  const fileB = path.join(blobDir, "b-hardlink.json");
+  await fs.writeFile(fileA, '{"ok":true}\n', "utf8");
+  // Create an intentional hardlink in source to verify packer falls back to copyFile
+  // for duplicate inodes so tar never emits disallowed hardlink entries.
+  await fs.link(fileA, fileB);
+
+  const tarBuf = await packDirectoryToTarGz(srcDir, { tempParentDir: rootTmp });
+
+  // 1. Extract using writable tempParentDir on the data volume (zero /tmp spill)
+  const extractDir = path.join(rootTmp, "extracted");
+  const res1 = await extractTarGzToDirectory(tarBuf, extractDir, { tempParentDir: rootTmp });
+  assert.equal(res1.files, 2);
+  assert.equal(await fs.readFile(path.join(extractDir, "blobs", "a.json"), "utf8"), '{"ok":true}\n');
+  assert.equal(await fs.readFile(path.join(extractDir, "blobs", "b-hardlink.json"), "utf8"), '{"ok":true}\n');
+  const leftovers = (await fs.readdir(rootTmp)).filter((name) => name.startsWith(".tmp-tar-"));
+  assert.deepEqual(leftovers, [], "temporary tar directories must be cleaned up");
+
+  // 2. Read-only tempParentDir gracefully falls back to os.tmpdir()
+  const roParent = path.join(rootTmp, "ro-parent");
+  await fs.mkdir(roParent, { recursive: true });
+  await fs.chmod(roParent, 0o555);
+  try {
+    const extractDir2 = path.join(rootTmp, "extracted-ro-fallback");
+    const res2 = await extractTarGzToDirectory(tarBuf, extractDir2, { tempParentDir: roParent });
+    assert.equal(res2.files, 2);
+  } finally {
+    await fs.chmod(roParent, 0o755).catch(() => {});
+  }
+});

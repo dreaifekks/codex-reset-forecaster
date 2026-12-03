@@ -1242,4 +1242,15 @@ test("RSSHub isolates context_identities failures from core confirmation health 
   assert.equal(state.last_error, null);
   assert.match(state.last_warning ?? "", /AnthropicAI/);
   assert.equal(state.feeds.anthropicai.etag, "\"anth-etag-1\"");
+  assert.equal(state.feeds.anthropicai.last_attempt_at, "2026-08-01T10:40:00.000Z");
+
+  // 4. 5 minutes after the failure: AnthropicAI is ALSO throttled by last_attempt_at
+  //    (preventing 5-minute serial retry storms while a context account is down).
+  fetchedUsers.length = 0;
+  clock = new Date("2026-08-01T10:45:00.000Z");
+  const fourth = await provider.collect(store);
+  assert.deepEqual(fetchedUsers, ["thsottiaux"]);
+  assert.equal(fourth.context_skipped, 2);
+  assert.equal(fourth.health.ok, true);
+  assert.deepEqual(fourth.context_feed_errors, {});
 });

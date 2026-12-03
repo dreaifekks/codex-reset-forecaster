@@ -370,6 +370,7 @@ export async function pushDatasetToS3(
     });
     const archive = await packDirectoryToTarGz(workDir, {
       filter: nonTempFilter,
+      tempParentDir: store?.root ? path.resolve(store.root) : null,
     });
     const putResult = await s3.putObject(keys.dataset, archive, {
       contentType: "application/gzip",
@@ -413,7 +414,9 @@ export async function pullDatasetFromS3(
 
   const stagingDir = await fs.mkdtemp(path.join(os.tmpdir(), "reset-s3-dataset-pull-"));
   try {
-    const extracted = await extractTarGzToDirectory(downloaded.body, stagingDir);
+    const extracted = await extractTarGzToDirectory(downloaded.body, stagingDir, {
+      tempParentDir: path.dirname(absOutput),
+    });
     const manifestPath = path.join(stagingDir, "manifest.json");
     let manifest;
     try {
@@ -548,9 +551,21 @@ async function extractAndPublishDownloadedModel(
     mkdtempFn = fs.mkdtemp,
   },
 ) {
+  const tempParentDir = store?.root ? path.resolve(store.root) : null;
   let workDir;
   try {
-    workDir = await mkdtempFn(path.join(os.tmpdir(), "reset-s3-model-pull-"));
+    if (tempParentDir) {
+      try {
+        workDir = await mkdtempFn(path.join(tempParentDir, ".tmp-s3-model-pull-"));
+      } catch (error) {
+        if (!["EROFS", "EACCES", "EPERM", "ENOENT", "ENOTDIR"].includes(error.code)) {
+          throw error;
+        }
+      }
+    }
+    if (!workDir) {
+      workDir = await mkdtempFn(path.join(os.tmpdir(), "reset-s3-model-pull-"));
+    }
   } catch (error) {
     const wrapped = new Error(`Failed to create temp dir for model pull: ${error.message}`, {
       cause: error,
@@ -562,7 +577,7 @@ async function extractAndPublishDownloadedModel(
 
   try {
     try {
-      await extractFn(downloaded.body, workDir);
+      await extractFn(downloaded.body, workDir, { tempParentDir });
     } catch (error) {
       if (isLocalTransientFsError(error)) {
         error.localTransient = true;
@@ -1053,6 +1068,7 @@ export async function restoreSnapshotFromS3(
     const extracted = await extractTarGzToDirectory(downloaded.body, corePlan.stagingDir, {
       maxFiles,
       maxTotalBytes,
+      tempParentDir: path.dirname(corePlan.stagingDir),
     });
     const topEntries = await fs.readdir(corePlan.stagingDir, { withFileTypes: true });
     const presentDirs = new Set(

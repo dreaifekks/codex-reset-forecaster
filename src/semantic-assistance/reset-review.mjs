@@ -672,15 +672,24 @@ export async function reviewResetClaims(store, config, {
   clock = () => new Date(),
   fullHistory = false,
 } = {}) {
-  const policy = config.extractor.reset_review;
-  if (!policy?.enabled || !config.extractor.semantic_assistance.enabled) {
+  const policy = config.extractor?.reset_review;
+  if (!policy) {
+    return { reviewed: 0, confirmed: 0, pending: 0 };
+  }
+  const llmEnabled = Boolean(
+    policy.enabled && config.extractor?.semantic_assistance?.enabled,
+  );
+  const signals = await store.all("normalized_signal");
+  const hasStoredResetReviews = signals.some((signal) =>
+    Boolean(signal.data.extraction?.reset_review)
+  );
+  if (!llmEnabled && !hasStoredResetReviews) {
     return { reviewed: 0, confirmed: 0, pending: 0 };
   }
   const cutoff = new Date(now).toISOString();
   const cutoffMs = Date.parse(cutoff);
   const expectedExtractor = extractorContract(config);
   const observations = await store.all("raw_observation", { latestOnly: false });
-  const signals = await store.all("normalized_signal");
   const current = selectCurrentSignals(signals).filter((signal) =>
     matchesExtractorContract(signal, expectedExtractor)
   );
@@ -693,21 +702,77 @@ export async function reviewResetClaims(store, config, {
       })
     : allGrouped;
 
+  const statusIdByObsId = new Map();
+  for (const observation of observations) {
+    const id = statusId(observation);
+    if (id && !statusIdByObsId.has(observation.record_id)) {
+      statusIdByObsId.set(observation.record_id, id);
+    }
+  }
+  const latestCausalReviewByStatusId = new Map();
+  for (const signal of signals) {
+    const review = signal.data.extraction?.reset_review;
+    if (!review) continue;
+    const completedMs = Date.parse(review.completed_at);
+    const reviewCutoffMs = Date.parse(review.knowledge_cutoff);
+    if (
+      !Number.isFinite(completedMs) ||
+      completedMs > cutoffMs ||
+      !Number.isFinite(reviewCutoffMs) ||
+      reviewCutoffMs > cutoffMs
+    ) {
+      continue;
+    }
+    const sid =
+      signal.data.provenance?.canonical_source_url?.match(/\/status\/(\d+)/)?.[1] ??
+      statusIdByObsId.get(signal.data.observation_refs?.[0]?.record_id) ??
+      null;
+    if (!sid) continue;
+    const priorSignal = latestCausalReviewByStatusId.get(sid);
+    if (
+      !priorSignal ||
+      signal.created_at > priorSignal.created_at ||
+      (signal.created_at === priorSignal.created_at && signal.revision > priorSignal.revision)
+    ) {
+      latestCausalReviewByStatusId.set(sid, signal);
+    }
+  }
+
   const candidates = new Map();
   for (const observation of allGrouped.values()) {
     const id = statusId(observation);
     const age = cutoffMs - Date.parse(observation.data.published_at);
     if (!id || age < 0) continue;
-    if (!fullHistory && age > policy.lookback_days * 24 * HOUR && !cache.reviews[id]) continue;
+    const latestReviewSignal = latestCausalReviewByStatusId.get(id) ?? null;
+    const hasPriorConfirmed = Boolean(
+      (latestReviewSignal &&
+        latestReviewSignal.data.extraction?.reset_review?.decision === "confirmed" &&
+        latestReviewSignal.data.claim?.phase === "completed" &&
+        [LEGACY_RESET_REVIEW_POLICY_V2, RESET_REVIEW_POLICY].includes(
+          latestReviewSignal.data.extraction.reset_review.policy_version,
+        )) ||
+      (!latestReviewSignal &&
+        cache.reviews?.[id]?.decision === "confirmed" &&
+        !cache.reviews?.[id]?.disqualified_at),
+    );
+    if (!llmEnabled && !hasPriorConfirmed) continue;
+    if (
+      !fullHistory &&
+      age > policy.lookback_days * 24 * HOUR &&
+      !cache.reviews[id] &&
+      !hasPriorConfirmed
+    ) continue;
     if (!isObservationEligibleResetReviewAnchor(observation, allGrouped, primaryGrouped, config, authorityIds)) {
       continue;
     }
     candidates.set(id, observation);
   }
 
-  assessor ??= new OpenAICompatibleSemanticTimingAssessor({
-    policy: { ...config.extractor.semantic_assistance, maximum_input_chars: 24000 },
-  });
+  if (llmEnabled) {
+    assessor ??= new OpenAICompatibleSemanticTimingAssessor({
+      policy: { ...config.extractor.semantic_assistance, maximum_input_chars: 24000 },
+    });
+  }
   const summary = { reviewed: 0, confirmed: 0, pending: 0 };
   let cacheDirty = false;
   const expectedPolicyHash = hashLabel(resetReviewPolicy(config));
@@ -866,11 +931,18 @@ export async function reviewResetClaims(store, config, {
     const inputHash = hashLabel({ bundle, policy: resetReviewPolicy(config) });
     if (
       !prior?.disqualified_at &&
-      prior?.input_hash === inputHash &&
-      prior.decision === "confirmed" &&
-      existingCurrentSignal?.data?.claim?.phase === "completed"
+      existingCurrentSignal?.data?.claim?.phase === "completed" &&
+      existingCurrentSignal.data.extraction?.reset_review?.decision === "confirmed" &&
+      Date.parse(existingCurrentSignal.data.available_at) <= cutoffMs &&
+      resetReviewEvidenceValid(
+        existingCurrentSignal.data.extraction.reset_review,
+        anchor,
+        observations,
+        config,
+      ) &&
+      (prior?.input_hash === inputHash || !llmEnabled || !prior)
     ) {
-      if (prior.pending_recheck_after || prior.pending_input_hash) {
+      if (prior?.pending_recheck_after || prior?.pending_input_hash) {
         const cleaned = { ...prior };
         delete cleaned.pending_recheck_after;
         delete cleaned.pending_input_hash;
@@ -897,22 +969,14 @@ export async function reviewResetClaims(store, config, {
         reviewCutoffMs <= cutoffMs &&
         resetReviewEvidenceValid(review, anchor, observations, config);
     };
-    const priorConfirmedSignal = signals
-      .filter((signal) =>
-        isCausalPriorConfirmed(signal.data.extraction?.reset_review) &&
-        (
-          signal.data.observation_refs?.[0]?.record_id === anchor.record_id ||
-          signal.data.provenance?.canonical_source_url?.endsWith(`/status/${id}`)
-        )
-      )
-      .sort((left, right) =>
-        right.created_at.localeCompare(left.created_at) ||
-        right.revision - left.revision
-      )[0] ?? null;
+    const latestReviewSignal = latestCausalReviewByStatusId.get(id) ?? null;
+    const priorConfirmedSignal =
+      latestReviewSignal && isCausalPriorConfirmed(latestReviewSignal.data.extraction?.reset_review)
+        ? latestReviewSignal
+        : null;
     const priorConfirmedReview = !prior?.disqualified_at
-      ? (isCausalPriorConfirmed(prior)
-          ? prior
-          : priorConfirmedSignal?.data?.extraction?.reset_review ?? null)
+      ? (priorConfirmedSignal?.data?.extraction?.reset_review ??
+          (!latestReviewSignal && isCausalPriorConfirmed(prior) ? prior : null))
       : null;
 
     if (priorConfirmedReview && !bundle.incomplete) {
@@ -987,6 +1051,8 @@ export async function reviewResetClaims(store, config, {
         }
       }
     }
+
+    if (!llmEnabled) continue;
 
     if (!prior?.disqualified_at && prior?.input_hash === inputHash && prior.response_hash) {
       if (prior.pending_recheck_after || prior.pending_input_hash) {

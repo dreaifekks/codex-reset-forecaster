@@ -110,7 +110,7 @@
       "independent_evidence_groups": 2
     },
     "feature_summary": {
-      "feature_schema_version": "reset-features/0.3.1",
+      "feature_schema_version": "reset-features/0.3.2",
       "feature_vector_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
       "slot_count": 4,
       "feature_count": 14,

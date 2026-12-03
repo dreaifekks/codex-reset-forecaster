@@ -74,15 +74,16 @@ function visibleEvidence({
     cutoff,
     asOfMode,
   );
+  const asOfSignals = latestSignalsAsOf(signals, cutoff, asOfMode);
   const visibleSignals = selectCurrentSignals(
-    latestSignalsAsOf(signals, cutoff, asOfMode)
+    asOfSignals
       .filter((signal) =>
         matchesExtractorContract(signal, extractorContract(config))
       ),
   );
   const outcomeContext = buildOutcomeEligibilityContext({
     observations: visibleObservations,
-    signals: visibleSignals,
+    signals: asOfSignals,
     config,
   });
   const visibleOutcomes = latestOutcomesAsOf(outcomes, cutoff, asOfMode)

@@ -1190,7 +1190,7 @@ export class RsshubXProvider {
     };
   }
 
-  async collect(store, { forceContext = false } = {}) {
+  async collect(store) {
     const startedAt = new Date(this.now());
     const priorState = await store.readState(this.stateKey, {
       schema_version: STATE_VERSION,
@@ -1213,30 +1213,36 @@ export class RsshubXProvider {
         ));
       }
       // Context accounts are isolated: failures are recorded as warnings without
-      // failing Tibo's core feed or site health, and preserve the prior cursor.
+      // failing Tibo's core feed or site health, preserve the prior cursor, and
+      // throttle retries using last_attempt_at ?? last_success_at.
       const contextRefreshMs = this.contextRefreshIntervalMinutes * 60_000;
       const contextFeedErrors = {};
+      const contextFailedAttempts = new Map();
       let contextSkipped = 0;
       for (const identity of contextIdentities) {
         const key = identity.username.toLowerCase();
         const priorFeed = priorState.feeds?.[key] ?? {};
-        const lastSuccessMs = Date.parse(priorFeed.last_success_at ?? "");
+        const lastAttemptMs = Date.parse(
+          priorFeed.last_attempt_at ?? priorFeed.last_success_at ?? "",
+        );
         if (
-          !forceContext &&
           contextRefreshMs > 0 &&
-          priorFeed.valid_snapshot === true &&
-          Number.isFinite(lastSuccessMs) &&
-          startedAt.getTime() - lastSuccessMs < contextRefreshMs
+          Number.isFinite(lastAttemptMs) &&
+          startedAt.getTime() - lastAttemptMs < contextRefreshMs
         ) {
           contextSkipped += 1;
           continue;
         }
+        const attemptAtIso = new Date(this.now()).toISOString();
         try {
           feeds.push(await this.fetchFeed(identity, priorFeed));
         } catch (error) {
-          contextFeedErrors[identity.username] = String(
-            error?.message ?? error,
-          ).slice(0, 300);
+          const message = String(error?.message ?? error).slice(0, 300);
+          contextFeedErrors[identity.username] = message;
+          contextFailedAttempts.set(key, {
+            last_attempt_at: attemptAtIso,
+            last_error: message,
+          });
         }
       }
       const fetchedAt = new Date(this.now());
@@ -1279,10 +1285,19 @@ export class RsshubXProvider {
         nextFeeds[key] = {
           ...(nextFeeds[key] ?? {}),
           ...feed.cursor,
+          last_attempt_at: completedAt.toISOString(),
           last_success_at: completedAt.toISOString(),
+          last_error: null,
           last_not_modified_at: feed.notModified
             ? completedAt.toISOString()
             : nextFeeds[key]?.last_not_modified_at ?? null,
+        };
+      }
+      for (const [key, failure] of contextFailedAttempts) {
+        nextFeeds[key] = {
+          ...(nextFeeds[key] ?? {}),
+          last_attempt_at: failure.last_attempt_at,
+          last_error: failure.last_error,
         };
       }
       const warnings = [];

@@ -74,7 +74,8 @@ const COMPETITOR_IDENTITY_IDS = new Set([
   "org_deepseek",
   "org_mistral",
 ]);
-const RELEASE_TERMS = /\b(launch(?:ed|ing)?|release(?:d|s|ing)?|new model|announce(?:d|ment)?|rollout)\b/i;
+const RELEASE_TERMS =
+  /\b(?:launch(?:es|ed|ing)?|release(?:d|s|ing)?|new model|announce(?:s|d|ing|ment)?|introduc(?:e|es|ed|ing)|rollout|roll(?:ed|ing)?\s+out|(?:now|generally)\s+available|available\s+(?:now|today))\b/i;
 const NON_RELEASE_LAUNCH_CONTEXT = new RegExp([
   String.raw`\b(?:on|at|during|after|before)\s+(?:app\s+|client\s+)?launch\b`,
   String.raw`\b(?:fail(?:s|ed|ing)?|unable|can(?:not|['’]t))\s+to\s+launch\b`,
@@ -346,7 +347,7 @@ function competitiveStage(text) {
   if (/\b(?:general availability|generally available|\bga\b|available to (?:all|everyone))\b/i.test(text)) {
     return "general_availability";
   }
-  if (/\b(?:roll(?:ed|ing)? out|available now|launched|released)\b/i.test(text)) {
+  if (/\b(?:roll(?:ed|ing)?\s+out|now\s+available|available\s+(?:now|today)|launched|released)\b/i.test(text)) {
     return "rolled_out";
   }
   if (/\b(?:preview|beta|early access)\b/i.test(text)) return "preview";
@@ -446,7 +447,7 @@ function classifyPhase(text, eventType) {
   if (eventType === "competitor_model_release") {
     if (/\b(?:rumor|reportedly|unconfirmed)\b/i.test(text)) return "rumor";
     if (/\b(?:preview|beta|early access|announc(?:e|es|ed|ing|ement)|coming|soon)\b/i.test(text) &&
-        !/\b(?:available now|general availability|generally available|launched|released|rolled out)\b/i.test(text)) {
+        !/\b(?:now\s+available|available\s+(?:now|today)|general availability|generally available|launched|released|roll(?:ed|ing)?\s+out)\b/i.test(text)) {
       return "expected";
     }
     return "completed";

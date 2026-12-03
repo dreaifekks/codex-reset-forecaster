@@ -111,6 +111,11 @@ node src/cli.mjs batch s3-pull-model
 
 ## 5. Canonical Reprocessing (Safe Notification Cursors)
 
+When upgrading to a release with feature-schema or extractor changes, deploy the updated
+containers first and then run `batch reprocess --apply --baseline-notifications` followed
+by `batch optimize --publish` (and optional `collector-once --no-collect`) for a zero-gap
+cutover with aligned notification cursors.
+
 Always dry-run first, then apply with `--baseline-notifications` so re-adjudicated
 historical outcomes update cursors silently without sending historical alerts:
 

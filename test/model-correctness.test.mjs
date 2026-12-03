@@ -1599,11 +1599,11 @@ test("portable model compatibility rejects mismatched contracts, hashes, and non
     example_count: 200,
   }, {
     modelContractHash: currentContractHash,
-    featureSchemaVersion: "reset-features/0.3.1",
+    featureSchemaVersion: "reset-features/0.3.2",
   });
   assert.equal(assertPortableModel(portable, {
     featureNames: FEATURE_NAMES,
-    featureSchemaVersion: "reset-features/0.3.1",
+    featureSchemaVersion: "reset-features/0.3.2",
     modelContractHash: currentContractHash,
     requireConverged: true,
   }), true);

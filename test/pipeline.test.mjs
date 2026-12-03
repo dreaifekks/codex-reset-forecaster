@@ -607,10 +607,12 @@ test("covered end-to-end pipeline passes the meaningful 80% gate and serves the 
   assert.match(appScript, /实时来源正常/);
   assert.match(appScript, /负标签按审计延迟成熟/);
   assert.doesNotMatch(appScript, /data_quality\?\.score/);
-  assert.match(page, /app\.js\?v=v08-3/);
+  assert.match(page, /app\.js\?v=v08-4/);
   assert.doesNotMatch(page, /lite-mode-notice/);
   assert.doesNotMatch(appScript, /lite_mode/);
-  assert.match(page, /styles\.css\?v=v08-3/);
+  assert.match(page, /styles\.css\?v=v08-4/);
+  assert.match(appScript, /addEventListener\(\s*"pointerdown"/);
+  assert.match(appScript, /:focus-visible/);
   assert.match(
     page,
     /href="https:\/\/t\.me\/codex_reset_7day_bot"[\s\S]*?target="_blank"[\s\S]*?rel="noopener noreferrer"[\s\S]*?>Telegram Bot<\/a>/,
@@ -735,6 +737,8 @@ test("covered end-to-end pipeline passes the meaningful 80% gate and serves the 
     /script-src[^;]*https:\/\/static\.cloudflareinsights\.com\/beacon\.min\.js\//,
   );
   assert.match(contentSecurityPolicy, /connect-src[^;]*'self'/);
+  assert.match(contentSecurityPolicy, /connect-src[^;]*https:\/\/vibefriends\.com/);
+  assert.match(contentSecurityPolicy, /connect-src[^;]*https:\/\/\*\.vibefriends\.com/);
 
   const [allEventsResponse, reportingEventsResponse] = await Promise.all([
     fetch(`${base}/api/evaluation/events`),

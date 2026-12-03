@@ -334,7 +334,7 @@ export function buildPortableRidgeModel(legacyOrFitted, {
     trained_at: trainedAt ?? legacyOrFitted.trained_at ?? new Date().toISOString(),
     training_cutoff: resolvedCutoff,
     feature_schema_version: featureSchemaVersion ??
-      legacyOrFitted.feature_schema_version ?? "reset-features/0.3.1",
+      legacyOrFitted.feature_schema_version ?? "reset-features/0.3.2",
     feature_names: featureNames,
     model_contract_hash: modelContractHash ?? legacyOrFitted.model_contract_hash ??
       `sha256:${"0".repeat(64)}`,

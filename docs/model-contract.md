@@ -20,7 +20,7 @@ Node.js (`portable-model/1`, `ridge_logistic_hazard/1`).
   assertions (delayed daily-ledger absence); uncovered or pending-review hours are
   censored, never treated as negatives.
 
-## Feature Schema (`reset-features/0.3.1`, 14 Features)
+## Feature Schema (`reset-features/0.3.2`, 14 Features)
 
 All features use only signals with `available_at <= knowledge_cutoff`, collapsed by
 `independence_group_id` so reposts/quotes do not inflate counts:

@@ -69,7 +69,7 @@ async function makeTempWorkDir(tempParentDir = null) {
     try {
       return await fs.mkdtemp(path.join(path.resolve(tempParentDir), ".tmp-tar-"));
     } catch (error) {
-      if (!["EROFS", "EACCES", "EPERM", "ENOENT"].includes(error.code)) {
+      if (!["EROFS", "EACCES", "EPERM", "ENOENT", "ENOTDIR"].includes(error.code)) {
         throw error;
       }
     }
@@ -94,6 +94,7 @@ export function createTarGzPacker({
   let directories = 0;
   let uncompressedBytes = 0;
   const stagedDirs = new Set();
+  const stagedInodes = new Set();
   const orderedDepth1 = [];
   const seenDepth1 = new Set();
   const orderedDepth2 = [];
@@ -171,8 +172,21 @@ export function createTarGzPacker({
       await ensureDir(parent);
     }
     const destPath = path.join(staging, safeArchivePath);
-    await fs.copyFile(fullPath, destPath);
-    await fs.chmod(destPath, (stats.mode & 0o777) || 0o644).catch(() => {});
+    const inodeKey = `${stats.dev}:${stats.ino}`;
+    let linked = false;
+    if (!stagedInodes.has(inodeKey)) {
+      try {
+        await fs.link(fullPath, destPath);
+        stagedInodes.add(inodeKey);
+        linked = true;
+      } catch {
+        // Cross-device (EXDEV) or unsupported filesystem: fall back to copyFile.
+      }
+    }
+    if (!linked) {
+      await fs.copyFile(fullPath, destPath);
+      await fs.chmod(destPath, (stats.mode & 0o777) || 0o644).catch(() => {});
+    }
     recordMemberOrder(safeArchivePath);
     files += 1;
     uncompressedBytes += stats.size;
@@ -340,6 +354,7 @@ export async function extractTarGzToDirectory(
   {
     maxFiles = DEFAULT_MAX_FILES,
     maxTotalBytes = DEFAULT_MAX_TOTAL_BYTES,
+    tempParentDir = null,
   } = {},
 ) {
   const absTarget = path.resolve(targetDir);
@@ -348,7 +363,7 @@ export async function extractTarGzToDirectory(
     throw new Error("Empty tar.gz archive");
   }
 
-  const workDir = await fs.mkdtemp(path.join(os.tmpdir(), "reset-tar-extract-"));
+  const workDir = await makeTempWorkDir(tempParentDir);
   const archivePath = path.join(workDir, "archive.tar.gz");
   try {
     await fs.writeFile(archivePath, buf);

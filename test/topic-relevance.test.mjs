@@ -265,6 +265,30 @@ test("genuine target operations and ecosystem policy or release claims are relev
       text: "Claude Opus 5 launched at half the prior price.",
       reason: "competitive_model_release",
     },
+    {
+      text: "Introducing Claude Opus 5, our strongest coding model yet.",
+      reason: "competitive_model_release",
+    },
+    {
+      text: "Introducing Gemini 3 Pro for developers.",
+      reason: "competitive_model_release",
+    },
+    {
+      text: "Gemini 3 Pro is rolling out across the Gemini app.",
+      reason: "competitive_model_release",
+    },
+    {
+      text: "Claude Sonnet 5 is now available in Claude Code.",
+      reason: "competitive_model_release",
+    },
+    {
+      text: "Claude Opus 5 is available today in Claude Code.",
+      reason: "competitive_model_release",
+    },
+    {
+      text: "Gemini 3.5 Pro is generally available for all developers.",
+      reason: "competitive_model_release",
+    },
   ];
 
   for (const entry of cases) {

@@ -6,7 +6,10 @@ import {
   matchesExtractorContract,
 } from "../core/extractor-contract.mjs";
 import { evidenceObservedAt } from "../core/sources.mjs";
-import { selectCurrentSignals } from "./signal-selection.mjs";
+import {
+  isConfirmedResetReviewSignal,
+  selectSignalsPreservingConfirmedReviews,
+} from "./outcomes.mjs";
 
 const EVENT_LINK_GAP_MS = 2 * 3_600_000;
 const MAX_EVENT_SPAN_MS = 6 * 3_600_000;
@@ -221,34 +224,33 @@ export async function linkEventCandidates(store, config, {
         ]),
       )
     : null;
-  const signals = selectCurrentSignals(
-    allSignals.filter((signal) => {
-      const legacyConfirmedV2 =
-        signal.data.extraction?.reset_review?.policy_version === "authority-reset-review/2" &&
-        signal.data.extraction.reset_review.decision === "confirmed" &&
-        signal.data.claim?.phase === "completed" &&
-        signal.producer?.name === "rule-claim-extractor";
-      if (!matchesExtractorContract(signal, expectedExtractor) && !legacyConfirmedV2) return false;
-      const availableMs = Date.parse(signal.data.available_at);
-      if (!Number.isFinite(availableMs) || availableMs > asOfMs) return false;
-      const review = signal.data.extraction?.reset_review;
-      if (review) {
-        const reviewCutoffMs = Date.parse(review.knowledge_cutoff);
-        if (!Number.isFinite(reviewCutoffMs) || reviewCutoffMs > evidenceCutoffMs) return false;
-        const publishedMs = Date.parse(signal.data.provenance?.source_published_at);
-        if (Number.isFinite(publishedMs) && publishedMs > evidenceCutoffMs) return false;
-        return signal.data.observation_refs.every((reference) => {
-          const obs = observations?.get(`${reference.record_id}@${reference.revision}`);
-          if (!obs) return false;
-          const obsMs = evidenceObservedAt(obs);
-          return Number.isFinite(obsMs) && obsMs <= evidenceCutoffMs;
-        });
-      }
-      if (availableMs > evidenceCutoffMs) return false;
-      const firstSeenMs = Date.parse(signal.data.provenance?.first_seen_at);
-      if (Number.isFinite(firstSeenMs) && firstSeenMs > evidenceCutoffMs) return false;
-      return true;
-    }),
+  const visibleSignals = allSignals.filter((signal) => {
+    const availableMs = Date.parse(signal.data.available_at);
+    if (!Number.isFinite(availableMs) || availableMs > asOfMs) return false;
+    const review = signal.data.extraction?.reset_review;
+    if (review) {
+      const reviewCutoffMs = Date.parse(review.knowledge_cutoff);
+      if (!Number.isFinite(reviewCutoffMs) || reviewCutoffMs > evidenceCutoffMs) return false;
+      const publishedMs = Date.parse(signal.data.provenance?.source_published_at);
+      if (Number.isFinite(publishedMs) && publishedMs > evidenceCutoffMs) return false;
+      return signal.data.observation_refs.every((reference) => {
+        const obs = observations?.get(`${reference.record_id}@${reference.revision}`);
+        if (!obs) return false;
+        const obsMs = evidenceObservedAt(obs);
+        return Number.isFinite(obsMs) && obsMs <= evidenceCutoffMs;
+      });
+    }
+    if (availableMs > evidenceCutoffMs) return false;
+    const firstSeenMs = Date.parse(signal.data.provenance?.first_seen_at);
+    if (Number.isFinite(firstSeenMs) && firstSeenMs > evidenceCutoffMs) return false;
+    return true;
+  });
+  const signals = selectSignalsPreservingConfirmedReviews(
+    visibleSignals.filter((signal) =>
+      matchesExtractorContract(signal, expectedExtractor) ||
+      isConfirmedResetReviewSignal(signal)
+    ),
+    visibleSignals,
   ).filter((signal) =>
     ["quota_reset", "quota_refill", "capacity_restore"].includes(signal.data.claim.event_type)
   );

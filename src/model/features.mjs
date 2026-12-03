@@ -266,8 +266,9 @@ export function prepareAsOfFeatureContext({
       null,
       coverageAsOfMode,
     ));
+  const asOfSignals = latestSignalsAsOf(signals, cutoff, asOfMode);
   const signalRecords = selectCurrentSignals(
-    latestSignalsAsOf(signals, cutoff, asOfMode)
+    asOfSignals
       .filter((signal) => matchesExpectedExtractor(signal, expectedExtractor)),
   );
   const outcomeRecords = latestOutcomesAsOf(outcomes, cutoff, asOfMode);
@@ -289,7 +290,7 @@ export function prepareAsOfFeatureContext({
   );
   const outcomeEligibility = buildOutcomeEligibilityContext({
     observations: observationRecords,
-    signals: signalRecords,
+    signals: asOfSignals,
     config,
   });
   outcomeEligibility.expectedExtractor = expectedExtractor;

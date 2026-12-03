@@ -297,13 +297,9 @@ export async function exportTrainingBundle(store, config, {
   );
   const coverage = normalizeCoverageIntervals(evaluationCoverageAssertions);
 
-  const currentSignals = selectCurrentSignals(
-    latestSignalsAsOf(signals, cutoff, asOfMode),
-  );
-  const pendingReviewRanges = pendingResetReviewRanges(
-    latestSignalsAsOf(signals, cutoff, asOfMode),
-    config,
-  );
+  const asOfSignals = latestSignalsAsOf(signals, cutoff, asOfMode);
+  const currentSignals = selectCurrentSignals(asOfSignals);
+  const pendingReviewRanges = pendingResetReviewRanges(asOfSignals, config);
   const currentObservations = latestObservationsAsOf(
     observations,
     cutoff,
@@ -311,7 +307,7 @@ export async function exportTrainingBundle(store, config, {
   );
   const outcomeEligibility = buildOutcomeEligibilityContext({
     observations: currentObservations,
-    signals: currentSignals,
+    signals: asOfSignals,
     config,
   });
   const outcomeCandidates = latestOutcomesAsOf(
