@@ -6,8 +6,7 @@ import {
 import { assertCanonicalRecord } from "../core/validate-record.mjs";
 import { modelContractHash } from "./contract.mjs";
 import { FEATURE_NAMES } from "./features.mjs";
-import { assertModelCompatibility } from "./logistic-hazard.mjs";
-import { assertPortableModel, isPortableModel } from "./portable-model.mjs";
+import { assertPortableModel } from "./portable-model.mjs";
 
 export function assessPredictionIntegrity({
   prediction,
@@ -35,21 +34,12 @@ export function assessPredictionIntegrity({
     return { valid: false, reasons: ["prediction_model_missing"] };
   }
   try {
-    if (isPortableModel(modelArtifact)) {
-      assertPortableModel(modelArtifact, {
-        featureNames: FEATURE_NAMES,
-        featureSchemaVersion: config.feature_schema_version,
-        modelContractHash: modelContractHash(config),
-        requireConverged: true,
-      });
-    } else {
-      assertModelCompatibility(modelArtifact, {
-        featureNames: FEATURE_NAMES,
-        featureSchemaVersion: config.feature_schema_version,
-        modelContractHash: modelContractHash(config),
-        requireConverged: true,
-      });
-    }
+    assertPortableModel(modelArtifact, {
+      featureNames: FEATURE_NAMES,
+      featureSchemaVersion: config.feature_schema_version,
+      modelContractHash: modelContractHash(config),
+      requireConverged: true,
+    });
   } catch {
     reasons.push("prediction_model_incompatible");
   }

@@ -17,10 +17,8 @@ import {
   formatHistory,
   formatLastReset,
   formatNotificationEvent,
-  formatOperationsAlert,
   formatProbabilityNotification,
   formatSubscription,
-  formatTraffic,
   formatUnavailableForecast,
   parseTelegramCommand,
 } from "./format.mjs";
@@ -139,19 +137,6 @@ function eventTopic(event) {
     .toLowerCase();
 }
 
-function operationsAlertIdentity(alert) {
-  const value = alert?.alert_id ?? alert?.id;
-  if (
-    typeof value !== "string" ||
-    value.length < 1 ||
-    value.length > 256 ||
-    !/^[A-Za-z0-9._:@/-]+$/.test(value)
-  ) {
-    throw new TypeError("Operations alert has an invalid alert id");
-  }
-  return value;
-}
-
 function assertDeliverableEvent(event) {
   eventIdentity(event);
   const topic = eventTopic(event);
@@ -213,7 +198,7 @@ export class TelegramBotRuntime {
         this.logger.warn?.(
           `telegram command menu registration failed (${scope.type}): ${safeMessage(
             error,
-            [this.config.token, this.config.operationsToken],
+            [this.config.token],
           )}`,
         );
       }
@@ -320,33 +305,6 @@ export class TelegramBotRuntime {
     }
   }
 
-  async #currentTrafficText(signal) {
-    if (!this.config.operationsToken) {
-      return this.#tr(
-        "运维监控尚未配置，无法读取请求量与容量状态。",
-        "Operations monitoring is not configured, so request and capacity status is unavailable.",
-      );
-    }
-    try {
-      const [traffic, botState] = await Promise.all([
-        this.forecaster.getTraffic({ signal }),
-        this.stateStore.read(),
-      ]);
-      return formatTraffic(traffic, {
-        timeZone: this.config.displayTimeZone,
-        botState,
-        now: this.now,
-        locale: this.botLocale,
-      });
-    } catch (error) {
-      if (error?.code === "ABORTED") throw error;
-      return this.#tr(
-        "暂时无法读取请求量与容量状态，请稍后再试。",
-        "Request and capacity status is temporarily unavailable. Please try again later.",
-      );
-    }
-  }
-
   async #commandAction(update, signal) {
     const message = update.message;
     const authorization = this.#authorized(message);
@@ -377,7 +335,6 @@ export class TelegramBotRuntime {
     const { chatId } = authorization;
     let text;
     let subscriptionChange = null;
-    let adminOnlyReply = false;
     if (command.name === "forecast" || command.name === "report") {
       if (command.argument) {
         text = this.#tr(
@@ -523,24 +480,6 @@ export class TelegramBotRuntime {
               "The dynamic subscription was cancelled.",
             );
       }
-    } else if (["traffic", "capacity"].includes(command.name)) {
-      if (
-        authorization.scope !== "private" ||
-        authorization.admin !== true
-      ) {
-        text = this.#tr(
-          "此运维命令只对管理员私聊开放。",
-          "This operations command is available only in an administrator's private chat.",
-        );
-      } else if (command.argument) {
-        text = this.#tr(
-          `用法：/${command.name}`,
-          `Usage: /${command.name}`,
-        );
-      } else {
-        adminOnlyReply = true;
-        text = await this.#currentTrafficText(signal);
-      }
     } else if (["about", "info"].includes(command.name)) {
       text = command.argument
         ? this.#tr(`用法：/${command.name}`, `Usage: /${command.name}`)
@@ -550,13 +489,11 @@ export class TelegramBotRuntime {
           });
     } else if (["help", "start"].includes(command.name)) {
       text = formatHelp({
-        admin: authorization.admin,
         group: authorization.scope === "group",
         locale: this.botLocale,
       });
     } else {
       text = formatHelp({
-        admin: authorization.admin,
         group: authorization.scope === "group",
         locale: this.botLocale,
       });
@@ -564,7 +501,7 @@ export class TelegramBotRuntime {
     return {
       job: {
         id: `command:${update.update_id}`,
-        kind: adminOnlyReply ? "admin_command" : "command",
+        kind: "command",
         chatId,
         text,
       },
@@ -848,124 +785,6 @@ export class TelegramBotRuntime {
     };
   }
 
-  async pollOperationsAlertsOnce({ signal = null } = {}) {
-    if (!this.config.operationsAlertsEnabled) {
-      return { disabled: true, alerts: 0, jobs: 0 };
-    }
-    let state = await this.stateStore.read();
-    let cursor = state.operations_alert_baseline_initialized
-      ? state.operations_alert_cursor
-      : null;
-    let totalAlerts = 0;
-    let totalJobs = 0;
-    let resetOccurred = false;
-    for (let page = 0; page < 5; page += 1) {
-      const result = await this.forecaster.getOperationsAlerts(cursor, { signal });
-      if (!state.operations_alert_baseline_initialized) {
-        await this.stateStore.baselineOperationsAlerts(result.cursor);
-        return { baseline: true, alerts: result.alerts.length, jobs: 0 };
-      }
-      if (result.resetRequired) {
-        const resetAt = this.now();
-        const generation = state.operations_alert_generation + 1;
-        const expiresAt = new Date(resetAt.getTime() + 24 * 60 * 60 * 1_000)
-          .toISOString();
-        const priorCursor = state.operations_alert_cursor ?? "none";
-        const jobs = [...this.config.adminUserIds].map((chatId) => ({
-          id: [
-            "operations:cursor-reset",
-            `g${generation}`,
-            result.resetReason,
-            priorCursor,
-            result.cursor,
-            resetAt.toISOString(),
-            chatId,
-          ].join(":"),
-          kind: "operations_alert",
-          chatId,
-          expiresAt,
-          text: this.botLocale === "en"
-            ? [
-                "Capacity operations alert (admin only)",
-                "Operations-alert cursor safely rebuilt [warning]",
-                "",
-                result.resetReason === "retention_gap"
-                  ? "The bot fell behind the origin's retention range. The gap was recorded, and replay continues from the earliest retained alert."
-                  : "The origin alert state moved backward. The gap was recorded, and polling continues from the current tail.",
-              ].join("\n")
-            : [
-                "容量运维提醒（仅管理员）",
-                "运维告警游标已安全重建 [warning]",
-                "",
-                result.resetReason === "retention_gap"
-                  ? "Bot 落后于源站保留范围；已记录缺口并从仍保留的最早告警继续回放。"
-                  : "源站告警状态发生回退；已记录缺口并从当前尾部继续。",
-              ].join("\n"),
-        }));
-        totalJobs += await this.stateStore.resetOperationsAlertBaseline({
-          cursor: result.cursor,
-          reason: result.resetReason,
-          generation,
-          jobs,
-        });
-        this.logger.error?.(
-          `operations alert cursor reset: ${result.resetReason}`,
-        );
-        resetOccurred = true;
-        state = await this.stateStore.read();
-        cursor = state.operations_alert_cursor;
-        if (result.resetReason === "retention_gap") continue;
-        return {
-          baseline: true,
-          reset: true,
-          alerts: totalAlerts,
-          jobs: totalJobs,
-        };
-      }
-      const jobs = [];
-      for (const alert of result.alerts) {
-        const alertId = operationsAlertIdentity(alert);
-        const expiresAt = Date.parse(alert?.expires_at ?? "");
-        if (!Number.isFinite(expiresAt)) {
-          throw new TypeError("Operations alert has an invalid expires_at");
-        }
-        if (expiresAt <= this.now().getTime()) continue;
-        for (const chatId of this.config.adminUserIds) {
-          jobs.push({
-            id: [
-              "operations",
-              `g${state.operations_alert_generation}`,
-              alertId,
-              chatId,
-            ].join(":"),
-            kind: "operations_alert",
-            chatId,
-            expiresAt: alert.expires_at,
-            text: formatOperationsAlert(alert, {
-              timeZone: this.config.displayTimeZone,
-              locale: this.botLocale,
-            }),
-          });
-        }
-      }
-      totalAlerts += result.alerts.length;
-      totalJobs += await this.stateStore.commitOperationsAlerts({
-        cursor: result.cursor,
-        jobs,
-      });
-      cursor = result.cursor;
-      if (!result.hasMore) {
-        return {
-          baseline: resetOccurred,
-          ...(resetOccurred ? { reset: true } : {}),
-          alerts: totalAlerts,
-          jobs: totalJobs,
-        };
-      }
-    }
-    throw new Error("Operations alert pagination exceeded the safe page limit");
-  }
-
   #jobAuthorized(job, state) {
     if (job.kind === "admin_command") {
       return this.config.adminUserIds.has(job.chat_id);
@@ -975,10 +794,6 @@ export class TelegramBotRuntime {
         return this.config.allowedGroupChatIds.has(job.chat_id);
       }
       return !this.config.blockedUserIds.has(job.chat_id);
-    }
-    if (job.kind === "operations_alert") {
-      return this.config.operationsAlertsEnabled &&
-        this.config.adminUserIds.has(job.chat_id);
     }
     if (!this.#notificationRecipientAllowed(job.chat_id, state)) return false;
     const dynamic = state.dynamic_subscriptions[job.chat_id] ?? null;
@@ -1008,12 +823,7 @@ export class TelegramBotRuntime {
     if (job.status === "dead") return true;
     const expiresAt = Date.parse(job.expires_at ?? "");
     if (Number.isFinite(expiresAt) && expiresAt <= this.now().getTime()) {
-      await this.stateStore.markDead(
-        job.id,
-        job.kind === "operations_alert"
-          ? "operations_alert_expired"
-          : "event_expired",
-      );
+      await this.stateStore.markDead(job.id, "event_expired");
       return true;
     }
     try {
@@ -1032,10 +842,7 @@ export class TelegramBotRuntime {
         });
         return false;
       }
-      const errorText = safeMessage(error, [
-        this.config.token,
-        this.config.operationsToken,
-      ]);
+      const errorText = safeMessage(error, [this.config.token]);
       const terminalStatus = error instanceof TelegramApiError &&
         [400, 403].includes(error.status);
       if (
@@ -1057,12 +864,7 @@ export class TelegramBotRuntime {
           Number.isFinite(expiresAt) &&
           retryAt.getTime() >= expiresAt
         ) {
-          await this.stateStore.markDead(
-            job.id,
-            job.kind === "operations_alert"
-              ? "operations_alert_expired"
-              : "event_expired",
-          );
+          await this.stateStore.markDead(job.id, "event_expired");
         } else {
           await this.stateStore.markRetry(job.id, {
             notBefore: retryAt.toISOString(),
@@ -1085,10 +887,7 @@ export class TelegramBotRuntime {
         if (signal.aborted || error?.code === "ABORTED") break;
         failures += 1;
         this.logger.error?.(
-          `telegram ${name} failed: ${safeMessage(error, [
-            this.config.token,
-            this.config.operationsToken,
-          ])}`,
+          `telegram ${name} failed: ${safeMessage(error, [this.config.token])}`,
         );
         const backoff = Math.min(60_000, 1_000 * (2 ** Math.min(failures, 6)));
         await this.sleep(backoff, signal);
@@ -1133,14 +932,6 @@ export class TelegramBotRuntime {
         signal,
       ),
     ];
-    if (this.config.operationsAlertsEnabled) {
-      this.#loops.push(this.#loop(
-        "operations alert polling",
-        () => this.pollOperationsAlertsOnce({ signal }),
-        this.config.operationsAlertPollIntervalMs,
-        signal,
-      ));
-    }
   }
 
   async stop() {

@@ -24,13 +24,6 @@ function integer(value, name, { minimum, maximum }) {
   return parsed;
 }
 
-function boolean(value, name, fallback = false) {
-  const normalized = String(value ?? fallback).trim().toLowerCase();
-  if (["true", "1", "yes", "on"].includes(normalized)) return true;
-  if (["false", "0", "no", "off"].includes(normalized)) return false;
-  throw new TypeError(`${name} must be a boolean`);
-}
-
 function origin(value, name, fallback) {
   const parsed = new URL(String(value ?? fallback));
   if (
@@ -137,33 +130,6 @@ async function readToken(tokenFile) {
   return token;
 }
 
-async function readOperationsToken(tokenFile) {
-  if (!tokenFile) return null;
-  const metadata = await fs.stat(tokenFile);
-  if (!metadata.isFile()) {
-    throw new TypeError(
-      "FORECASTER_OPERATIONS_TOKEN_FILE must name a regular file",
-    );
-  }
-  if (![0o400, 0o600].includes(metadata.mode & 0o777)) {
-    throw new Error(
-      "FORECASTER_OPERATIONS_TOKEN_FILE mode must be 0400 or 0600",
-    );
-  }
-  if (metadata.size < 32 || metadata.size > 1_024) {
-    throw new RangeError("Forecaster operations token file has an invalid size");
-  }
-  const token = (await fs.readFile(tokenFile, "utf8")).trim();
-  if (
-    token.length < 32 ||
-    token.length > 512 ||
-    /\s|[\u0000-\u001f\u007f]/.test(token)
-  ) {
-    throw new TypeError("Forecaster operations token file has an invalid value");
-  }
-  return token;
-}
-
 export function telegramStatePath(env = process.env) {
   const stateDir = path.resolve(
     String(env.TELEGRAM_BOT_DATA_DIR ?? DEFAULT_STATE_DIR),
@@ -210,20 +176,6 @@ export async function loadTelegramConfig({ env = process.env } = {}) {
   subset(staticExperimentalChatIds, staticRecipientIds,
     "TELEGRAM_EXPERIMENTAL_CHAT_IDS");
 
-  const operationsTokenFile = String(
-    env.FORECASTER_OPERATIONS_TOKEN_FILE ?? "",
-  ).trim();
-  const operationsAlertsEnabled = boolean(
-    env.TELEGRAM_OPERATIONS_ALERTS_ENABLED,
-    "TELEGRAM_OPERATIONS_ALERTS_ENABLED",
-    false,
-  );
-  if (operationsAlertsEnabled && !operationsTokenFile) {
-    throw new TypeError(
-      "FORECASTER_OPERATIONS_TOKEN_FILE is required when operations alerts are enabled",
-    );
-  }
-
   const stateDir = path.dirname(telegramStatePath(env));
   return {
     token: await readToken(tokenFile),
@@ -249,13 +201,6 @@ export async function loadTelegramConfig({ env = process.env } = {}) {
     allowedGroupChatIds,
     staticNotificationChatIds,
     staticExperimentalChatIds,
-    operationsTokenFile: operationsTokenFile
-      ? path.resolve(operationsTokenFile)
-      : null,
-    operationsToken: await readOperationsToken(
-      operationsTokenFile ? path.resolve(operationsTokenFile) : null,
-    ),
-    operationsAlertsEnabled,
     botLocale: normalizeTelegramLocale(env.TELEGRAM_BOT_LOCALE),
     displayTimeZone: displayTimeZone(env.TELEGRAM_DISPLAY_TIME_ZONE),
     longPollTimeoutSeconds: integer(
@@ -287,11 +232,6 @@ export async function loadTelegramConfig({ env = process.env } = {}) {
       env.TELEGRAM_HEARTBEAT_INTERVAL_MS ?? 30_000,
       "TELEGRAM_HEARTBEAT_INTERVAL_MS",
       { minimum: 1_000, maximum: 60_000 },
-    ),
-    operationsAlertPollIntervalMs: integer(
-      env.TELEGRAM_OPERATIONS_ALERT_POLL_INTERVAL_MS ?? 60_000,
-      "TELEGRAM_OPERATIONS_ALERT_POLL_INTERVAL_MS",
-      { minimum: 5_000, maximum: 3_600_000 },
     ),
     commandRateLimit: integer(
       env.TELEGRAM_COMMAND_RATE_LIMIT ?? 12,

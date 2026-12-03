@@ -361,7 +361,6 @@ export class TelegramClient {
 export class ForecasterClient {
   constructor({
     apiBase,
-    operationsToken = null,
     fetchImpl = globalThis.fetch,
     requestTimeoutMs = 15_000,
     maxResponseBytes = DEFAULT_MAX_RESPONSE_BYTES,
@@ -373,30 +372,12 @@ export class ForecasterClient {
     this.fetch = fetchImpl;
     this.requestTimeoutMs = requestTimeoutMs;
     this.maxResponseBytes = maxResponseBytes;
-    this.operationsToken = operationsToken === null
-      ? null
-      : String(operationsToken);
-    if (
-      this.operationsToken !== null &&
-      (this.operationsToken.length < 32 ||
-        this.operationsToken.length > 512 ||
-        /\s|[\u0000-\u001f\u007f]/.test(this.operationsToken))
-    ) {
-      throw new TypeError("Forecaster operations token is invalid");
-    }
   }
 
   async #get(url, {
     signal = null,
     acceptedStatuses = [200],
-    operations = false,
   } = {}) {
-    if (operations && !this.operationsToken) {
-      throw new ForecasterApiError(
-        "Forecaster operations access is not configured",
-        { code: "OPERATIONS_NOT_CONFIGURED" },
-      );
-    }
     const request = requestSignal(this.requestTimeoutMs, signal);
     try {
       let response;
@@ -405,9 +386,6 @@ export class ForecasterClient {
           method: "GET",
           headers: {
             accept: "application/json",
-            ...(operations
-              ? { authorization: `Bearer ${this.operationsToken}` }
-              : {}),
           },
           redirect: "error",
           signal: request.signal,
@@ -695,91 +673,5 @@ export class ForecasterClient {
       resetRequired: false,
       resetReason: null,
     };
-  }
-
-
-  async getTraffic(options = {}) {
-    return (
-      await this.#get(new URL("/api/operations/traffic", this.base), {
-        ...options,
-        operations: true,
-      })
-    ).payload;
-  }
-
-  async getOperationsAlerts(after = null, options = {}) {
-    const target = new URL("/api/operations/traffic/alerts", this.base);
-    const afterCursor = after === null
-      ? null
-      : notificationCursor(after, "Operations alert request cursor");
-    if (afterCursor !== null) {
-      target.searchParams.set("after", String(afterCursor));
-    }
-    const response = await this.#get(target, {
-      ...options,
-      operations: true,
-      acceptedStatuses: [200, 409],
-    });
-    const payload = response.payload;
-    if (response.status === 409) {
-      try {
-        const cursor = notificationCursor(
-          payload?.cursor,
-          "Operations alert reset cursor",
-        );
-        if (
-          payload?.error !== "operations_alert_cursor_reset_required" ||
-          !["ahead_of_tail", "retention_gap"].includes(payload?.reason) ||
-          typeof payload.cursor !== "number" ||
-          payload.next_cursor !== String(cursor) ||
-          payload.has_more !== false
-        ) throw new Error("invalid operations reset response");
-        return {
-          alerts: [],
-          cursor: String(cursor),
-          hasMore: false,
-          resetRequired: true,
-          resetReason: payload.reason,
-        };
-      } catch (error) {
-        if (error instanceof ForecasterApiError) throw error;
-        throw new ForecasterApiError(
-          "Forecaster operations alert reset response is invalid",
-          { code: "INVALID_RESPONSE" },
-        );
-      }
-    }
-    if (!Array.isArray(payload?.alerts)) {
-      throw new ForecasterApiError(
-        "Forecaster operations alert response is invalid",
-        { code: "INVALID_RESPONSE" },
-      );
-    }
-    let cursor;
-    try {
-      const numericCursor = notificationCursor(
-        payload.cursor,
-        "Operations alert cursor",
-      );
-      if (
-        typeof payload.cursor !== "number" ||
-        typeof payload.next_cursor !== "string" ||
-        payload.next_cursor !== String(numericCursor) ||
-        typeof payload.has_more !== "boolean" ||
-        (afterCursor === null && (payload.alerts.length > 0 || payload.has_more)) ||
-        (afterCursor !== null && numericCursor < afterCursor) ||
-        (payload.has_more && afterCursor !== null && numericCursor <= afterCursor)
-      ) {
-        throw new Error("inconsistent operations alert cursor response");
-      }
-      cursor = String(numericCursor);
-    } catch (error) {
-      if (error instanceof ForecasterApiError) throw error;
-      throw new ForecasterApiError(
-        "Forecaster operations alert cursor is invalid",
-        { code: "INVALID_RESPONSE" },
-      );
-    }
-    return { alerts: payload.alerts, cursor, hasMore: payload.has_more };
   }
 }

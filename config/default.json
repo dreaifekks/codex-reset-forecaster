@@ -54,80 +54,6 @@
     "quota_bucket": null
   },
   "providers": {
-    "x": {
-      "enabled": false,
-      "freshness_max_age_hours": 2.5,
-      "base_url": "https://api.x.com/2",
-      "token_file": null,
-      "search_endpoint": "/tweets/search/recent",
-      "max_pages_per_poll": 10,
-      "max_retries": 2,
-      "coverage_safety_lag_seconds": 0,
-      "outcome_exhaustiveness_contract": null,
-      "backfill_start": null,
-      "exclude_replies": false,
-      "confirmation_identities": [
-        {
-          "username": "thsottiaux",
-          "identity_id": "person_tibo_sottiaux",
-          "source_role": "product_lead"
-        }
-      ],
-      "context_identities": [
-        {
-          "username": "OpenAI",
-          "identity_id": "org_openai",
-          "source_role": "official"
-        }
-      ],
-      "context_queries": [
-        "(Codex OR OpenAI) (reset OR usage limits OR capacity OR outage) -is:retweet",
-        "(Claude OR Gemini OR Grok) (launch OR model OR usage limits) -is:retweet"
-      ]
-    },
-    "x_search_gateway": {
-      "enabled": false,
-      "freshness_max_age_hours": 7,
-      "refresh_interval_minutes": 360,
-      "quota_exhaustion_cooldown_minutes": 360,
-      "base_url": "http://127.0.0.1:8788",
-      "upstream_provider": "grokbuild",
-      "token_file": null,
-      "request_timeout_ms": 260000,
-      "limit": 20,
-      "state_prefix": "codex-reset-forecaster",
-      "confirmation_identities": [
-        {
-          "username": "thsottiaux",
-          "identity_id": "person_tibo_sottiaux",
-          "source_role": "product_lead"
-        }
-      ],
-      "context_identities": [
-        {
-          "username": "OpenAI",
-          "identity_id": "org_openai",
-          "source_role": "official"
-        }
-      ],
-      "queries": [
-        {
-          "name": "tibo-reset-signals",
-          "query": "from:thsottiaux (Codex OR ChatGPT Work) (reset OR usage limits OR quota)",
-          "handles": ["thsottiaux"]
-        },
-        {
-          "name": "codex-impact-lifecycle",
-          "query": "(Codex OR \"ChatGPT Work\") (bug OR broken OR crash OR error OR failed OR failing OR stuck OR hanging OR unusable OR outage OR degraded OR latency OR \"usage drain\" OR \"quota wrong\" OR \"reset not working\" OR security OR vulnerability OR privacy OR leaked OR exposed OR compromised OR credential OR token OR secret OR \"API key\" OR \"private data\" OR \"data loss\" OR lost OR corrupted OR overwrote OR overwritten OR truncated OR compatibility OR incompatible OR incompatibility OR \"version mismatch\" OR regression OR investigating OR reproduced OR widespread OR workaround OR mitigating OR fixed OR fixing OR patched OR patching OR resolved OR \"working again\" OR \"back online\" OR \"back up\" OR \"back to normal\" OR recovered OR recovering OR restored OR restoring OR rollback OR \"rolled back\" OR \"rolling back\" OR \"still broken\")",
-          "handles": []
-        },
-        {
-          "name": "competitor-model-releases",
-          "query": "(\"Claude Code\" OR Claude OR Gemini OR Grok OR DeepSeek OR Mistral) (\"new model\" OR launched OR released OR \"general availability\" OR rollout OR preview)",
-          "handles": []
-        }
-      ]
-    },
     "rsshub_x_timeline": {
       "enabled": false,
       "provider_name": "rsshub_x_timeline",
@@ -140,6 +66,7 @@
       "max_response_bytes": 2097152,
       "request_timeout_ms": 20000,
       "refresh_interval_minutes": 5,
+      "context_refresh_interval_minutes": 30,
       "confirmation_identities": [
         {
           "username": "thsottiaux",
@@ -173,16 +100,9 @@
       "context_identities": []
     }
   },
-  "impact_tracking": {
-    "version": "impact-episode-policy/1",
-    "enabled": true,
-    "cluster_gap_hours": 72,
-    "active_evidence_ttl_hours": 24,
-    "freshness_half_life_hours": 36
-  },
   "model": {
     "family": "ridge_logistic_discrete_time_hazard",
-    "outcome_coverage_providers": ["x"],
+    "outcome_coverage_providers": ["historical_monitor"],
     "lambda": 2.0,
     "learning_rate": 0.08,
     "gradient_tolerance": 0.00001,

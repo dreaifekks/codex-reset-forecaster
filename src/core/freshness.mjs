@@ -3,7 +3,6 @@ import { requiredSourceProviderIds } from "./sources.mjs";
 
 const HOUR_MS = 3_600_000;
 const EXPECTED_FORECAST_HOURS = 168;
-const EXACT_GATEWAY_UPSTREAMS = new Set(["socialdata"]);
 
 const DYNAMIC_FORECAST_BLOCKERS = new Set([
   "forecast_missing",
@@ -23,12 +22,6 @@ function finiteTimestamp(value) {
   return Number.isFinite(parsed) ? parsed : null;
 }
 
-function isExactGatewayUpstream(upstream) {
-  return EXACT_GATEWAY_UPSTREAMS.has(
-    String(upstream ?? "grokbuild").trim().toLowerCase(),
-  );
-}
-
 export function providerStateKey(name) {
   return `${name.replaceAll("_", "-")}-provider`;
 }
@@ -38,35 +31,22 @@ function canonicalProviderId(name, provider, state) {
   if (typeof provider.provider_name === "string" && provider.provider_name) {
     return provider.provider_name;
   }
-  if (name === "x_search_gateway") {
-    const upstream = state?.upstream_provider ?? provider.upstream_provider ?? "unknown";
-    return `x_search_gateway_${upstream}`;
-  }
   return name;
 }
 
 function providerRoles(name, provider, state, outcomeProviders) {
   const roles = new Set();
   const capabilities = new Set(provider.capabilities ?? []);
-  const upstream = state?.upstream_provider ?? provider.upstream_provider ?? null;
   const providerId = canonicalProviderId(name, provider, state);
-  const isExactGateway =
-    name === "x_search_gateway" &&
-    isExactGatewayUpstream(upstream);
   if (outcomeProviders.has(providerId)) roles.add("required_outcome");
   if (
-    (outcomeProviders.has(providerId) && name !== "x_search_gateway") ||
-    name === "x" ||
+    outcomeProviders.has(providerId) ||
     capabilities.has("exact_evidence") ||
-    name.includes("historical") ||
-    isExactGateway
+    name.includes("historical")
   ) roles.add("exact");
   if (
     capabilities.has("context_discovery") ||
-    name === "x_search_gateway" ||
-    (provider.context_identities?.length ?? 0) > 0 ||
-    (provider.context_queries?.length ?? 0) > 0 ||
-    (provider.queries?.length ?? 0) > 0
+    (provider.context_identities?.length ?? 0) > 0
   ) roles.add("context");
   return [...roles];
 }

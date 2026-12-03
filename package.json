@@ -26,10 +26,9 @@
     "s3:pull-dataset": "node --disable-warning=ExperimentalWarning src/cli.mjs batch s3-pull-dataset",
     "s3:push-model": "node --disable-warning=ExperimentalWarning src/cli.mjs batch s3-push-model",
     "s3:pull-model": "node --disable-warning=ExperimentalWarning src/cli.mjs batch s3-pull-model",
+    "s3:optimize": "node --disable-warning=ExperimentalWarning src/cli.mjs batch s3-optimize",
     "s3:backup": "node --disable-warning=ExperimentalWarning src/cli.mjs batch s3-backup",
     "s3:restore": "node --disable-warning=ExperimentalWarning src/cli.mjs batch s3-restore",
-    "migrate:v1": "node --disable-warning=ExperimentalWarning src/cli.mjs migrate-v1",
-    "migrate:v2": "node --disable-warning=ExperimentalWarning src/cli.mjs migrate-v2",
     "web-push:generate-keys": "node scripts/generate-vapid-keys.mjs"
   },
   "dependencies": {

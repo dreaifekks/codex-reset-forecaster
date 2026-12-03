@@ -1,24 +1,15 @@
 import { pendingResetReviewRanges } from "../semantic-assistance/reset-review.mjs";
 import { addHours, floorHour, toUtcIso } from "../core/time.mjs";
 import { normalizeCoverageIntervals } from "../pipeline/coverage.mjs";
-import { FEATURE_NAMES, featureVectorAt, featuresToArray } from "./features.mjs";
-import { assertModelCompatibility, trainLogisticHazard } from "./logistic-hazard.mjs";
+import { featureVectorAt, featuresToArray } from "./features.mjs";
 import { confirmationIdentityIds } from "../core/sources.mjs";
 import { extractorContract } from "../core/extractor-contract.mjs";
-import {
-  calibratorPolicy,
-  evaluationContractHash,
-  MODEL_ARTIFACT_VERSION,
-  modelContractHash,
-  modelVersionFor,
-  trainingAlgorithmSignature,
-} from "./contract.mjs";
 import { selectCurrentSignals } from "../pipeline/signal-selection.mjs";
 import {
   buildOutcomeEligibilityContext,
   isEligibleConfirmedOutcome,
 } from "../pipeline/outcomes.mjs";
-import { hashLabel, sha256, stableStringify } from "../core/hash.mjs";
+import { hashLabel } from "../core/hash.mjs";
 import {
   AS_OF_MODE,
   asOfModeForEvidence,
@@ -320,139 +311,4 @@ export async function buildTrainingExamples(store, config, {
     asOfMode: resolvedAsOfMode,
     coverageAsOfMode: resolvedCoverageAsOfMode,
   };
-}
-
-export async function trainChallenger(store, config, options = {}) {
-  const {
-    persist = true,
-    ...datasetOptions
-  } = options;
-  const dataset = await buildTrainingExamples(store, config, {
-    ...datasetOptions,
-    minimumEventCount: config.model.minimum_outcomes,
-  });
-  if (dataset.eventCount < config.model.minimum_outcomes) {
-    throw new Error(
-      `Need at least ${config.model.minimum_outcomes} confirmed covered outcomes; found ${dataset.eventCount}`,
-    );
-  }
-  const model = trainLogisticHazard(dataset.examples, FEATURE_NAMES, {
-    lambda: config.model.lambda,
-    initialStep: config.model.learning_rate,
-    gradientTolerance: config.model.gradient_tolerance,
-    objectiveTolerance: config.model.objective_tolerance,
-    hessianStep: config.model.hessian_step,
-    standardizedFeatureClip: config.model.standardized_feature_clip,
-    maxIterations: config.model.max_iterations,
-    coefficientPriors: config.model.coefficient_priors,
-    featureSupportPolicy: config.model.feature_support,
-  });
-  if (!model.converged) {
-    throw new Error(
-      `Challenger optimization did not converge (${model.stop_reason}; ` +
-      `gradient_norm=${model.gradient_norm})`,
-    );
-  }
-  const fitArtifactHash = model.artifact_hash;
-  const contractHash = modelContractHash(config);
-  const algorithmSignature = trainingAlgorithmSignature(config);
-  const versionIdentity = modelVersionFor({
-    fitArtifactHash,
-    modelContractHash: contractHash,
-    algorithmSignature,
-  });
-  const modelFields = { ...model };
-  delete modelFields.artifact_hash;
-  const trainingOutcomeSnapshotRefs = dataset.outcomeSnapshot
-    .map((entry) => ({ ...entry }))
-    .sort((left, right) =>
-      left.record_id.localeCompare(right.record_id) || left.revision - right.revision,
-    );
-  const trainingCoverageAssertionRefs = dataset.coverageAssertionSnapshot
-    .map((assertion) => ({
-      assertion_id: assertion.assertion_id,
-      revision: assertion.revision,
-      data_hash: hashLabel(assertion),
-    }))
-    .sort((left, right) =>
-      left.assertion_id.localeCompare(right.assertion_id) || left.revision - right.revision,
-    );
-  const outcomeKeys = trainingOutcomeSnapshotRefs.map(
-    (entry) => `${entry.record_id}@${entry.revision}`,
-  );
-  const coverageKeys = trainingCoverageAssertionRefs.map(
-    (entry) => `${entry.assertion_id}@${entry.revision}`,
-  );
-  if (
-    new Set(outcomeKeys).size !== outcomeKeys.length ||
-    trainingOutcomeSnapshotRefs.some((entry) =>
-      typeof entry.data_hash !== "string" || entry.data_hash.length === 0
-    )
-  ) {
-    throw new Error("Training outcome lineage must contain unique exact revisions with hashes");
-  }
-  if (
-    new Set(coverageKeys).size !== coverageKeys.length ||
-    trainingCoverageAssertionRefs.some((entry) =>
-      typeof entry.data_hash !== "string" || entry.data_hash.length === 0
-    )
-  ) {
-    throw new Error("Training coverage lineage must contain unique exact revisions with hashes");
-  }
-  const artifact = {
-    artifact_version: MODEL_ARTIFACT_VERSION,
-    model_version: versionIdentity.modelVersion,
-    version_policy_hash: versionIdentity.versionPolicyHash,
-    trained_at: new Date().toISOString(),
-    training_cutoff: dataset.trainingCutoff,
-    training_as_of_mode: dataset.asOfMode,
-    training_coverage_as_of_mode: dataset.coverageAsOfMode,
-    feature_schema_version: config.feature_schema_version,
-    taxonomy_version: config.taxonomy_version,
-    deduplication_version: config.deduplication_version,
-    extractor_model: extractorContract(config).model,
-    extractor_model_version: extractorContract(config).model_version,
-    extractor_prompt_version: extractorContract(config).prompt_version,
-    extractor_semantic_policy_hash: extractorContract(config).semantic_policy_hash,
-    config_hash: config.config_hash,
-    model_contract_hash: contractHash,
-    evaluation_contract_hash: evaluationContractHash(config),
-    training_algorithm_signature: algorithmSignature,
-    training_hyperparameters: {
-      lambda: config.model.lambda,
-      initial_step: config.model.learning_rate,
-      gradient_tolerance: config.model.gradient_tolerance,
-      objective_tolerance: config.model.objective_tolerance,
-      hessian_step: config.model.hessian_step,
-      standardized_feature_clip: config.model.standardized_feature_clip,
-      max_iterations: config.model.max_iterations,
-      coefficient_prior_policy: model.coefficient_prior_policy,
-      coefficient_priors: structuredClone(config.model.coefficient_priors),
-      feature_support: structuredClone(config.model.feature_support),
-    },
-    training_outcome_snapshot_refs: trainingOutcomeSnapshotRefs,
-    training_outcome_snapshot_hash: hashLabel(trainingOutcomeSnapshotRefs),
-    training_coverage_assertion_refs: trainingCoverageAssertionRefs,
-    training_coverage_assertion_snapshot_hash:
-      hashLabel(trainingCoverageAssertionRefs),
-    fit_artifact_hash: fitArtifactHash,
-    ...modelFields,
-    calibrator_version: calibratorPolicy(config).version,
-    calibrator: {
-      ...calibratorPolicy(config),
-      fitted: false,
-      reason: "identity_policy_until_versioned_oof_calibrator_is_available",
-      minimum_out_of_fold_events:
-        config.model.minimum_live_evaluation_events,
-    },
-  };
-  artifact.artifact_hash = sha256(stableStringify(artifact));
-  assertModelCompatibility(artifact, {
-    featureNames: FEATURE_NAMES,
-    featureSchemaVersion: config.feature_schema_version,
-    modelContractHash: modelContractHash(config),
-    requireConverged: true,
-  });
-  if (persist) await store.writeModel("challenger", artifact);
-  return { model: artifact, dataset };
 }

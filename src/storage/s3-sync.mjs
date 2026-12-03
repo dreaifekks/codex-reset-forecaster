@@ -4,6 +4,7 @@ import path from "node:path";
 import { hashLabel } from "../core/hash.mjs";
 import { isServingSnapshotUsable } from "../core/serving-snapshot-contract.mjs";
 import { exportTrainingBundle } from "../model/dataset-export.mjs";
+import { trainModelBundleFromDataset } from "../model/batch-train.mjs";
 import { publishModelBundle } from "../model/batch-publish.mjs";
 import {
   assertPortableModel,
@@ -11,7 +12,6 @@ import {
 } from "../model/portable-model.mjs";
 import {
   backupSqliteFile,
-  detectUnmigratedJsonlFiles,
   SqliteStore,
 } from "../store/sqlite-store.mjs";
 import {
@@ -682,6 +682,7 @@ export async function backupSnapshotToS3(
   const packer = createTarGzPacker({
     maxFiles,
     maxTotalBytes,
+    tempParentDir: tempDir ?? absDataDir,
   });
   const botsBackedUp = [];
   let coreFiles = 0;
@@ -1078,8 +1079,8 @@ export async function restoreSnapshotFromS3(
       );
     }
 
-    // Pre-swap SQLite integrity and legacy JSONL rejection so an incompatible or
-    // corrupt archive fails before mutating any live target directory.
+    // Pre-swap SQLite integrity verification so a corrupt archive fails before
+    // mutating any live target directory.
     const stagedSqlitePath = path.join(
       corePlan.stagingDir,
       "canonical",
@@ -1092,20 +1093,7 @@ export async function restoreSnapshotFromS3(
         throw error;
       },
     );
-    if (!hasStagedSqlite) {
-      const { legacyV2Files, legacyV1Files } = detectUnmigratedJsonlFiles(
-        corePlan.stagingDir,
-      );
-      const legacyFiles = [...legacyV2Files, ...legacyV1Files];
-      if (legacyFiles.length > 0) {
-        const hint = legacyV2Files.length > 0 ? "migrate-v2" : "migrate-v1";
-        throw new Error(
-          `Snapshot archive contains legacy JSONL canonical files (${legacyFiles.slice(0, 5).join(", ")}) ` +
-          `without canonical/canonical.sqlite. Legacy JSONL snapshots cannot be restored directly into SQLite runtime; ` +
-          `extract the archive and run ${hint} first.`,
-        );
-      }
-    } else {
+    if (hasStagedSqlite) {
       const verifyStore = new SqliteStore(corePlan.stagingDir, {
         readOnly: true,
         logger,
@@ -1586,4 +1574,63 @@ export async function syncS3AfterCollectorRound(
   }
 
   return summary;
+}
+
+/**
+ * Pure-Node remote training loop: pulls <prefix>datasets/latest.tar.gz into a
+ * temp directory, trains a portable-model/1 ridge bundle on Node CPU, and
+ * uploads <prefix>models/latest.tar.gz back to S3/R2. Requires no local store.
+ */
+export async function optimizeViaS3(
+  config,
+  {
+    now = new Date(),
+    client = null,
+    clientOptions = {},
+    computeBackend = "node-cpu",
+  } = {},
+) {
+  const runTime = new Date(now);
+  if (Number.isNaN(runTime.getTime())) {
+    throw new TypeError("Invalid s3-optimize timestamp");
+  }
+  const s3 = client ?? createS3ClientFromConfig(config, clientOptions);
+  const workDir = await fs.mkdtemp(path.join(os.tmpdir(), "reset-s3-optimize-"));
+  try {
+    const datasetDir = path.join(workDir, "dataset");
+    const bundleDir = path.join(workDir, "model-bundle");
+    const pulled = await pullDatasetFromS3(config, {
+      outputDir: datasetDir,
+      client: s3,
+    });
+    const trained = await trainModelBundleFromDataset({
+      datasetDir,
+      outputDir: bundleDir,
+      now: runTime,
+      computeBackend,
+    });
+    const pushed = await pushModelBundleToS3(config, {
+      bundleDir,
+      client: s3,
+    });
+    return {
+      ok: true,
+      dataset: {
+        key: pulled.key,
+        etag: pulled.etag,
+        knowledge_cutoff: pulled.manifest.knowledge_cutoff,
+        counts: pulled.manifest.counts,
+      },
+      model_version: trained.model.model_version,
+      artifact_hash: trained.model.artifact_hash,
+      architecture: trained.model.architecture,
+      compute_backend: trained.model.compute_backend,
+      validation_status: trained.model.validation_status,
+      metrics: trained.evaluation_summary.metrics,
+      gate: trained.evaluation_summary.gate,
+      pushed,
+    };
+  } finally {
+    await fs.rm(workDir, { recursive: true, force: true }).catch(() => {});
+  }
 }

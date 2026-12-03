@@ -26,22 +26,6 @@ function merge(base, override) {
   return result;
 }
 
-function validateXOutcomeExhaustivenessContract(config) {
-  const contract = config.providers.x.outcome_exhaustiveness_contract;
-  if (contract === null || contract === undefined) return;
-  if (
-    contract.version !== "x-outcome-exhaustiveness/1" ||
-    typeof contract.attestation_file !== "string" ||
-    contract.attestation_file.length === 0 ||
-    !/^sha256:[a-f0-9]{64}$/.test(contract.attestation_sha256 ?? "")
-  ) {
-    throw new TypeError(
-      "providers.x.outcome_exhaustiveness_contract must use the supported version and a pinned attestation file hash",
-    );
-  }
-  contract.attestation_file = path.resolve(root, contract.attestation_file);
-}
-
 function validateHistoricalMonitorCoverage(config) {
   const provider = config.providers.historical_monitor;
   if (
@@ -90,8 +74,7 @@ function validateSourcePolicies(config) {
   const validIds = (ids) => Array.isArray(ids) && ids.length > 0 &&
     new Set(ids).size === ids.length && ids.every((id) =>
       typeof id === "string" && Object.entries(config.providers).some(([name, provider]) =>
-        id === (provider.provider_name ?? name) ||
-        (name === "x_search_gateway" && id === `x_search_gateway_${provider.upstream_provider}`)
+        id === (provider.provider_name ?? name)
       )
     );
   if (required != null && !validIds(required)) {
@@ -108,7 +91,6 @@ function validateSourcePolicies(config) {
     (
       !validIds(policy.coverage_providers) ||
       policy.coverage_providers.some((provider) =>
-        String(provider).startsWith("x_search_gateway_") ||
         String(provider) === "rsshub_x_timeline"
       )
     )
@@ -136,13 +118,10 @@ function validateOutcomeCoverageProviders(config) {
   const providers = config.model?.outcome_coverage_providers;
   if (
     !Array.isArray(providers) ||
-    providers.some((provider) =>
-      String(provider).startsWith("x_search_gateway_") ||
-      String(provider) === "rsshub_x_timeline"
-    )
+    providers.some((provider) => String(provider) === "rsshub_x_timeline")
   ) {
     throw new TypeError(
-      "model.outcome_coverage_providers cannot use discovery-only gateway or RSSHub timeline providers because finite feeds are not exhaustive coverage",
+      "model.outcome_coverage_providers cannot use discovery-only RSSHub timeline providers because finite feeds are not exhaustive coverage",
     );
   }
 }
@@ -254,80 +233,15 @@ function validateRsshubXProvider(config) {
     provider.refresh_interval_minutes <= 0 ||
     !Array.isArray(provider.confirmation_identities) ||
     provider.confirmation_identities.length < 1 ||
-    !Array.isArray(provider.context_identities)
-  ) {
-    throw new TypeError(
-      "providers.rsshub_x_timeline must use its fixed exact-evidence, non-coverage contract",
-    );
-  }
-}
-
-function validateXSearchGatewayProvider(config) {
-  const provider = config.providers?.x_search_gateway;
-  const queries = provider?.queries;
-  const queryNames = Array.isArray(queries)
-    ? queries.map((query) => query?.name)
-    : [];
-  if (
-    !provider ||
-    typeof provider.enabled !== "boolean" ||
-    !Number.isFinite(provider.freshness_max_age_hours) ||
-    provider.freshness_max_age_hours <= 0 ||
-    !Number.isFinite(provider.refresh_interval_minutes) ||
-    provider.refresh_interval_minutes <= 0 ||
-    provider.refresh_interval_minutes > 1_440 ||
-    !Number.isInteger(provider.quota_exhaustion_cooldown_minutes) ||
-    provider.quota_exhaustion_cooldown_minutes < 1 ||
-    provider.quota_exhaustion_cooldown_minutes > 1_440 ||
-    typeof provider.base_url !== "string" ||
-    !/^https?:\/\//i.test(provider.base_url) ||
-    typeof provider.upstream_provider !== "string" ||
-    provider.upstream_provider.trim().length === 0 ||
-    !Number.isInteger(provider.request_timeout_ms) ||
-    provider.request_timeout_ms <= 0 ||
-    provider.request_timeout_ms > 600_000 ||
-    !Number.isInteger(provider.limit) ||
-    provider.limit < 1 ||
-    provider.limit > 100 ||
-    typeof provider.state_prefix !== "string" ||
-    provider.state_prefix.trim().length === 0 ||
-    !Array.isArray(provider.confirmation_identities) ||
-    provider.confirmation_identities.length < 1 ||
     !Array.isArray(provider.context_identities) ||
-    !Array.isArray(queries) ||
-    queries.length < 1 ||
-    new Set(queryNames).size !== queryNames.length ||
-    queries.some((query) =>
-      typeof query?.name !== "string" ||
-      query.name.trim().length === 0 ||
-      typeof query.query !== "string" ||
-      query.query.trim().length === 0 ||
-      (
-        query.handles !== undefined &&
-        (
-          !Array.isArray(query.handles) ||
-          query.handles.some((handle) => typeof handle !== "string")
-        )
-      ) ||
-      (
-        query.limit !== undefined &&
-        (
-          !Number.isInteger(query.limit) ||
-          query.limit < 1 ||
-          query.limit > 100
-        )
-      ) ||
-      (
-        query.search_type !== undefined &&
-        (
-          typeof query.search_type !== "string" ||
-          query.search_type.trim().length === 0
-        )
-      )
+    (
+      provider.context_refresh_interval_minutes !== undefined &&
+      (!Number.isFinite(provider.context_refresh_interval_minutes) ||
+        provider.context_refresh_interval_minutes <= 0)
     )
   ) {
     throw new TypeError(
-      "providers.x_search_gateway must declare a bounded refresh, non-empty uniquely named queries, and a valid gateway endpoint",
+      "providers.rsshub_x_timeline must use its fixed exact-evidence, non-coverage contract",
     );
   }
 }
@@ -384,27 +298,6 @@ function validateLiveForecastPromotionGuard(config) {
 
 function validateFeatureSupport(config) {
   assertFeatureSupportPolicy(config.model?.feature_support);
-}
-
-function validateImpactTracking(config) {
-  const policy = config.impact_tracking;
-  if (
-    policy?.version !== "impact-episode-policy/1" ||
-    typeof policy.enabled !== "boolean" ||
-    !Number.isFinite(policy.cluster_gap_hours) ||
-    policy.cluster_gap_hours <= 0 ||
-    policy.cluster_gap_hours > 336 ||
-    !Number.isFinite(policy.active_evidence_ttl_hours) ||
-    policy.active_evidence_ttl_hours <= 0 ||
-    policy.active_evidence_ttl_hours > 168 ||
-    !Number.isFinite(policy.freshness_half_life_hours) ||
-    policy.freshness_half_life_hours <= 0 ||
-    policy.freshness_half_life_hours > 336
-  ) {
-    throw new TypeError(
-      "impact_tracking must use the supported bounded impact-episode-policy/1",
-    );
-  }
 }
 
 function validatePublicationRuntime(config) {
@@ -593,12 +486,7 @@ function semanticProvidersForHash(providers) {
       verification_concurrency: _verificationConcurrency,
       ...rest
     } = provider;
-    if (name === "x_search_gateway" || name === "x") {
-      const { base_url: _baseUrl, ...semanticProvider } = rest;
-      normalized[name] = semanticProvider;
-    } else {
-      normalized[name] = rest;
-    }
+    normalized[name] = rest;
   }
   return normalized;
 }
@@ -723,31 +611,12 @@ export async function loadConfig({ configPath = process.env.RESET_CONFIG, overri
   if (process.env.S3_BOT_EN_DATA_DIR?.trim()) {
     s3Sync.bot_en_data_dir = process.env.S3_BOT_EN_DATA_DIR.trim();
   }
-  if (process.env.X_SEARCH_GATEWAY_ENABLED !== undefined) {
-    config.providers.x_search_gateway.enabled = process.env.X_SEARCH_GATEWAY_ENABLED === "true";
-  }
-  config.providers.x_search_gateway.base_url = process.env.X_SEARCH_GATEWAY_URL ??
-    config.providers.x_search_gateway.base_url;
-  config.providers.x_search_gateway.upstream_provider = process.env.X_SEARCH_GATEWAY_PROVIDER ??
-    config.providers.x_search_gateway.upstream_provider;
-  const gatewayTokenFile = process.env.X_SEARCH_GATEWAY_TOKEN_FILE ??
-    config.providers.x_search_gateway.token_file;
-  config.providers.x_search_gateway.token_file =
-    typeof gatewayTokenFile === "string" && gatewayTokenFile.trim().length > 0
-      ? gatewayTokenFile.trim()
-      : null;
   if (process.env.RSSHUB_X_ENABLED !== undefined) {
     config.providers.rsshub_x_timeline.enabled =
       process.env.RSSHUB_X_ENABLED === "true";
   }
   config.providers.rsshub_x_timeline.base_url = process.env.RSSHUB_BASE_URL ??
     config.providers.rsshub_x_timeline.base_url;
-  const xTokenFile = process.env.X_BEARER_TOKEN_FILE ??
-    config.providers.x.token_file;
-  config.providers.x.token_file =
-    typeof xTokenFile === "string" && xTokenFile.trim().length > 0
-      ? xTokenFile.trim()
-      : null;
   if (process.env.RESET_SEMANTIC_ASSISTANCE_ENABLED !== undefined) {
     config.extractor.semantic_assistance.enabled =
       process.env.RESET_SEMANTIC_ASSISTANCE_ENABLED === "true";
@@ -770,14 +639,6 @@ export async function loadConfig({ configPath = process.env.RESET_CONFIG, overri
   if (!config.timezone_database_version || config.timezone_database_version === "system") {
     config.timezone_database_version = "utc";
   }
-  if (process.env.X_ENABLED !== undefined) {
-    config.providers.x.enabled = process.env.X_ENABLED === "true";
-  } else if (process.env.X_BEARER_TOKEN) {
-    config.providers.x.enabled = true;
-  } else {
-    config.providers.x.enabled = Boolean(config.providers.x.enabled);
-  }
-  validateXOutcomeExhaustivenessContract(config);
   validateHistoricalMonitorCoverage(config);
   validateModelCalibrator(config);
   validateModelFeatureTransform(config);
@@ -789,13 +650,11 @@ export async function loadConfig({ configPath = process.env.RESET_CONFIG, overri
   validatePostOutcomeEvidence(config);
   validateLiveForecastPromotionGuard(config);
   validateFeatureSupport(config);
-  validateImpactTracking(config);
   validatePublicationRuntime(config);
   validateS3SyncRuntime(config);
   validateSchedulerInterval(config);
   validateSemanticAssistance(config);
   validateResetReview(config);
-  validateXSearchGatewayProvider(config);
   validateRsshubXProvider(config);
   config.config_hash = semanticConfigHash(config);
   return config;

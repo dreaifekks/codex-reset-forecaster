@@ -1,5 +1,3 @@
-import { XProvider } from "../providers/x-provider.mjs";
-import { XSearchGatewayProvider } from "../providers/x-search-gateway-provider.mjs";
 import { HistoricalMonitorProvider } from "../providers/historical-monitor-provider.mjs";
 import { RsshubXProvider } from "../providers/rsshub-x-provider.mjs";
 import {
@@ -360,25 +358,7 @@ export async function collectConfiguredProviders(store, config, {
       };
     }
   };
-  if (config.providers.x.enabled) {
-    addProvider(
-      "x",
-      "x",
-      instances.x ?? new XProvider({ config: config.providers.x, target: config.target }),
-      { mutatesCoverage: true },
-    );
-  }
-  if (config.providers.x_search_gateway.enabled) {
-    const provider = instances.x_search_gateway ?? new XSearchGatewayProvider({
-      config: config.providers.x_search_gateway,
-    });
-    addProvider(
-      "x_search_gateway",
-      provider.providerName,
-      provider,
-    );
-  }
-  if (config.providers.rsshub_x_timeline.enabled) {
+  if (config.providers.rsshub_x_timeline?.enabled) {
     const provider = instances.rsshub_x_timeline ?? new RsshubXProvider({
       config: config.providers.rsshub_x_timeline,
     });
@@ -388,7 +368,7 @@ export async function collectConfiguredProviders(store, config, {
       provider,
     );
   }
-  if (config.providers.historical_monitor.enabled) {
+  if (config.providers.historical_monitor?.enabled) {
     const provider = instances.historical_monitor ?? new HistoricalMonitorProvider({
       config: config.providers.historical_monitor,
       target: config.target,

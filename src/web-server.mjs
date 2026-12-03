@@ -1,10 +1,8 @@
 import http from "node:http";
 import { loadConfig } from "./core/config.mjs";
-import { computeProviderFreshnessFromStates } from "./core/freshness.mjs";
 import { DEMO_CONFIG_OVERRIDES } from "./demo/config.mjs";
 import { DeliveryStore } from "./store/delivery-store.mjs";
 import { createPublishedReader } from "./store/published-reader.mjs";
-import { createOperationsRuntime } from "./operations/runtime.mjs";
 import { createWebPushRuntime } from "./web-push/runtime.mjs";
 import { createRequestHandler } from "./web/app.mjs";
 
@@ -17,19 +15,6 @@ async function main() {
   const publishedReader = createPublishedReader(dataDir);
   const deliveryStore = new DeliveryStore(dataDir);
   await deliveryStore.init();
-
-  const operationsRuntime = await createOperationsRuntime({
-    store: deliveryStore,
-    providerFreshness: async (at) => {
-      const snapshot = await publishedReader.readServingSnapshot();
-      return computeProviderFreshnessFromStates(
-        snapshot?.provider_states ?? {},
-        config,
-        at,
-      );
-    },
-    logger: console,
-  });
 
   let webPushService = null;
   if (config.runtime?.web_push?.enabled === true) {
@@ -52,12 +37,9 @@ async function main() {
     publishedReader,
     config,
     webPushService,
-    trafficMonitor: operationsRuntime.monitor,
-    operationsService: operationsRuntime,
   });
 
   const server = http.createServer(handler);
-  operationsRuntime.start();
 
   await new Promise((resolve, reject) => {
     server.once("error", reject);
@@ -80,7 +62,6 @@ async function main() {
     await new Promise((resolve) => server.close(() => resolve()));
     webPushService?.stop?.();
     await webPushService?.waitForIdle?.().catch(() => {});
-    await operationsRuntime.stop().catch(() => {});
     process.exit(0);
   }
 

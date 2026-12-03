@@ -95,14 +95,6 @@ function defaultState(now) {
     last_update_poll_at: null,
     last_event_poll_at: null,
     last_forecast_input_poll_at: null,
-    last_operations_alert_poll_at: null,
-    operations_alert_cursor: null,
-    operations_alert_baseline_initialized: false,
-    operations_alert_generation: 0,
-    operations_alert_cursor_reset_at: null,
-    operations_alert_cursor_reset_reason: null,
-    last_operations_delivery_failure_at: null,
-    last_operations_delivery_failure_error: null,
     dynamic_subscriptions: {},
     outbox: [],
     delivery_keys: [],
@@ -160,7 +152,6 @@ function validateJob(job) {
       "admin_command",
       "event",
       "probability",
-      "operations_alert",
     ].includes(
       job.kind,
     ) ||
@@ -246,22 +237,6 @@ export function assertTelegramState(state) {
       !["ahead_of_tail", "retention_gap"].includes(
         state.forecast_input_cursor_reset_reason,
       )) ||
-    (state.operations_alert_cursor !== null &&
-      eventCursor(state.operations_alert_cursor, "operations alert cursor") !==
-        state.operations_alert_cursor) ||
-    typeof state.operations_alert_baseline_initialized !== "boolean" ||
-    !Number.isSafeInteger(state.operations_alert_generation) ||
-    state.operations_alert_generation < 0 ||
-    (state.operations_alert_cursor_reset_reason !== null &&
-      !["ahead_of_tail", "retention_gap"].includes(
-        state.operations_alert_cursor_reset_reason,
-      )) ||
-    (state.last_operations_delivery_failure_error !== null && (
-      typeof state.last_operations_delivery_failure_error !== "string" ||
-      state.last_operations_delivery_failure_error.length > 500
-    )) ||
-    ((state.last_operations_delivery_failure_at === null) !==
-      (state.last_operations_delivery_failure_error === null)) ||
     !state.dynamic_subscriptions ||
     Array.isArray(state.dynamic_subscriptions) ||
     !Array.isArray(state.outbox) ||
@@ -277,9 +252,6 @@ export function assertTelegramState(state) {
     "last_event_poll_at",
     "last_forecast_input_poll_at",
     "forecast_input_cursor_reset_at",
-    "last_operations_alert_poll_at",
-    "operations_alert_cursor_reset_at",
-    "last_operations_delivery_failure_at",
   ]) {
     if (state[field] !== null) iso(state[field], `state.${field}`);
   }
@@ -302,15 +274,22 @@ export async function readTelegramStateFile(filePath) {
   const state = JSON.parse(await fs.readFile(filePath, "utf8"));
   if (state?.schema_version === LEGACY_STATE_SCHEMA_VERSION) {
     state.schema_version = PREVIOUS_STATE_SCHEMA_VERSION;
-    state.last_operations_alert_poll_at = null;
-    state.operations_alert_cursor = null;
-    state.operations_alert_baseline_initialized = false;
   }
-  state.operations_alert_cursor_reset_at ??= null;
-  state.operations_alert_cursor_reset_reason ??= null;
-  state.operations_alert_generation ??= 0;
-  state.last_operations_delivery_failure_at ??= null;
-  state.last_operations_delivery_failure_error ??= null;
+  for (const legacyKey of [
+    "last_operations_alert_poll_at",
+    "operations_alert_cursor",
+    "operations_alert_baseline_initialized",
+    "operations_alert_generation",
+    "operations_alert_cursor_reset_at",
+    "operations_alert_cursor_reset_reason",
+    "last_operations_delivery_failure_at",
+    "last_operations_delivery_failure_error",
+  ]) {
+    delete state[legacyKey];
+  }
+  if (Array.isArray(state.outbox)) {
+    state.outbox = state.outbox.filter((job) => job?.kind !== "operations_alert");
+  }
   if (state.schema_version === PREVIOUS_STATE_SCHEMA_VERSION) {
     state.schema_version = PREVIOUS_SEMANTIC_DEDUPE_SCHEMA_VERSION;
     state.forecast_input_cursor = null;
@@ -765,78 +744,6 @@ export class TelegramStateStore {
     });
   }
 
-  baselineOperationsAlerts(cursor) {
-    return this.#mutate((state) => {
-      state.operations_alert_cursor = eventCursor(
-        cursor,
-        "operations alert cursor",
-      );
-      state.operations_alert_baseline_initialized = true;
-      state.last_operations_alert_poll_at = this.now().toISOString();
-    });
-  }
-
-  resetOperationsAlertBaseline({ cursor, reason, generation, jobs = [] }) {
-    return this.#mutate((state) => {
-      if (!["ahead_of_tail", "retention_gap"].includes(reason)) {
-        throw new TypeError("Telegram operations alert reset reason is invalid");
-      }
-      if (generation !== state.operations_alert_generation + 1) {
-        throw new RangeError("Telegram operations alert generation is invalid");
-      }
-      for (const job of jobs) {
-        if (job?.kind !== "operations_alert") {
-          throw new TypeError(
-            "Telegram operations reset batches may contain only operations_alert jobs",
-          );
-        }
-      }
-      state.operations_alert_generation = generation;
-      const added = addJobs(state, jobs, this.now());
-      state.operations_alert_cursor = eventCursor(
-        cursor,
-        "operations alert reset cursor",
-      );
-      state.operations_alert_baseline_initialized = true;
-      state.operations_alert_cursor_reset_at = this.now().toISOString();
-      state.operations_alert_cursor_reset_reason = reason;
-      state.last_operations_alert_poll_at = this.now().toISOString();
-      return added;
-    });
-  }
-
-  commitOperationsAlerts({ cursor, jobs = [] }) {
-    return this.#mutate((state) => {
-      for (const job of jobs) {
-        if (job?.kind !== "operations_alert") {
-          throw new TypeError(
-            "Telegram operations alert batches may contain only operations_alert jobs",
-          );
-        }
-      }
-      const added = addJobs(state, jobs, this.now());
-      const nextCursor = eventCursor(cursor, "operations alert cursor");
-      if (
-        state.operations_alert_cursor !== null &&
-        Number(nextCursor) < Number(state.operations_alert_cursor)
-      ) {
-        throw new RangeError(
-          "Telegram operations alert cursor cannot move backwards",
-        );
-      }
-      state.operations_alert_cursor = nextCursor;
-      state.operations_alert_baseline_initialized = true;
-      state.last_operations_alert_poll_at = this.now().toISOString();
-      return added;
-    });
-  }
-
-  recordOperationsAlertPoll() {
-    return this.#mutate((state) => {
-      state.last_operations_alert_poll_at = this.now().toISOString();
-    });
-  }
-
   heartbeat() {
     return this.#mutate((state) => {
       state.heartbeat_at = this.now().toISOString();
@@ -853,8 +760,6 @@ export class TelegramStateStore {
           item.not_before <= nowIso
         )
         .sort((left, right) =>
-          (right.kind === "operations_alert" ? 1 : 0) -
-            (left.kind === "operations_alert" ? 1 : 0) ||
           left.not_before.localeCompare(right.not_before) ||
           left.created_at.localeCompare(right.created_at) ||
           left.id.localeCompare(right.id)
@@ -915,13 +820,6 @@ export class TelegramStateStore {
       job.status = "dead";
       job.last_error = errorText;
       job.updated_at = updatedAt;
-      if (
-        job.kind === "operations_alert" &&
-        !["recipient_not_authorized", "subscription_removed"].includes(errorText)
-      ) {
-        state.last_operations_delivery_failure_at = updatedAt;
-        state.last_operations_delivery_failure_error = errorText;
-      }
       rememberJobDelivery(state, job);
     });
   }

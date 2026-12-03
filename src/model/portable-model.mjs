@@ -7,14 +7,8 @@ export const PORTABLE_MODEL_SCHEMA_VERSION = "portable-model/1";
 export const MODEL_BUNDLE_SCHEMA_VERSION = "model-bundle/1";
 export const OFFLINE_EVALUATION_SUMMARY_SCHEMA_VERSION = "offline-evaluation-summary/1";
 export const RIDGE_ARCHITECTURE = "ridge_logistic_hazard/1";
-export const MLP_ARCHITECTURE = "mlp_tabular_hazard/1";
-export const SUPPORTED_ARCHITECTURES = Object.freeze([
-  RIDGE_ARCHITECTURE,
-  MLP_ARCHITECTURE,
-]);
-const SUPPORTED_ACTIVATIONS = new Set(["relu", "gelu", "tanh", "silu", "linear"]);
+export const SUPPORTED_ARCHITECTURES = Object.freeze([RIDGE_ARCHITECTURE]);
 const CRITICAL_80 = 1.2815515655446004;
-const SQRT_2_OVER_PI = Math.sqrt(2 / Math.PI);
 
 export function sigmoid(value) {
   if (value >= 0) {
@@ -23,17 +17,6 @@ export function sigmoid(value) {
   }
   const exp = Math.exp(value);
   return exp / (1 + exp);
-}
-
-function activate(value, activation) {
-  if (activation === "linear") return value;
-  if (activation === "relu") return value > 0 ? value : 0;
-  if (activation === "tanh") return Math.tanh(value);
-  if (activation === "silu") return value * sigmoid(value);
-  if (activation === "gelu") {
-    return 0.5 * value * (1 + Math.tanh(SQRT_2_OVER_PI * (value + 0.044715 * value * value * value)));
-  }
-  throw new TypeError(`Unsupported MLP activation: ${activation}`);
 }
 
 export function computePortableModelHash(model) {
@@ -68,68 +51,6 @@ export function standardizePortableRow(model, row) {
     out[index] = clamp((raw - mean[index]) / scale[index], -clip, clip);
   }
   return out;
-}
-
-function mlpForwardLogit(layers, input) {
-  let vector = input;
-  for (let layerIndex = 0; layerIndex < layers.length; layerIndex += 1) {
-    const { weights, bias, activation } = layers[layerIndex];
-    const outDim = bias.length;
-    const next = new Array(outDim);
-    for (let o = 0; o < outDim; o += 1) {
-      const row = weights[o];
-      let sum = bias[o];
-      for (let i = 0; i < row.length; i += 1) {
-        sum += row[i] * vector[i];
-      }
-      next[o] = activate(sum, activation);
-    }
-    vector = next;
-  }
-  return vector[0];
-}
-
-function assertMlpLayers(layers, inputDim, label = "MLP") {
-  if (!Array.isArray(layers) || layers.length === 0) {
-    throw new TypeError(`${label} requires at least one layer`);
-  }
-  let expectedIn = inputDim;
-  for (let index = 0; index < layers.length; index += 1) {
-    const layer = layers[index];
-    if (
-      !layer ||
-      typeof layer !== "object" ||
-      !Array.isArray(layer.weights) ||
-      !Array.isArray(layer.bias) ||
-      !SUPPORTED_ACTIVATIONS.has(layer.activation)
-    ) {
-      throw new TypeError(`${label} layer ${index} is invalid`);
-    }
-    const outDim = layer.bias.length;
-    if (outDim < 1 || layer.weights.length !== outDim) {
-      throw new TypeError(`${label} layer ${index} weights/bias row count mismatch`);
-    }
-    for (let o = 0; o < outDim; o += 1) {
-      if (!Number.isFinite(layer.bias[o])) {
-        throw new TypeError(`${label} layer ${index} bias[${o}] is not finite`);
-      }
-      const row = layer.weights[o];
-      if (!Array.isArray(row) || row.length !== expectedIn) {
-        throw new TypeError(`${label} layer ${index} weight column count mismatch`);
-      }
-      for (let i = 0; i < row.length; i += 1) {
-        if (!Number.isFinite(row[i])) {
-          throw new TypeError(`${label} layer ${index} weight[${o}][${i}] is not finite`);
-        }
-      }
-    }
-    if (index === layers.length - 1) {
-      if (outDim !== 1 || layer.activation !== "linear") {
-        throw new TypeError(`${label} final layer must output 1 linear logit`);
-      }
-    }
-    expectedIn = outDim;
-  }
 }
 
 export function assertPortableModel(model, {
@@ -264,48 +185,36 @@ export function assertPortableModel(model, {
     throw new Error("Portable model parameters object is missing");
   }
 
-  if (model.architecture === RIDGE_ARCHITECTURE) {
+  if (
+    !Number.isFinite(params.intercept) ||
+    !Array.isArray(params.weights) ||
+    params.weights.length !== featureCount ||
+    !params.weights.every(Number.isFinite)
+  ) {
+    throw new Error("Ridge portable model intercept or weights are invalid");
+  }
+  const dim = featureCount + 1;
+  if (params.covariance !== undefined && params.covariance !== null) {
     if (
-      !Number.isFinite(params.intercept) ||
-      !Array.isArray(params.weights) ||
-      params.weights.length !== featureCount ||
-      !params.weights.every(Number.isFinite)
+      !Array.isArray(params.covariance) ||
+      params.covariance.length !== dim ||
+      !params.covariance.every(
+        (row) => Array.isArray(row) && row.length === dim && row.every(Number.isFinite),
+      )
     ) {
-      throw new Error("Ridge portable model intercept or weights are invalid");
+      throw new Error("Ridge portable model covariance matrix is invalid");
     }
-    const dim = featureCount + 1;
-    if (params.covariance !== undefined && params.covariance !== null) {
-      if (
-        !Array.isArray(params.covariance) ||
-        params.covariance.length !== dim ||
-        !params.covariance.every(
-          (row) => Array.isArray(row) && row.length === dim && row.every(Number.isFinite),
-        )
-      ) {
-        throw new Error("Ridge portable model covariance matrix is invalid");
-      }
-    }
+  }
+  if (
+    params.covariance_diagonal !== undefined &&
+    params.covariance_diagonal !== null
+  ) {
     if (
-      params.covariance_diagonal !== undefined &&
-      params.covariance_diagonal !== null
+      !Array.isArray(params.covariance_diagonal) ||
+      params.covariance_diagonal.length !== dim ||
+      !params.covariance_diagonal.every((v) => Number.isFinite(v) && v >= 0)
     ) {
-      if (
-        !Array.isArray(params.covariance_diagonal) ||
-        params.covariance_diagonal.length !== dim ||
-        !params.covariance_diagonal.every((v) => Number.isFinite(v) && v >= 0)
-      ) {
-        throw new Error("Ridge portable model covariance_diagonal is invalid");
-      }
-    }
-  } else if (model.architecture === MLP_ARCHITECTURE) {
-    assertMlpLayers(params.layers, featureCount, "Primary MLP");
-    if (params.ensemble !== undefined && params.ensemble !== null) {
-      if (!Array.isArray(params.ensemble)) {
-        throw new Error("MLP ensemble must be an array or null");
-      }
-      params.ensemble.forEach((member, idx) => {
-        assertMlpLayers(member?.layers, featureCount, `MLP ensemble[${idx}]`);
-      });
+      throw new Error("Ridge portable model covariance_diagonal is invalid");
     }
   }
 
@@ -328,98 +237,50 @@ export function predictPortableHazard(model, row) {
   const z = standardizePortableRow(model, row);
   const params = model.parameters;
 
-  if (model.architecture === RIDGE_ARCHITECTURE) {
-    let linear = params.intercept;
-    for (let index = 0; index < z.length; index += 1) {
-      linear += params.weights[index] * z[index];
-    }
-    const probability = sigmoid(linear);
-    if (!Number.isFinite(probability)) {
-      throw new Error("Portable ridge inference produced non-finite probability");
-    }
-    const x = [1, ...z];
-    let variance = null;
-    if (Array.isArray(params.covariance)) {
-      variance = 0;
-      for (let l = 0; l < x.length; l += 1) {
-        const covRow = params.covariance[l];
-        for (let r = 0; r < x.length; r += 1) {
-          variance += x[l] * covRow[r] * x[r];
-        }
-      }
-    } else if (Array.isArray(params.covariance_diagonal)) {
-      variance = 0;
-      for (let i = 0; i < x.length; i += 1) {
-        variance += x[i] * x[i] * params.covariance_diagonal[i];
+  let linear = params.intercept;
+  for (let index = 0; index < z.length; index += 1) {
+    linear += params.weights[index] * z[index];
+  }
+  const probability = sigmoid(linear);
+  if (!Number.isFinite(probability)) {
+    throw new Error("Portable ridge inference produced non-finite probability");
+  }
+  const x = [1, ...z];
+  let variance = null;
+  if (Array.isArray(params.covariance)) {
+    variance = 0;
+    for (let l = 0; l < x.length; l += 1) {
+      const covRow = params.covariance[l];
+      for (let r = 0; r < x.length; r += 1) {
+        variance += x[l] * covRow[r] * x[r];
       }
     }
-    if (variance === null || model.uncertainty?.status === "unavailable") {
-      return {
-        probability,
-        logit: linear,
-        interval80: null,
-        uncertainty: {
-          status: "unavailable",
-          reason: model.uncertainty?.reason ?? "model_covariance_unavailable",
-        },
-      };
+  } else if (Array.isArray(params.covariance_diagonal)) {
+    variance = 0;
+    for (let i = 0; i < x.length; i += 1) {
+      variance += x[i] * x[i] * params.covariance_diagonal[i];
     }
-    const standardError = Math.sqrt(Math.max(0, variance));
+  }
+  if (variance === null || model.uncertainty?.status === "unavailable") {
     return {
       probability,
       logit: linear,
-      interval80: [
-        sigmoid(linear - CRITICAL_80 * standardError),
-        sigmoid(linear + CRITICAL_80 * standardError),
-      ],
-      uncertainty: { status: "available" },
-    };
-  }
-
-  // MLP Tabular Hazard architecture
-  const primaryLogit = mlpForwardLogit(params.layers, z);
-  const ensemble = Array.isArray(params.ensemble) && params.ensemble.length >= 2
-    ? params.ensemble
-    : null;
-  if (!ensemble) {
-    const probability = sigmoid(primaryLogit);
-    if (!Number.isFinite(probability)) {
-      throw new Error("Portable MLP inference produced non-finite probability");
-    }
-    return {
-      probability,
-      logit: primaryLogit,
       interval80: null,
       uncertainty: {
         status: "unavailable",
-        reason: "single_mlp_without_ensemble",
+        reason: model.uncertainty?.reason ?? "model_covariance_unavailable",
       },
     };
   }
-
-  const memberLogits = ensemble.map((member) => mlpForwardLogit(member.layers, z));
-  const meanLogit = memberLogits.reduce((sum, v) => sum + v, 0) / memberLogits.length;
-  const variance = memberLogits.reduce(
-    (sum, v) => sum + (v - meanLogit) ** 2,
-    0,
-  ) / memberLogits.length;
-  const std = Math.sqrt(Math.max(0, variance));
-  const probability = sigmoid(meanLogit);
-  if (!Number.isFinite(probability)) {
-    throw new Error("Portable MLP ensemble inference produced non-finite probability");
-  }
+  const standardError = Math.sqrt(Math.max(0, variance));
   return {
     probability,
-    logit: meanLogit,
+    logit: linear,
     interval80: [
-      sigmoid(meanLogit - CRITICAL_80 * std),
-      sigmoid(meanLogit + CRITICAL_80 * std),
+      sigmoid(linear - CRITICAL_80 * standardError),
+      sigmoid(linear + CRITICAL_80 * standardError),
     ],
-    uncertainty: {
-      status: "available",
-      method: "mlp_ensemble_logit_spread",
-      ensemble_size: memberLogits.length,
-    },
+    uncertainty: { status: "available" },
   };
 }
 
@@ -541,49 +402,6 @@ export function buildPortableRidgeModel(legacyOrFitted, {
   return base;
 }
 
-/**
- * Unified inference helper that works seamlessly with BOTH portable-model/1
- * (ridge or MLP) and legacy linear model artifacts.
- */
 export function predictAnyModelHazard(model, row) {
-  if (isPortableModel(model)) {
-    return predictPortableHazard(model, row);
-  }
-  const clip = model.feature_transform?.standardized_feature_clip ?? Infinity;
-  const x = [1];
-  for (let index = 0; index < model.means.length; index += 1) {
-    x.push(clamp((row[index] - model.means[index]) / model.scales[index], -clip, clip));
-  }
-  let linear = 0;
-  for (let index = 0; index < x.length; index += 1) {
-    linear += model.weights[index] * x[index];
-  }
-  const probability = sigmoid(linear);
-  if (model.covariance === null || model.uncertainty?.status === "unavailable") {
-    return {
-      probability,
-      logit: linear,
-      interval80: null,
-      uncertainty: {
-        status: "unavailable",
-        reason: model.uncertainty?.reason ?? "model_covariance_unavailable",
-      },
-    };
-  }
-  let variance = 0;
-  for (let left = 0; left < x.length; left += 1) {
-    for (let right = 0; right < x.length; right += 1) {
-      variance += x[left] * (model.covariance?.[left]?.[right] ?? 0) * x[right];
-    }
-  }
-  const standardError = Math.sqrt(Math.max(0, variance));
-  return {
-    probability,
-    logit: linear,
-    interval80: [
-      sigmoid(linear - CRITICAL_80 * standardError),
-      sigmoid(linear + CRITICAL_80 * standardError),
-    ],
-    uncertainty: { status: "available" },
-  };
+  return predictPortableHazard(model, row);
 }

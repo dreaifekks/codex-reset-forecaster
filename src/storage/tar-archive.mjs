@@ -1,233 +1,21 @@
-import { once } from "node:events";
+import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
-import { Readable } from "node:stream";
-import zlib from "node:zlib";
+import { promisify } from "node:util";
 
-const BLOCK_SIZE = 512;
-const ZERO_BLOCK = Buffer.alloc(BLOCK_SIZE);
-const END_OF_ARCHIVE_ZEROS = Buffer.alloc(BLOCK_SIZE * 2);
-const READ_CHUNK_BYTES = 64 * 1024;
-const MAX_META_PAYLOAD_BYTES = 1024 * 1024; // 1 MiB cap for PAX/GNU long-name headers
+const execFileAsync = promisify(execFile);
 
 export const DEFAULT_MAX_FILES = 250_000;
 export const DEFAULT_MAX_TOTAL_BYTES = 4 * 1024 * 1024 * 1024; // 4 GiB
-
-function isAscii(text) {
-  for (let i = 0; i < text.length; i += 1) {
-    if (text.charCodeAt(i) > 0x7f) return false;
-  }
-  return true;
-}
-
-function writeOctal(buffer, offset, length, value) {
-  const numeric = Math.max(0, Math.floor(Number(value) || 0));
-  const oct = numeric.toString(8);
-  const digits = length - 1;
-  if (oct.length > digits) {
-    // Base-256 big-endian encoding with high bit set (POSIX/GNU extension)
-    buffer[offset] = 0x80;
-    let remaining = BigInt(numeric);
-    for (let i = length - 1; i >= 1; i -= 1) {
-      buffer[offset + i] = Number(remaining & 0xffn);
-      remaining >>= 8n;
-    }
-    return;
-  }
-  const padded = oct.padStart(digits, "0");
-  buffer.write(padded, offset, digits, "ascii");
-  buffer[offset + digits] = 0;
-}
-
-function parseOctalOrBase256(buffer, offset, length) {
-  const first = buffer[offset];
-  if (first & 0x80) {
-    let value = BigInt(first & 0x7f);
-    for (let i = 1; i < length; i += 1) {
-      value = (value << 8n) | BigInt(buffer[offset + i]);
-    }
-    const asNumber = Number(value);
-    if (!Number.isSafeInteger(asNumber) || asNumber < 0) {
-      throw new Error("Tar header integer exceeds safe range");
-    }
-    return asNumber;
-  }
-  const raw = readNullTerminated(buffer, offset, length).trim();
-  if (!raw) return 0;
-  if (!/^[0-7]+$/.test(raw)) {
-    throw new Error(`Invalid octal tar header field: ${raw}`);
-  }
-  return Number.parseInt(raw, 8);
-}
-
-function readNullTerminated(buffer, offset, length) {
-  let end = offset;
-  const max = offset + length;
-  while (end < max && buffer[end] !== 0) {
-    end += 1;
-  }
-  return buffer.subarray(offset, end).toString("utf8");
-}
-
-function computeHeaderChecksums(header) {
-  let unsignedSum = 0;
-  let signedSum = 0;
-  for (let i = 0; i < BLOCK_SIZE; i += 1) {
-    const byte = i >= 148 && i < 156 ? 0x20 : header[i];
-    unsignedSum += byte;
-    signedSum += byte > 127 ? byte - 256 : byte;
-  }
-  return { unsignedSum, signedSum };
-}
-
-function finalizeHeader(header) {
-  header.fill(0x20, 148, 156);
-  const { unsignedSum } = computeHeaderChecksums(header);
-  const oct = unsignedSum.toString(8).padStart(6, "0");
-  header.write(oct, 148, 6, "ascii");
-  header[154] = 0;
-  header[155] = 0x20;
-  return header;
-}
-
-function encodePaxRecord(keyword, value) {
-  const suffix = Buffer.from(` ${keyword}=${value}\n`, "utf8");
-  let total = suffix.length + 1;
-  while (true) {
-    const lenPrefix = Buffer.from(String(total), "ascii");
-    const candidate = lenPrefix.length + suffix.length;
-    if (candidate === total) {
-      return Buffer.concat([lenPrefix, suffix]);
-    }
-    total = candidate;
-  }
-}
-
-function parsePaxRecords(buf) {
-  const records = {};
-  let offset = 0;
-  while (offset < buf.length) {
-    const spaceIdx = buf.indexOf(0x20, offset);
-    if (spaceIdx === -1) break;
-    const lenStr = buf.subarray(offset, spaceIdx).toString("ascii");
-    if (!/^\d+$/.test(lenStr)) {
-      throw new Error("Malformed PAX header record length");
-    }
-    const len = Number.parseInt(lenStr, 10);
-    if (!Number.isInteger(len) || len <= 0 || offset + len > buf.length) {
-      throw new Error("Invalid PAX header record length");
-    }
-    const recordEnd = offset + len;
-    const lineEnd = buf[recordEnd - 1] === 0x0a ? recordEnd - 1 : recordEnd;
-    const eqIdx = buf.indexOf(0x3d, spaceIdx + 1);
-    if (eqIdx !== -1 && eqIdx < lineEnd) {
-      const key = buf.subarray(spaceIdx + 1, eqIdx).toString("utf8");
-      const val = buf.subarray(eqIdx + 1, lineEnd).toString("utf8");
-      records[key] = val;
-    }
-    offset = recordEnd;
-  }
-  return records;
-}
-
-function splitUstarPath(entryPath) {
-  if (!isAscii(entryPath)) return null;
-  if (entryPath.length <= 100) {
-    return { prefix: "", name: entryPath };
-  }
-  if (entryPath.length > 256) return null;
-  const maxPrefix = Math.min(155, entryPath.length - 1);
-  for (let idx = maxPrefix; idx > 0; idx -= 1) {
-    if (entryPath[idx] !== "/") continue;
-    const prefix = entryPath.slice(0, idx);
-    const name = entryPath.slice(idx + 1);
-    if (prefix.length <= 155 && name.length > 0 && name.length <= 100) {
-      return { prefix, name };
-    }
-  }
-  return null;
-}
-
-function buildHeaderBlock({ name, prefix = "", mode, size, mtime, typeflag }) {
-  const header = Buffer.alloc(BLOCK_SIZE);
-  header.write(name, 0, 100, "utf8");
-  writeOctal(header, 100, 8, mode);
-  writeOctal(header, 108, 8, 0);
-  writeOctal(header, 116, 8, 0);
-  writeOctal(header, 124, 12, size);
-  writeOctal(header, 136, 12, mtime);
-  header[156] = typeflag.charCodeAt(0);
-  header.write("ustar", 257, 5, "ascii");
-  header[262] = 0;
-  header.write("00", 263, 2, "ascii");
-  if (prefix) {
-    header.write(prefix, 345, 155, "utf8");
-  }
-  return finalizeHeader(header);
-}
-
-function padBlockSize(byteLength) {
-  const remainder = byteLength % BLOCK_SIZE;
-  return remainder === 0 ? 0 : BLOCK_SIZE - remainder;
-}
-
-function buildHeaderChunks({ entryPath, typeflag, mode, mtime, size }) {
-  const chunks = [];
-  const split = splitUstarPath(entryPath);
-  const needsPaxPath = split === null;
-  const needsPaxSize = size >= 0o77777777777;
-
-  if (needsPaxPath || needsPaxSize) {
-    const paxParts = [];
-    if (needsPaxPath) paxParts.push(encodePaxRecord("path", entryPath));
-    if (needsPaxSize) paxParts.push(encodePaxRecord("size", String(size)));
-    const paxPayload = Buffer.concat(paxParts);
-    const fallbackName = `PaxHeader/${path.posix.basename(entryPath).slice(0, 80)}`;
-    chunks.push(
-      buildHeaderBlock({
-        name: fallbackName,
-        mode: 0o644,
-        size: paxPayload.length,
-        mtime,
-        typeflag: "x",
-      }),
-    );
-    chunks.push(paxPayload);
-    const paxPad = padBlockSize(paxPayload.length);
-    if (paxPad > 0) chunks.push(ZERO_BLOCK.subarray(0, paxPad));
-  }
-
-  const ustarName = split
-    ? split.name
-    : entryPath.replace(/[^\x20-\x7e]/g, "_").slice(0, 99);
-  const ustarPrefix = split ? split.prefix : "";
-  chunks.push(
-    buildHeaderBlock({
-      name: ustarName,
-      prefix: ustarPrefix,
-      mode,
-      size,
-      mtime,
-      typeflag,
-    }),
-  );
-  return chunks;
-}
-
-function isAllZeroBlock(buffer, offset = 0) {
-  const end = offset + BLOCK_SIZE;
-  for (let i = offset; i < end; i += 1) {
-    if (buffer[i] !== 0) return false;
-  }
-  return true;
-}
+const TAR_MAX_BUFFER = 64 * 1024 * 1024;
 
 export function sanitizeArchiveEntryPath(rawPath) {
   if (typeof rawPath !== "string" || rawPath.length === 0) {
     throw new Error("Tar archive contains an empty entry path");
   }
-  if (rawPath.includes("\0")) {
-    throw new Error("Tar archive entry path contains NUL byte");
+  if (rawPath.includes("\0") || rawPath.includes("\r") || rawPath.includes("\n")) {
+    throw new Error("Tar archive entry path contains control character");
   }
   if (rawPath.includes("\\")) {
     throw new Error(`Tar archive entry path contains unsafe backslash: ${rawPath}`);
@@ -255,132 +43,144 @@ export function sanitizeArchiveEntryPath(rawPath) {
   return safeSegments.join("/");
 }
 
+async function runTar(args) {
+  const env = { ...process.env };
+  const locale = String(env.LC_ALL || env.LC_CTYPE || env.LANG || "").toLowerCase();
+  if (!locale.includes("utf")) {
+    env.LC_ALL = process.platform === "darwin" ? "en_US.UTF-8" : "C.UTF-8";
+  }
+  try {
+    return await execFileAsync("tar", args, {
+      encoding: "utf8",
+      maxBuffer: TAR_MAX_BUFFER,
+      env,
+    });
+  } catch (error) {
+    const stderr = String(error?.stderr ?? "").trim();
+    throw new Error(
+      `tar ${args[0]} failed: ${stderr || error.message}`,
+      { cause: error },
+    );
+  }
+}
+
+async function makeTempWorkDir(tempParentDir = null) {
+  if (tempParentDir) {
+    try {
+      return await fs.mkdtemp(path.join(path.resolve(tempParentDir), ".tmp-tar-"));
+    } catch (error) {
+      if (!["EROFS", "EACCES", "EPERM", "ENOENT"].includes(error.code)) {
+        throw error;
+      }
+    }
+  }
+  return fs.mkdtemp(path.join(os.tmpdir(), "reset-tar-"));
+}
+
 /**
- * Streaming POSIX USTAR/PAX .tar.gz packer.
- * Reads files in bounded 64 KiB chunks directly into zlib.createGzip() so
- * peak memory stays bounded by the compressed output rather than 2x raw data.
+ * Stages selected files/directories into a temporary tree in deterministic
+ * caller order and invokes system `tar -czf` to produce a .tar.gz buffer.
  */
 export function createTarGzPacker({
-  compressionLevel = 6,
   maxFiles = DEFAULT_MAX_FILES,
   maxTotalBytes = DEFAULT_MAX_TOTAL_BYTES,
+  tempParentDir = null,
 } = {}) {
-  const gzip = zlib.createGzip({ level: compressionLevel });
-  const compressedChunks = [];
-  let streamError = null;
+  let workDirPromise = null;
+  let workDirPath = null;
+  let stagingDirPath = null;
   let finished = false;
   let files = 0;
   let directories = 0;
   let uncompressedBytes = 0;
-  const emittedDirs = new Set();
-  const readBuffer = Buffer.allocUnsafe(READ_CHUNK_BYTES);
+  const stagedDirs = new Set();
 
-  const endPromise = new Promise((resolve, reject) => {
-    gzip.on("data", (chunk) => compressedChunks.push(chunk));
-    gzip.on("error", (error) => {
-      streamError = error;
-      reject(error);
-    });
-    gzip.on("end", () => resolve());
-  });
+  async function ensureStagingDir() {
+    if (!workDirPromise) {
+      workDirPromise = (async () => {
+        workDirPath = await makeTempWorkDir(tempParentDir);
+        stagingDirPath = path.join(workDirPath, "stage");
+        await fs.mkdir(stagingDirPath, { recursive: true });
+        return stagingDirPath;
+      })();
+    }
+    return workDirPromise;
+  }
 
-  async function writeChunk(buf) {
-    if (streamError) throw streamError;
-    if (!buf || buf.length === 0) return;
-    if (!gzip.write(buf)) {
-      await once(gzip, "drain");
+  async function cleanup() {
+    const dir = workDirPath;
+    workDirPath = null;
+    stagingDirPath = null;
+    if (dir) {
+      await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
     }
   }
 
-  async function emitDirHeader(dirArchivePath, mtimeSec) {
-    const normalized = sanitizeArchiveEntryPath(dirArchivePath);
-    if (!normalized || emittedDirs.has(normalized)) return;
-    emittedDirs.add(normalized);
-    const headers = buildHeaderChunks({
-      entryPath: `${normalized}/`,
-      typeflag: "5",
-      mode: 0o755,
-      mtime: mtimeSec,
-      size: 0,
-    });
-    for (const chunk of headers) {
-      await writeChunk(chunk);
-    }
-    directories += 1;
-  }
-
-  async function emitPrefixDirs(prefixPath, mtimeSec) {
-    if (!prefixPath) return;
-    const segments = prefixPath.split("/");
+  async function ensureDir(archiveDirPath) {
+    const safeDir = sanitizeArchiveEntryPath(archiveDirPath);
+    if (!safeDir || stagedDirs.has(safeDir)) return;
+    const staging = await ensureStagingDir();
+    const segments = safeDir.split("/");
     let current = "";
     for (const seg of segments) {
       current = current ? `${current}/${seg}` : seg;
-      await emitDirHeader(current, mtimeSec);
+      if (!stagedDirs.has(current)) {
+        stagedDirs.add(current);
+        directories += 1;
+      }
     }
+    await fs.mkdir(path.join(staging, safeDir), { recursive: true });
+  }
+
+  async function stageFile(fullPath, safeArchivePath) {
+    let stats;
+    try {
+      stats = await fs.stat(fullPath);
+    } catch (error) {
+      if (error.code === "ENOENT") return 0;
+      throw error;
+    }
+    if (!stats.isFile()) return 0;
+    if (files + 1 > maxFiles) {
+      throw new Error(`Tar archive exceeds maximum file count (${maxFiles})`);
+    }
+    if (uncompressedBytes + stats.size > maxTotalBytes) {
+      throw new Error(`Tar archive exceeds maximum total bytes (${maxTotalBytes})`);
+    }
+    const staging = await ensureStagingDir();
+    const parent = path.posix.dirname(safeArchivePath);
+    if (parent && parent !== ".") {
+      await ensureDir(parent);
+    }
+    const destPath = path.join(staging, safeArchivePath);
+    await fs.copyFile(fullPath, destPath);
+    await fs.chmod(destPath, (stats.mode & 0o777) || 0o644).catch(() => {});
+    files += 1;
+    uncompressedBytes += stats.size;
+    return 1;
   }
 
   async function addFile(fullPath, archivePath) {
-    let handle;
-    try {
-      handle = await fs.open(fullPath, "r");
-    } catch (error) {
-      if (error.code === "ENOENT") return false;
-      throw error;
+    if (finished) throw new Error("Tar packer has already finished");
+    const safeArchivePath = sanitizeArchiveEntryPath(archivePath);
+    if (!safeArchivePath) {
+      throw new Error(`Invalid tar archive file path: ${archivePath}`);
     }
-    try {
-      const stats = await handle.stat();
-      if (!stats.isFile()) return false;
-      const fileSize = stats.size;
-      if (files + 1 > maxFiles) {
-        throw new Error(`Tar archive exceeds maximum file count (${maxFiles})`);
-      }
-      if (uncompressedBytes + fileSize > maxTotalBytes) {
-        throw new Error(`Tar archive exceeds maximum total bytes (${maxTotalBytes})`);
-      }
-      const headers = buildHeaderChunks({
-        entryPath: archivePath,
-        typeflag: "0",
-        mode: (stats.mode & 0o777) || 0o644,
-        mtime: Math.floor(stats.mtimeMs / 1000),
-        size: fileSize,
-      });
-      for (const chunk of headers) {
-        await writeChunk(chunk);
-      }
-
-      let offset = 0;
-      while (offset < fileSize) {
-        const toRead = Math.min(readBuffer.length, fileSize - offset);
-        const { bytesRead } = await handle.read(readBuffer, 0, toRead, offset);
-        if (bytesRead === 0) {
-          throw new Error(`File truncated while packing tar archive: ${archivePath}`);
-        }
-        // Copy out before the next handle.read reuses readBuffer while gzip holds a reference.
-        await writeChunk(Buffer.from(readBuffer.subarray(0, bytesRead)));
-        offset += bytesRead;
-      }
-
-      const pad = padBlockSize(fileSize);
-      if (pad > 0) {
-        await writeChunk(ZERO_BLOCK.subarray(0, pad));
-      }
-      files += 1;
-      uncompressedBytes += fileSize;
-      return true;
-    } finally {
-      await handle.close();
-    }
+    const startBytes = uncompressedBytes;
+    const added = await stageFile(fullPath, safeArchivePath);
+    return {
+      files: added,
+      uncompressedBytes: uncompressedBytes - startBytes,
+    };
   }
 
   async function addDirectory(
     sourceDir,
     { archivePrefix = "", filter = null, topLevelOrder = null } = {},
   ) {
-    if (finished) {
-      throw new Error("Tar packer has already finished");
-    }
+    if (finished) throw new Error("Tar packer has already finished");
     const startFiles = files;
-    const startUncompressedBytes = uncompressedBytes;
+    const startBytes = uncompressedBytes;
     const absSource = path.resolve(sourceDir);
     const normalizedPrefix = archivePrefix
       ? sanitizeArchiveEntryPath(archivePrefix)
@@ -390,8 +190,7 @@ export function createTarGzPacker({
       : null;
 
     if (normalizedPrefix) {
-      const rootStats = await fs.stat(absSource);
-      await emitPrefixDirs(normalizedPrefix, Math.floor(rootStats.mtimeMs / 1000));
+      await ensureDir(normalizedPrefix);
     }
 
     async function walk(currentDir, relPrefix) {
@@ -415,88 +214,56 @@ export function createTarGzPacker({
         const relPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
         const fullPath = path.join(currentDir, entry.name);
         if (filter && !filter(relPath, entry)) continue;
-
         const archivePath = normalizedPrefix
           ? `${normalizedPrefix}/${relPath}`
           : relPath;
-
         if (entry.isDirectory()) {
-          const stats = await fs.stat(fullPath).catch((error) => {
-            if (error.code === "ENOENT") return null;
-            throw error;
-          });
-          if (!stats) continue;
-          await emitDirHeader(archivePath, Math.floor(stats.mtimeMs / 1000));
+          await ensureDir(archivePath);
           await walk(fullPath, relPath);
         } else if (entry.isFile()) {
-          await addFile(fullPath, archivePath);
+          await stageFile(fullPath, sanitizeArchiveEntryPath(archivePath));
         }
-        // Symlinks, sockets, and special files are deliberately omitted.
       }
     }
 
     await walk(absSource, "");
     return {
       files: files - startFiles,
-      uncompressedBytes: uncompressedBytes - startUncompressedBytes,
+      uncompressedBytes: uncompressedBytes - startBytes,
     };
   }
 
   async function finish() {
-    if (finished) {
-      throw new Error("Tar packer finish() already called");
-    }
+    if (finished) throw new Error("Tar packer finish() already called");
     finished = true;
-    await writeChunk(END_OF_ARCHIVE_ZEROS);
-    gzip.end();
-    await endPromise;
-    return {
-      buffer: Buffer.concat(compressedChunks),
-      files,
-      directories,
-      uncompressedBytes,
-    };
+    try {
+      const staging = await ensureStagingDir();
+      const archivePath = path.join(workDirPath, "archive.tar.gz");
+      const topEntries = (await fs.readdir(staging)).sort();
+      const tarMembers = topEntries.length > 0 ? topEntries : ["."];
+      await runTar(["-czf", archivePath, "-C", staging, ...tarMembers]);
+      const buffer = await fs.readFile(archivePath);
+      return {
+        buffer,
+        files,
+        directories,
+        uncompressedBytes,
+      };
+    } finally {
+      await cleanup();
+    }
   }
 
   function abort() {
     if (!finished) {
       finished = true;
-      gzip.destroy();
-      endPromise.catch(() => {});
+      void cleanup();
     }
-  }
-
-  async function addSingleFile(fullPath, archivePath) {
-    if (finished) {
-      throw new Error("Tar packer has already finished");
-    }
-    const safeArchivePath = sanitizeArchiveEntryPath(archivePath);
-    if (!safeArchivePath) {
-      throw new Error(`Invalid tar archive file path: ${archivePath}`);
-    }
-    const stats = await fs.stat(fullPath).catch((error) => {
-      if (error.code === "ENOENT") return null;
-      throw error;
-    });
-    if (!stats || !stats.isFile()) {
-      return { files: 0, uncompressedBytes: 0 };
-    }
-    const parentDir = path.posix.dirname(safeArchivePath);
-    if (parentDir && parentDir !== ".") {
-      await emitPrefixDirs(parentDir, Math.floor(stats.mtimeMs / 1000));
-    }
-    const startFiles = files;
-    const startBytes = uncompressedBytes;
-    await addFile(fullPath, safeArchivePath);
-    return {
-      files: files - startFiles,
-      uncompressedBytes: uncompressedBytes - startBytes,
-    };
   }
 
   return {
     addDirectory,
-    addFile: addSingleFile,
+    addFile,
     finish,
     abort,
     get stats() {
@@ -505,25 +272,17 @@ export function createTarGzPacker({
   };
 }
 
-/**
- * Packs a directory into a POSIX USTAR/PAX .tar.gz buffer using streaming gzip.
- * Compatible with Python 3.8+ `tarfile.open(..., "r:gz")`.
- */
 export async function packDirectoryToTarGz(
   sourceDir,
   {
     filter = null,
-    compressionLevel = 6,
     topLevelOrder = null,
     maxFiles = DEFAULT_MAX_FILES,
     maxTotalBytes = DEFAULT_MAX_TOTAL_BYTES,
+    tempParentDir = null,
   } = {},
 ) {
-  const packer = createTarGzPacker({
-    compressionLevel,
-    maxFiles,
-    maxTotalBytes,
-  });
+  const packer = createTarGzPacker({ maxFiles, maxTotalBytes, tempParentDir });
   try {
     await packer.addDirectory(sourceDir, { filter, topLevelOrder });
     const result = await packer.finish();
@@ -534,80 +293,20 @@ export async function packDirectoryToTarGz(
   }
 }
 
-class ByteQueue {
-  #chunks = [];
-  #headOffset = 0;
-  #length = 0;
-
-  get length() {
-    return this.#length;
-  }
-
-  push(chunk) {
-    if (!chunk || chunk.length === 0) return;
-    this.#chunks.push(chunk);
-    this.#length += chunk.length;
-  }
-
-  take(byteCount) {
-    if (byteCount <= 0) return Buffer.alloc(0);
-    if (byteCount > this.#length) {
-      throw new RangeError("ByteQueue underflow");
-    }
-    const first = this.#chunks[0];
-    const firstAvail = first.length - this.#headOffset;
-    if (byteCount <= firstAvail) {
-      const slice = first.subarray(this.#headOffset, this.#headOffset + byteCount);
-      this.#headOffset += byteCount;
-      this.#length -= byteCount;
-      if (this.#headOffset === first.length) {
-        this.#chunks.shift();
-        this.#headOffset = 0;
-      }
-      return slice;
-    }
-    const out = Buffer.allocUnsafe(byteCount);
-    let written = 0;
-    while (written < byteCount) {
-      const head = this.#chunks[0];
-      const avail = head.length - this.#headOffset;
-      const toCopy = Math.min(avail, byteCount - written);
-      head.copy(out, written, this.#headOffset, this.#headOffset + toCopy);
-      written += toCopy;
-      this.#headOffset += toCopy;
-      this.#length -= toCopy;
-      if (this.#headOffset === head.length) {
-        this.#chunks.shift();
-        this.#headOffset = 0;
-      }
-    }
-    return out;
-  }
-
-  discard(byteCount) {
-    let remaining = Math.min(byteCount, this.#length);
-    let discarded = 0;
-    while (remaining > 0) {
-      const head = this.#chunks[0];
-      const avail = head.length - this.#headOffset;
-      const step = Math.min(avail, remaining);
-      this.#headOffset += step;
-      this.#length -= step;
-      remaining -= step;
-      discarded += step;
-      if (this.#headOffset === head.length) {
-        this.#chunks.shift();
-        this.#headOffset = 0;
-      }
-    }
-    return discarded;
-  }
+function parseVerboseSize(line) {
+  const tokens = line.trim().split(/\s+/);
+  if (tokens.length < 6) return 0;
+  // GNU tar: `-rw-r--r-- owner/group 1234 2026-01-01 00:00 name`
+  // BSD tar: `-rw-r--r-- 0 owner group 1234 Jan 1 00:00 name`
+  const raw = tokens[1].includes("/") ? tokens[2] : tokens[4];
+  const size = Number(raw);
+  return Number.isFinite(size) && size >= 0 ? size : 0;
 }
 
 /**
- * Streaming USTAR / PAX (POSIX.1-2001, incl. Python tarfile) .tar.gz extractor.
- * Rejects path traversal, absolute paths, symlinks, hardlinks, and special
- * device entries without buffering the full decompressed tar in RAM.
+ * Safely extracts a .tar.gz buffer into `targetDir` using system `tar`.
+ * Pre-validates archive entries via `tar -ztf` and `tar -ztvf` to reject
+ * path traversal, absolute paths, symlinks, hardlinks, and special files.
  */
 export async function extractTarGzToDirectory(
   gzipBuffer,
@@ -618,206 +317,89 @@ export async function extractTarGzToDirectory(
   } = {},
 ) {
   const absTarget = path.resolve(targetDir);
-  await fs.mkdir(absTarget, { recursive: true });
+  const buf = Buffer.from(gzipBuffer);
+  if (buf.length === 0) {
+    throw new Error("Empty tar.gz archive");
+  }
 
-  const gunzip = zlib.createGunzip();
-  const source = Readable.from([Buffer.from(gzipBuffer)]);
-  source.pipe(gunzip);
-
-  const queue = new ByteQueue();
-  let state = "header"; // "header" | "meta" | "file" | "skip"
-  let blocksRead = 0;
-  let globalPax = {};
-  let nextPax = null;
-  let nextGnuLongName = null;
-  let metaType = null;
-  let metaSize = 0;
-  let metaPad = 0;
-  let fileHandle = null;
-  let fileDestPath = null;
-  let fileMode = 0o644;
-  let fileRemaining = 0;
-  let skipRemaining = 0;
-
-  let fileCount = 0;
-  let dirCount = 0;
-  let totalBytes = 0;
-  const extractedPaths = [];
-
+  const workDir = await fs.mkdtemp(path.join(os.tmpdir(), "reset-tar-extract-"));
+  const archivePath = path.join(workDir, "archive.tar.gz");
   try {
-    for await (const chunk of gunzip) {
-      queue.push(chunk);
+    await fs.writeFile(archivePath, buf);
 
-      while (true) {
-        if (state === "header") {
-          if (queue.length < BLOCK_SIZE) break;
-          const header = queue.take(BLOCK_SIZE);
-          blocksRead += 1;
-          if (isAllZeroBlock(header, 0)) {
-            continue;
-          }
+    const [{ stdout: listOut }, { stdout: verboseOut }] = await Promise.all([
+      runTar(["-ztf", archivePath]),
+      runTar(["-ztvf", archivePath]),
+    ]);
 
-          const storedChecksum = parseOctalOrBase256(header, 148, 8);
-          const { unsignedSum, signedSum } = computeHeaderChecksums(header);
-          if (storedChecksum !== unsignedSum && storedChecksum !== signedSum) {
-            throw new Error("Tar header checksum mismatch");
-          }
-
-          const typeByte = header[156];
-          const typeflag = typeByte === 0 ? "0" : String.fromCharCode(typeByte);
-          const headerSize = parseOctalOrBase256(header, 124, 12);
-          const paxMerged = nextPax ? { ...globalPax, ...nextPax } : globalPax;
-          const rawSize = paxMerged.size !== undefined && typeflag !== "x" && typeflag !== "g"
-            ? Number.parseInt(paxMerged.size, 10)
-            : headerSize;
-          if (!Number.isSafeInteger(rawSize) || rawSize < 0) {
-            throw new Error("Invalid tar entry size");
-          }
-          const padLen = padBlockSize(rawSize);
-
-          if (typeflag === "x" || typeflag === "g" || typeflag === "L") {
-            if (rawSize > MAX_META_PAYLOAD_BYTES) {
-              throw new Error(`Tar metadata header exceeds limit (${MAX_META_PAYLOAD_BYTES} bytes)`);
-            }
-            metaType = typeflag;
-            metaSize = rawSize;
-            metaPad = padLen;
-            state = "meta";
-            continue;
-          }
-
-          const ustarName = readNullTerminated(header, 0, 100);
-          const ustarPrefix = readNullTerminated(header, 345, 155);
-          const fallbackPath = ustarPrefix ? `${ustarPrefix}/${ustarName}` : ustarName;
-          const rawPath = nextGnuLongName ?? paxMerged.path ?? fallbackPath;
-          nextPax = null;
-          nextGnuLongName = null;
-
-          if (typeflag !== "0" && typeflag !== "5") {
-            throw new Error(
-              `Tar archive contains disallowed entry type '${typeflag}' for '${rawPath}'`,
-            );
-          }
-
-          const safeRel = sanitizeArchiveEntryPath(rawPath);
-          if (!safeRel) {
-            if (typeflag === "5") {
-              skipRemaining = rawSize + padLen;
-              state = skipRemaining > 0 ? "skip" : "header";
-              continue;
-            }
-            throw new Error(`Tar archive contains invalid file path: '${rawPath}'`);
-          }
-
-          const destPath = path.resolve(absTarget, safeRel);
-          if (destPath !== absTarget && !destPath.startsWith(`${absTarget}${path.sep}`)) {
-            throw new Error(`Tar archive entry escapes target directory: '${rawPath}'`);
-          }
-
-          if (typeflag === "5") {
-            await fs.mkdir(destPath, { recursive: true });
-            dirCount += 1;
-            skipRemaining = rawSize + padLen;
-            state = skipRemaining > 0 ? "skip" : "header";
-            continue;
-          }
-
-          fileCount += 1;
-          if (fileCount > maxFiles) {
-            throw new Error(`Tar archive exceeds maximum file count (${maxFiles})`);
-          }
-          totalBytes += rawSize;
-          if (totalBytes > maxTotalBytes) {
-            throw new Error(`Tar archive exceeds maximum total bytes (${maxTotalBytes})`);
-          }
-
-          const rawMode = parseOctalOrBase256(header, 100, 8);
-          fileMode = rawMode > 0 ? ((rawMode & 0o666) | 0o600) : 0o644;
-          await fs.mkdir(path.dirname(destPath), { recursive: true });
-          fileHandle = await fs.open(destPath, "w", fileMode);
-          fileDestPath = destPath;
-          extractedPaths.push(safeRel);
-          fileRemaining = rawSize;
-          skipRemaining = padLen;
-          if (fileRemaining === 0) {
-            await fileHandle.close();
-            fileHandle = null;
-            await fs.chmod(fileDestPath, fileMode).catch(() => {});
-            fileDestPath = null;
-            state = skipRemaining > 0 ? "skip" : "header";
-          } else {
-            state = "file";
-          }
-          continue;
-        }
-
-        if (state === "meta") {
-          const needed = metaSize + metaPad;
-          if (queue.length < needed) break;
-          const payload = queue.take(metaSize);
-          if (metaPad > 0) queue.discard(metaPad);
-          if (metaType === "x") {
-            nextPax = parsePaxRecords(payload);
-          } else if (metaType === "g") {
-            globalPax = { ...globalPax, ...parsePaxRecords(payload) };
-          } else if (metaType === "L") {
-            const end = payload.indexOf(0);
-            nextGnuLongName = (end === -1 ? payload : payload.subarray(0, end)).toString("utf8");
-          }
-          state = "header";
-          continue;
-        }
-
-        if (state === "file") {
-          if (queue.length === 0) break;
-          const toWrite = Math.min(fileRemaining, queue.length);
-          const slice = queue.take(toWrite);
-          let written = 0;
-          while (written < slice.length) {
-            const res = await fileHandle.write(slice, written, slice.length - written);
-            written += res.bytesWritten;
-          }
-          fileRemaining -= toWrite;
-          if (fileRemaining === 0) {
-            await fileHandle.close();
-            fileHandle = null;
-            await fs.chmod(fileDestPath, fileMode).catch(() => {});
-            fileDestPath = null;
-            state = skipRemaining > 0 ? "skip" : "header";
-          }
-          continue;
-        }
-
-        if (state === "skip") {
-          if (queue.length === 0) break;
-          const discarded = queue.discard(skipRemaining);
-          skipRemaining -= discarded;
-          if (skipRemaining === 0) {
-            state = "header";
-          }
-          continue;
-        }
-      }
+    const nameLines = listOut.split("\n").filter((line) => line.length > 0);
+    const verboseLines = verboseOut.split("\n").filter((line) => line.length > 0);
+    if (nameLines.length === 0 || nameLines.length !== verboseLines.length) {
+      throw new Error("Empty or malformed tar archive listing");
     }
 
-    if (blocksRead === 0 || state !== "header" || queue.length > 0) {
-      throw new Error("Truncated or empty tar archive");
+    let fileCount = 0;
+    let dirCount = 0;
+    let declaredBytes = 0;
+    const extractedPaths = [];
+
+    for (let i = 0; i < nameLines.length; i += 1) {
+      const rawName = nameLines[i];
+      const vLine = verboseLines[i];
+      const typeChar = vLine[0];
+      if (typeChar !== "-" && typeChar !== "d") {
+        throw new Error(
+          `Tar archive contains disallowed entry type '${typeChar}' for '${rawName}'`,
+        );
+      }
+      const safeRel = sanitizeArchiveEntryPath(rawName);
+      if (!safeRel) {
+        if (typeChar === "d") continue;
+        throw new Error(`Tar archive contains invalid file path: '${rawName}'`);
+      }
+      const destPath = path.resolve(absTarget, safeRel);
+      if (destPath !== absTarget && !destPath.startsWith(`${absTarget}${path.sep}`)) {
+        throw new Error(`Tar archive entry escapes target directory: '${rawName}'`);
+      }
+      if (typeChar === "d") {
+        dirCount += 1;
+        continue;
+      }
+      fileCount += 1;
+      if (fileCount > maxFiles) {
+        throw new Error(`Tar archive exceeds maximum file count (${maxFiles})`);
+      }
+      declaredBytes += parseVerboseSize(vLine);
+      if (declaredBytes > maxTotalBytes) {
+        throw new Error(`Tar archive exceeds maximum total bytes (${maxTotalBytes})`);
+      }
+      extractedPaths.push(safeRel);
+    }
+
+    await fs.mkdir(absTarget, { recursive: true });
+    await runTar(["-xzf", archivePath, "-C", absTarget]);
+
+    // Verify extracted file permissions/sizes and guarantee zero symlinks/special files.
+    let actualBytes = 0;
+    for (const relPath of extractedPaths) {
+      const fullPath = path.join(absTarget, relPath);
+      const lstat = await fs.lstat(fullPath);
+      if (!lstat.isFile()) {
+        throw new Error(`Extracted tar entry is not a regular file: ${relPath}`);
+      }
+      actualBytes += lstat.size;
+      if (actualBytes > maxTotalBytes) {
+        throw new Error(`Tar archive exceeds maximum total bytes (${maxTotalBytes})`);
+      }
     }
 
     return {
       files: fileCount,
       directories: dirCount,
-      bytes: totalBytes,
+      bytes: actualBytes,
       paths: extractedPaths,
     };
-  } catch (error) {
-    source.destroy();
-    gunzip.destroy();
-    throw error;
   } finally {
-    if (fileHandle) {
-      await fileHandle.close().catch(() => {});
-      fileHandle = null;
-    }
+    await fs.rm(workDir, { recursive: true, force: true }).catch(() => {});
   }
 }

@@ -8,10 +8,7 @@ import { loadConfig } from "./core/config.mjs";
 import { recordRef } from "./core/records.mjs";
 import { SqliteStore } from "./store/sqlite-store.mjs";
 import { FixtureProvider } from "./providers/fixture-provider.mjs";
-import { XProvider } from "./providers/x-provider.mjs";
-import { XSearchGatewayProvider } from "./providers/x-search-gateway-provider.mjs";
 import { HistoricalMonitorProvider } from "./providers/historical-monitor-provider.mjs";
-import { TimelineJsonlProvider } from "./providers/timeline-jsonl-provider.mjs";
 import { RsshubXProvider } from "./providers/rsshub-x-provider.mjs";
 import { DEMO_CONFIG_OVERRIDES } from "./demo/config.mjs";
 import { generateDemoHistory } from "./demo/history.mjs";
@@ -25,10 +22,9 @@ import {
 } from "./model/batch-publish.mjs";
 import { getReadiness } from "./runtime/readiness.mjs";
 import { confirmManualPlatformReset } from "./operators/manual-reset.mjs";
-import { migrateV1ToV2 } from "./operators/migrate-v1.mjs";
-import { migrateV2ToSqlite } from "./operators/migrate-v2.mjs";
 import {
   backupSnapshotToS3,
+  optimizeViaS3,
   pullAndPublishModelFromS3,
   pullDatasetFromS3,
   pushDatasetToS3,
@@ -80,17 +76,14 @@ Commands:
   batch s3-pull-model [--force] [--force-provisional] [--skip-live-guard] [--now ISO]
       Download <prefix>models/latest.tar.gz and activate locally via publishModelBundle.
 
+  batch s3-optimize [--now ISO]
+      Pull <prefix>datasets/latest.tar.gz, train portable model in Node CPU, and push <prefix>models/latest.tar.gz.
+
   batch s3-backup [--bot-zh-dir DIR] [--bot-en-dir DIR] [--now ISO]
       Pack current data directory (and optional Bot state dirs) read-only and upload <prefix>snapshots/state-latest.tar.gz.
 
   batch s3-restore [--target DIR] [--bot-zh-dir DIR] [--bot-en-dir DIR] [--force] [--now ISO]
       Restore <prefix>snapshots/state-latest.tar.gz safely into DIR (and optional Bot dirs) with exact cursor continuity.
-
-  migrate-v1 --source DIR --target DIR [--now ISO]
-      Losslessly migrate a v1 data directory into slim SQLite v2 layout (strictly read-only on source).
-
-  migrate-v2 --source DIR --target DIR [--now ISO]
-      Slim and migrate a v0.8.0 JSONL v2 data directory into canonical/canonical.sqlite (strictly read-only on source).
 
   collector-once [--no-collect] [--now ISO]
       Run a single Plane 2 collect -> process -> inference -> project round.
@@ -98,7 +91,7 @@ Commands:
   confirm-reset --offline --attest-platform --source-status STATUS --actor ID (--effective-at ISO | --ago-hours HOURS) [--note TEXT] [--now ISO]
       Record an authenticated operator silver-grade confirmation into canonical/.
 
-  ingest-x | ingest-gateway [--query NAME] | ingest-rsshub | ingest-archive | ingest-timeline --file PATH
+  ingest-rsshub | ingest-archive
   process [--now ISO]
   status
 `);
@@ -111,14 +104,9 @@ const isHelpCommand = ["help", "--help", "-h"].includes(command) ||
 const knownCommands = new Set([
   "demo-seed",
   "batch",
-  "migrate-v1",
-  "migrate-v2",
   "collector-once",
-  "ingest-x",
-  "ingest-gateway",
   "ingest-rsshub",
   "ingest-archive",
-  "ingest-timeline",
   "confirm-reset",
   "process",
   "status",
@@ -133,6 +121,7 @@ const knownBatchSubcommands = new Set([
   "s3-pull-dataset",
   "s3-push-model",
   "s3-pull-model",
+  "s3-optimize",
   "s3-backup",
   "s3-restore",
 ]);
@@ -164,12 +153,11 @@ const storelessBatchSubcommands = new Set([
   "train",
   "s3-pull-dataset",
   "s3-push-model",
+  "s3-optimize",
   "s3-restore",
 ]);
 
-const needsStore = command !== "migrate-v1" &&
-  command !== "migrate-v2" &&
-  !(command === "batch" && storelessBatchSubcommands.has(subcommand));
+const needsStore = !(command === "batch" && storelessBatchSubcommands.has(subcommand));
 
 const readOnlyStore = command === "status" ||
   (command === "batch" && (
@@ -403,6 +391,8 @@ try {
           validation_status: result.model.validation_status,
         });
       }
+    } else if (subcommand === "s3-optimize") {
+      output(await optimizeViaS3(config, { now }));
     } else if (subcommand === "s3-backup") {
       const botZhDir = argument("--bot-zh-dir") ?? config.runtime.s3_sync.bot_zh_data_dir;
       const botEnDir = argument("--bot-en-dir") ?? config.runtime.s3_sync.bot_en_data_dir;
@@ -424,20 +414,6 @@ try {
     } else {
       printHelp();
     }
-  } else if (command === "migrate-v1") {
-    const sourceDir = argument("--source");
-    const targetDir = argument("--target");
-    if (!sourceDir || !targetDir) {
-      throw new TypeError("migrate-v1 requires --source DIR --target DIR");
-    }
-    output(await migrateV1ToV2({ sourceDir, targetDir, config, now }));
-  } else if (command === "migrate-v2") {
-    const sourceDir = argument("--source");
-    const targetDir = argument("--target");
-    if (!sourceDir || !targetDir) {
-      throw new TypeError("migrate-v2 requires --source DIR --target DIR");
-    }
-    output(await migrateV2ToSqlite({ sourceDir, targetDir, config, now }));
   } else if (command === "collector-once") {
     const result = await collectAndProject(store, config, {
       ...(nowArgument ? { now } : {}),
@@ -453,23 +429,6 @@ try {
       collection: result.collection,
       s3_sync: result.s3_sync ?? null,
     });
-  } else if (command === "ingest-x") {
-    output(await new XProvider({
-      config: config.providers.x,
-      target: config.target,
-    }).collect(store));
-  } else if (command === "ingest-gateway") {
-    const gatewayConfig = structuredClone(config.providers.x_search_gateway);
-    const queryName = argument("--query");
-    if (queryName) {
-      gatewayConfig.queries = gatewayConfig.queries.filter(
-        (query) => query.name === queryName,
-      );
-      if (gatewayConfig.queries.length === 0) {
-        throw new Error(`Unknown X Search Gateway query: ${queryName}`);
-      }
-    }
-    output(await new XSearchGatewayProvider({ config: gatewayConfig }).collect(store));
   } else if (command === "ingest-rsshub") {
     output(await new RsshubXProvider({
       config: config.providers.rsshub_x_timeline,
@@ -481,10 +440,6 @@ try {
       outcomeDefinition: config.outcome_definition,
       evidencePolicy: config.live_evidence_policy,
     }).collect(store, { force: true }));
-  } else if (command === "ingest-timeline") {
-    const filePath = argument("--file");
-    if (!filePath) throw new TypeError("ingest-timeline requires --file PATH");
-    output(await new TimelineJsonlProvider({ filePath, config }).collect(store));
   } else if (command === "confirm-reset") {
     if (!process.argv.includes("--offline")) {
       throw new Error(

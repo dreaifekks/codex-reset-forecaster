@@ -343,8 +343,6 @@ function evidenceResponseForView(projection, view = "forecast") {
     view,
     ...selected,
     timeline: projection.timeline,
-    impact_episodes: projection.impact_episodes,
-    impact_tracking: projection.impact_tracking,
     post_cutoff: projection.pending_next_forecast,
     pending_next_forecast: projection.pending_next_forecast,
   };
@@ -418,8 +416,6 @@ export function createRequestHandler({
   publicationLedger = null,
   forecastInputStream = null,
   webPushService = null,
-  trafficMonitor = null,
-  operationsService = null,
   probabilityProfileProvider = null,
   servingSnapshotProvider = null,
 }) {
@@ -505,11 +501,6 @@ export function createRequestHandler({
   }
 
   return async function requestHandler(request, response) {
-    try {
-      trafficMonitor?.observe?.(request, response);
-    } catch {
-      // Telemetry must never break serving requests.
-    }
     securityHeaders(response);
     try {
       const url = new URL(request.url, "http://localhost");
@@ -533,50 +524,6 @@ export function createRequestHandler({
           return;
         }
         sendJson(response, 200, { status: "ok" });
-        return;
-      }
-      if ([
-        "/api/operations/traffic",
-        "/api/operations/traffic/alerts",
-      ].includes(url.pathname)) {
-        if (request.method !== "GET") {
-          sendJson(response, 405, { error: "method_not_allowed" });
-          return;
-        }
-        if (!operationsService?.authorize?.(request)) {
-          sendJson(response, 401, { error: "operations_unauthorized" });
-          return;
-        }
-        if (!trafficMonitor) {
-          sendSemanticUnavailable(response, { error: "traffic_monitor_disabled" });
-          return;
-        }
-        if (url.pathname === "/api/operations/traffic") {
-          sendJson(response, 200, trafficMonitor.summary({ at: now() }));
-          return;
-        }
-        try {
-          const after = url.searchParams.has("after")
-            ? url.searchParams.get("after")
-            : null;
-          if (after === "") throw new TypeError("empty cursor");
-          const limit = url.searchParams.has("limit")
-            ? Number(url.searchParams.get("limit"))
-            : 100;
-          sendJson(response, 200, trafficMonitor.listAlerts(after, { limit }));
-        } catch (error) {
-          if (error?.code === "operations_alert_cursor_reset_required") {
-            sendJson(response, 409, {
-              error: error.code,
-              reason: error.reason,
-              cursor: error.cursor,
-              next_cursor: String(error.cursor),
-              has_more: false,
-            });
-            return;
-          }
-          sendJson(response, 400, { error: "invalid_operations_alert_cursor" });
-        }
         return;
       }
       if (

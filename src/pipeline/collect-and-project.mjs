@@ -23,10 +23,6 @@ import {
 } from "./coverage.mjs";
 import { selectCurrentRelevantSignals } from "./signal-selection.mjs";
 import {
-  impactEpisodeContract,
-  projectImpactEpisodes,
-} from "./impact-episodes.mjs";
-import {
   collectConfiguredProviders,
   configuredCoverageWaiting,
   processRecords,
@@ -473,46 +469,6 @@ function confirmationTimeline(observations, signals, config) {
     .slice(0, 12);
 }
 
-function rankProjectedImpactEpisodes(episodes) {
-  return [...episodes]
-    .sort((left, right) => {
-      const pressureDifference =
-        (Number.isFinite(Number(right.current_pressure))
-          ? Number(right.current_pressure)
-          : Number.NEGATIVE_INFINITY) -
-        (Number.isFinite(Number(left.current_pressure))
-          ? Number(left.current_pressure)
-          : Number.NEGATIVE_INFINITY);
-      if (pressureDifference !== 0) return pressureDifference;
-      return String(right.last_independent_update_at ?? "")
-        .localeCompare(String(left.last_independent_update_at ?? "")) ||
-        (right.episode_ref?.revision ?? 1) - (left.episode_ref?.revision ?? 1) ||
-        String(right.episode_ref?.record_id ?? "")
-          .localeCompare(String(left.episode_ref?.record_id ?? ""));
-    })
-    .slice(0, 8)
-    .map((episode) => ({
-      episode_ref: {
-        record_id: episode.episode_ref.record_id,
-        revision: episode.episode_ref.revision,
-      },
-      state: episode.state,
-      trend: episode.trend,
-      category: episode.category ?? episode.current_impact?.category ?? null,
-      as_of: episode.as_of,
-      policy_version: episode.policy_version,
-      policy_config_hash: episode.policy_config_hash,
-      update_kind: episode.update_kind,
-      current_pressure: episode.current_pressure,
-      peak_pressure: episode.peak_pressure,
-      pressure_components: episode.pressure_components,
-      current_impact: episode.current_impact,
-      first_observed_at: episode.first_observed_at,
-      last_independent_update_at: episode.last_independent_update_at,
-      evidence: episode.evidence,
-    }));
-}
-
 function combinedEvidencePartition(forecastEvidence, pendingEvidence) {
   return {
     core: [...forecastEvidence.core, ...pendingEvidence.core],
@@ -569,23 +525,6 @@ export async function buildRecentEvidenceProjection(
   if (!Number.isFinite(materializedAt.getTime())) {
     throw new TypeError("Invalid evidence projection time");
   }
-  const impactEpisodeContractHash = hashLabel(impactEpisodeContract(config));
-  const projectedImpact = config.impact_tracking?.enabled === true
-    ? projectImpactEpisodes({
-        signals: currentExtractorSignals,
-        observations,
-        config,
-        asOf: materializedAt,
-      })
-    : { episodes: [] };
-  const currentImpactEpisodes = rankProjectedImpactEpisodes(
-    projectedImpact.episodes,
-  );
-  const latestImpactAsOf = currentImpactEpisodes
-    .map((episode) => episode.as_of)
-    .filter(Boolean)
-    .sort()
-    .at(-1) ?? null;
   const knowledgeCutoff = prediction?.data.knowledge_cutoff ??
     materializedAt.toISOString();
   const cutoffMs = Date.parse(knowledgeCutoff);
@@ -688,14 +627,6 @@ export async function buildRecentEvidenceProjection(
     pending_next_forecast: pendingNextForecast,
     all: combinedEvidencePartition(forecast, pendingNextForecast),
     timeline,
-    impact_episodes: currentImpactEpisodes,
-    impact_tracking: {
-      enabled: config.impact_tracking?.enabled === true,
-      policy_version: config.impact_tracking?.version ?? null,
-      contract_hash: impactEpisodeContractHash,
-      latest_episode_as_of: latestImpactAsOf,
-      episode_count: currentImpactEpisodes.length,
-    },
   };
 }
 

@@ -34,7 +34,6 @@ try {
   });
   const forecaster = new ForecasterClient({
     apiBase: config.forecasterApiBase,
-    operationsToken: config.operationsToken,
     requestTimeoutMs: config.requestTimeoutMs,
   });
   runtime = new TelegramBotRuntime({
@@ -48,7 +47,6 @@ try {
 } catch (error) {
   const message = redactSecrets(error?.stack ?? error?.message ?? error, [
     config?.token,
-    config?.operationsToken,
   ]);
   process.stderr.write(`Telegram bot startup failed: ${message}\n`);
   process.exitCode = 1;

@@ -5,10 +5,8 @@ import {
   assertLiveForecastPromotionGuardPolicy,
 } from "../core/model-policies.mjs";
 import {
-  MLP_ARCHITECTURE,
-  RIDGE_ARCHITECTURE,
   isPortableModel,
-  predictAnyModelHazard,
+  predictPortableHazard,
 } from "./portable-model.mjs";
 
 export {
@@ -58,71 +56,37 @@ function featureRow(snapshot, featureNames) {
 }
 
 function extractModelTransform(model, label) {
-  if (!model || !Array.isArray(model.feature_names) || model.feature_names.length === 0) {
-    throw new TypeError(`${label} model has an invalid feature transform shape`);
+  if (
+    !isPortableModel(model) ||
+    !Array.isArray(model.feature_names) ||
+    model.feature_names.length === 0
+  ) {
+    throw new TypeError(`${label} model must be a portable ridge_logistic_hazard/1 model`);
   }
   const featureCount = model.feature_names.length;
-  if (isPortableModel(model)) {
-    const ft = model.feature_transform;
-    const clip = Number(ft?.standardized_feature_clip);
-    if (
-      !Number.isFinite(clip) ||
-      clip <= 0 ||
-      !Array.isArray(ft?.mean) ||
-      !Array.isArray(ft?.scale) ||
-      ft.mean.length !== featureCount ||
-      ft.scale.length !== featureCount
-    ) {
-      throw new TypeError(`${label} portable model has an invalid feature transform`);
-    }
-    for (let i = 0; i < featureCount; i += 1) {
-      if (!Number.isFinite(ft.mean[i]) || !Number.isFinite(ft.scale[i]) || ft.scale[i] <= 0) {
-        throw new TypeError(`${label} portable model feature transform must be finite`);
-      }
-    }
-    const linearWeights = model.architecture === RIDGE_ARCHITECTURE
-      ? model.parameters.weights
-      : null;
-    return {
-      means: ft.mean,
-      scales: ft.scale,
-      clip,
-      linearWeights,
-      activeMask: ft.active_mask ?? null,
-      isMlp: model.architecture === MLP_ARCHITECTURE,
-    };
-  }
+  const ft = model.feature_transform;
+  const clip = Number(ft?.standardized_feature_clip);
   if (
-    !Array.isArray(model.means) ||
-    !Array.isArray(model.scales) ||
-    !Array.isArray(model.weights) ||
-    model.means.length !== featureCount ||
-    model.scales.length !== featureCount ||
-    model.weights.length !== featureCount + 1
+    !Number.isFinite(clip) ||
+    clip <= 0 ||
+    !Array.isArray(ft?.mean) ||
+    !Array.isArray(ft?.scale) ||
+    ft.mean.length !== featureCount ||
+    ft.scale.length !== featureCount
   ) {
-    throw new TypeError(`${label} model has an invalid feature transform shape`);
+    throw new TypeError(`${label} portable model has an invalid feature transform`);
   }
-  const clip = Number(model.feature_transform?.standardized_feature_clip);
-  if (!Number.isFinite(clip) || clip <= 0) {
-    throw new TypeError(`${label} model has no finite standardized feature clip`);
-  }
-  for (let index = 0; index < featureCount; index += 1) {
-    if (
-      !Number.isFinite(model.means[index]) ||
-      !Number.isFinite(model.scales[index]) ||
-      model.scales[index] <= 0 ||
-      !Number.isFinite(model.weights[index + 1])
-    ) {
-      throw new TypeError(`${label} model feature transform must be finite`);
+  for (let i = 0; i < featureCount; i += 1) {
+    if (!Number.isFinite(ft.mean[i]) || !Number.isFinite(ft.scale[i]) || ft.scale[i] <= 0) {
+      throw new TypeError(`${label} portable model feature transform must be finite`);
     }
   }
   return {
-    means: model.means,
-    scales: model.scales,
+    means: ft.mean,
+    scales: ft.scale,
     clip,
-    linearWeights: model.weights.slice(1),
-    activeMask: null,
-    isMlp: false,
+    linearWeights: model.parameters.weights,
+    activeMask: ft.active_mask ?? null,
   };
 }
 
@@ -307,7 +271,7 @@ export function assessLiveForecastPromotionGuard({
     featureRow(snapshot, candidate.feature_names)
   );
   const candidateHazards = candidateRows.map((row) =>
-    predictAnyModelHazard(candidate, row).probability
+    predictPortableHazard(candidate, row).probability
   );
   const hasNonFiniteHazard = candidateHazards.some(
     (h) => !Number.isFinite(h) || h < 0 || h > 1,
@@ -374,7 +338,7 @@ export function assessLiveForecastPromotionGuard({
   if (!policy.enabled) return base;
   const previousHazards = previous
     ? horizonSnapshots.map((snapshot) =>
-      predictAnyModelHazard(
+      predictPortableHazard(
         previous,
         featureRow(snapshot, previous.feature_names),
       ).probability

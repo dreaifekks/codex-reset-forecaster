@@ -259,10 +259,9 @@ function inferredOccurrenceRange(signal, observation) {
 }
 
 function observationPreference(observation) {
-  if (observation.data.ingest_provider === "x") return 0;
+  if (observation.data.ingest_provider === "rsshub_x_timeline") return 0;
   if (observation.data.ingest_provider === "historical_monitor") return 1;
-  if (observation.data.ingest_provider.startsWith("x_search_gateway_socialdata")) return 2;
-  return 3;
+  return 2;
 }
 
 export async function adjudicateOutcomes(store, config, {

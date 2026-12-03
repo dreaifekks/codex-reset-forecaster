@@ -25,10 +25,8 @@ import { FEATURE_NAMES } from "../model/features.mjs";
 import { evaluationContractHash, modelContractHash } from "../model/contract.mjs";
 import {
   assertPortableModel,
-  isPortableModel,
   OFFLINE_EVALUATION_SUMMARY_SCHEMA_VERSION,
 } from "../model/portable-model.mjs";
-import { assertModelCompatibility } from "../model/logistic-hazard.mjs";
 import { assessPredictionIntegrity } from "../model/prediction-integrity.mjs";
 import { assessEvaluationSampleGate } from "../model/evaluation.mjs";
 
@@ -102,21 +100,12 @@ export function assessActiveModelCompatibility(model, config) {
     return { compatible: false, reason: "active_model_missing" };
   }
   try {
-    if (isPortableModel(model)) {
-      assertPortableModel(model, {
-        featureNames: FEATURE_NAMES,
-        featureSchemaVersion: config.feature_schema_version,
-        modelContractHash: modelContractHash(config),
-        requireConverged: true,
-      });
-    } else {
-      assertModelCompatibility(model, {
-        featureNames: FEATURE_NAMES,
-        featureSchemaVersion: config.feature_schema_version,
-        modelContractHash: modelContractHash(config),
-        requireConverged: true,
-      });
-    }
+    assertPortableModel(model, {
+      featureNames: FEATURE_NAMES,
+      featureSchemaVersion: config.feature_schema_version,
+      modelContractHash: modelContractHash(config),
+      requireConverged: true,
+    });
     return { compatible: true, reason: null };
   } catch (error) {
     return { compatible: false, reason: error.message };

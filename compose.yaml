@@ -28,22 +28,16 @@ services:
       RESET_PUBLICATION_ENABLED: "${RESET_PUBLICATION_ENABLED:-false}"
       RESET_SEMANTIC_ASSISTANCE_ENABLED: "${RESET_SEMANTIC_ASSISTANCE_ENABLED:-false}"
       RESET_SEMANTIC_ASSISTANCE_MODEL: "${RESET_SEMANTIC_ASSISTANCE_MODEL:-deepseek-flash}"
-      X_ENABLED: "${X_ENABLED:-false}"
-      X_SEARCH_GATEWAY_ENABLED: "${X_SEARCH_GATEWAY_ENABLED:-false}"
-      X_SEARCH_GATEWAY_PROVIDER: "${X_SEARCH_GATEWAY_PROVIDER:-grokbuild}"
       HISTORICAL_MONITOR_ENABLED: "${HISTORICAL_MONITOR_ENABLED:-false}"
       HISTORICAL_MONITOR_URL: "${HISTORICAL_MONITOR_URL:-https://codex-resets.com/}"
       RSSHUB_BASE_URL: "${RSSHUB_BASE_URL:-https://rss.dreaife.tokyo}"
       WEB_PUSH_ENABLED: "${WEB_PUSH_ENABLED:-false}"
       WEB_PUSH_VAPID_KEYS_FILE: "${WEB_PUSH_VAPID_KEYS_FILE:-/run/secrets/web-push-vapid.json}"
       WEB_PUSH_VAPID_SUBJECT: "${WEB_PUSH_VAPID_SUBJECT:-}"
-      TRAFFIC_MONITOR_ENABLED: "${TRAFFIC_MONITOR_ENABLED:-true}"
-      FORECASTER_OPERATIONS_TOKEN_FILE: "${FORECASTER_OPERATIONS_TOKEN_FILE:-}"
     volumes:
       - reset-forecaster-data:/data
       - ./config:/app/config:ro
       - "${WEB_PUSH_VAPID_KEYS_FILE_HOST:-/dev/null}:/run/secrets/web-push-vapid.json:ro"
-      - "${FORECASTER_OPERATIONS_TOKEN_FILE_HOST:-/dev/null}:/run/secrets/forecaster-operations-token:ro"
     healthcheck:
       interval: 30s
       timeout: 5s
@@ -72,12 +66,6 @@ services:
     command: ["node", "src/collector.mjs"]
     environment:
       NODE_OPTIONS: "${COLLECTOR_NODE_OPTIONS:---max-old-space-size=384 --disable-warning=ExperimentalWarning}"
-      X_ENABLED: "${X_ENABLED:-false}"
-      X_BEARER_TOKEN_FILE: "${X_BEARER_TOKEN_FILE:-}"
-      X_SEARCH_GATEWAY_ENABLED: "${X_SEARCH_GATEWAY_ENABLED:-false}"
-      X_SEARCH_GATEWAY_URL: "${X_SEARCH_GATEWAY_URL:-http://host.docker.internal:8787}"
-      X_SEARCH_GATEWAY_PROVIDER: "${X_SEARCH_GATEWAY_PROVIDER:-grokbuild}"
-      X_SEARCH_GATEWAY_TOKEN_FILE: "${X_SEARCH_GATEWAY_TOKEN_FILE:-/run/secrets/x-search-gateway-token}"
       RESET_SEMANTIC_ASSISTANCE_ENABLED: "${RESET_SEMANTIC_ASSISTANCE_ENABLED:-false}"
       RESET_SEMANTIC_ASSISTANCE_BASE_URL: "${RESET_SEMANTIC_ASSISTANCE_BASE_URL:-https://tokenflux.dev/v1}"
       RESET_SEMANTIC_ASSISTANCE_MODEL: "${RESET_SEMANTIC_ASSISTANCE_MODEL:-deepseek-flash}"
@@ -111,8 +99,6 @@ services:
       - reset-forecaster-bot-data:/bot-data-zh:ro
       - reset-forecaster-bot-en-data:/bot-data-en:ro
       - ./config:/app/config:ro
-      - "${X_BEARER_TOKEN_FILE_HOST:-/dev/null}:/run/secrets/x-bearer-token:ro"
-      - "${X_SEARCH_GATEWAY_TOKEN_FILE_HOST:-/dev/null}:/run/secrets/x-search-gateway-token:ro"
       - "${RESET_SEMANTIC_ASSISTANCE_TOKEN_FILE_HOST:-/dev/null}:/run/secrets/semantic-assistance-token:ro"
       - "${S3_CREDENTIALS_FILE_HOST:-/dev/null}:/run/secrets/s3-credentials:ro"
     healthcheck:
@@ -155,9 +141,6 @@ services:
       TELEGRAM_COMMAND_RATE_LIMIT: "${TELEGRAM_COMMAND_RATE_LIMIT:-12}"
       TELEGRAM_COMMAND_RATE_WINDOW_SECONDS: "${TELEGRAM_COMMAND_RATE_WINDOW_SECONDS:-60}"
       TELEGRAM_FORECAST_INPUT_POLL_INTERVAL_MS: "${TELEGRAM_FORECAST_INPUT_POLL_INTERVAL_MS:-30000}"
-      FORECASTER_OPERATIONS_TOKEN_FILE: "${FORECASTER_OPERATIONS_TOKEN_FILE:-}"
-      TELEGRAM_OPERATIONS_ALERTS_ENABLED: "${TELEGRAM_OPERATIONS_ALERTS_ENABLED:-false}"
-      TELEGRAM_OPERATIONS_ALERT_POLL_INTERVAL_MS: "${TELEGRAM_OPERATIONS_ALERT_POLL_INTERVAL_MS:-60000}"
       TELEGRAM_DISPLAY_TIME_ZONE: "${TELEGRAM_DISPLAY_TIME_ZONE:-Asia/Tokyo}"
       TELEGRAM_BOT_DATA_DIR: "/bot-data"
     depends_on:
@@ -166,7 +149,6 @@ services:
     volumes:
       - reset-forecaster-bot-data:/bot-data
       - "${TELEGRAM_BOT_TOKEN_FILE_HOST:-/dev/null}:/run/secrets/telegram-bot-token:ro"
-      - "${FORECASTER_OPERATIONS_TOKEN_FILE_HOST:-/dev/null}:/run/secrets/forecaster-operations-token:ro"
     healthcheck:
       interval: 30s
       timeout: 5s
@@ -207,9 +189,6 @@ services:
       TELEGRAM_COMMAND_RATE_LIMIT: "${TELEGRAM_EN_COMMAND_RATE_LIMIT:-12}"
       TELEGRAM_COMMAND_RATE_WINDOW_SECONDS: "${TELEGRAM_EN_COMMAND_RATE_WINDOW_SECONDS:-60}"
       TELEGRAM_FORECAST_INPUT_POLL_INTERVAL_MS: "${TELEGRAM_EN_FORECAST_INPUT_POLL_INTERVAL_MS:-30000}"
-      FORECASTER_OPERATIONS_TOKEN_FILE: "${FORECASTER_OPERATIONS_TOKEN_FILE:-}"
-      TELEGRAM_OPERATIONS_ALERTS_ENABLED: "${TELEGRAM_EN_OPERATIONS_ALERTS_ENABLED:-false}"
-      TELEGRAM_OPERATIONS_ALERT_POLL_INTERVAL_MS: "${TELEGRAM_EN_OPERATIONS_ALERT_POLL_INTERVAL_MS:-60000}"
       TELEGRAM_DISPLAY_TIME_ZONE: "${TELEGRAM_EN_DISPLAY_TIME_ZONE:-Asia/Tokyo}"
       TELEGRAM_BOT_DATA_DIR: "/bot-data"
     depends_on:
@@ -218,7 +197,6 @@ services:
     volumes:
       - reset-forecaster-bot-en-data:/bot-data
       - "${TELEGRAM_EN_BOT_TOKEN_FILE_HOST:-/dev/null}:/run/secrets/telegram-bot-token:ro"
-      - "${FORECASTER_OPERATIONS_TOKEN_FILE_HOST:-/dev/null}:/run/secrets/forecaster-operations-token:ro"
     healthcheck:
       interval: 30s
       timeout: 5s

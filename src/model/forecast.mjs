@@ -15,11 +15,9 @@ import {
   featuresToArray,
   prepareAsOfFeatureContext,
 } from "./features.mjs";
-import { assertModelCompatibility } from "./logistic-hazard.mjs";
 import {
   assertPortableModel,
-  isPortableModel,
-  predictAnyModelHazard,
+  predictPortableHazard,
 } from "./portable-model.mjs";
 import { modelContractHash } from "./contract.mjs";
 import {
@@ -76,16 +74,7 @@ export function deriveProbabilitySlots(hazardEntries, {
 }
 
 function assertCompatibleForecastModel(model, config) {
-  if (isPortableModel(model)) {
-    assertPortableModel(model, {
-      featureNames: FEATURE_NAMES,
-      featureSchemaVersion: config.feature_schema_version,
-      modelContractHash: modelContractHash(config),
-      requireConverged: true,
-    });
-    return;
-  }
-  assertModelCompatibility(model, {
+  assertPortableModel(model, {
     featureNames: FEATURE_NAMES,
     featureSchemaVersion: config.feature_schema_version,
     modelContractHash: modelContractHash(config),
@@ -95,8 +84,7 @@ function assertCompatibleForecastModel(model, config) {
 
 /**
  * Millisecond-scale in-memory 168-slot forecast generation using the active
- * portable model (ridge_logistic_hazard/1 or mlp_tabular_hazard/1).
- * Never writes feature_snapshot.jsonl or prediction.jsonl.
+ * portable ridge_logistic_hazard/1 model.
  */
 export async function generateInMemoryForecast(store, config, {
   model = null,
@@ -183,7 +171,7 @@ export async function generateInMemoryForecast(store, config, {
   }
 
   const hazardEntries = built.slots.map((slot) => {
-    const predicted = predictAnyModelHazard(activeModel, slot.row);
+    const predicted = predictPortableHazard(activeModel, slot.row);
     if (!Number.isFinite(predicted.probability) || predicted.probability < 0 || predicted.probability > 1) {
       throw new Error(`Model produced invalid hazard at slot ${slot.slot_index}`);
     }
@@ -240,7 +228,7 @@ export async function generateInMemoryForecast(store, config, {
       const slotStart = addHours(firstTarget, offset);
       const slotEnd = addHours(slotStart, 1);
       const vector = featureVectorForPreparedTarget(allocContext, slotStart);
-      const predicted = predictAnyModelHazard(
+      const predicted = predictPortableHazard(
         activeModel,
         featuresToArray(vector.features),
       );
