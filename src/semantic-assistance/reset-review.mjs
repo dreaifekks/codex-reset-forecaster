@@ -406,6 +406,7 @@ export function buildResetReviewBundle(anchor, observations, config, cutoff) {
   return {
     policy_version: RESET_REVIEW_POLICY,
     target: config.target,
+    anchor_ref: recordRef(anchor),
     anchor_status_id: anchorId,
     anchor_published_at: anchor.data.published_at,
     knowledge_cutoff: cutoff,

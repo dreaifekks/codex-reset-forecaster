@@ -37,17 +37,13 @@ import {
   publicationDeliveryKey,
 } from "../src/notifications/ledger.mjs";
 import { createPublicationProjector } from "../src/notifications/projector.mjs";
-import { trainChallenger } from "../src/model/training.mjs";
-import { migrateV1ToV2 } from "../src/operators/migrate-v1.mjs";
 import {
   collectAndProject,
   createActiveModelLoader,
 } from "../src/pipeline/collect-and-project.mjs";
-import { verifiedCoverageAssertionRevisions } from "../src/pipeline/coverage.mjs";
 import { processRecords } from "../src/pipeline/run.mjs";
 import { FixtureProvider } from "../src/providers/fixture-provider.mjs";
 import { rawObservationFromItem } from "../src/providers/raw.mjs";
-import { assessOfflineEvaluationCompatibility } from "../src/runtime/readiness.mjs";
 import { DeliveryStore } from "../src/store/delivery-store.mjs";
 import { repairJsonlTail } from "../src/store/jsonl-repair.mjs";
 import { SqliteStore } from "../src/store/sqlite-store.mjs";
@@ -59,7 +55,6 @@ import { createWebPushRuntime } from "../src/web-push/runtime.mjs";
 const execFileAsync = promisify(execFile);
 const CLI_PATH = path.join(projectRoot, "src", "cli.mjs");
 const COLLECTOR_PATH = path.join(projectRoot, "src", "collector.mjs");
-const PYTHON_TRAINER = path.join(projectRoot, "scripts", "train_external.py");
 
 async function writeJson(filePath, value, mode = null) {
   await fs.mkdir(path.dirname(filePath), { recursive: true });
@@ -135,11 +130,6 @@ test("Item 1: compose.yaml split environments for collector and web produce iden
     RESET_RUN_ON_START: "true",
     RESET_PUBLIC_BASE_URL: "https://codexreset.dreaife.tokyo",
     RESET_PUBLICATION_ENABLED: "true",
-    X_BEARER_TOKEN_FILE: "",
-    X_SEARCH_GATEWAY_ENABLED: "true",
-    X_SEARCH_GATEWAY_URL: "http://host.docker.internal:8787",
-    X_SEARCH_GATEWAY_PROVIDER: "grokbuild",
-    X_SEARCH_GATEWAY_TOKEN_FILE: "/run/secrets/x-search-gateway-token",
     RESET_SEMANTIC_ASSISTANCE_ENABLED: "true",
     RESET_SEMANTIC_ASSISTANCE_BASE_URL: "https://tokenflux.dev/v1",
     RESET_SEMANTIC_ASSISTANCE_MODEL: "deepseek-flash",
@@ -148,7 +138,7 @@ test("Item 1: compose.yaml split environments for collector and web produce iden
     HISTORICAL_MONITOR_ENABLED: "true",
     HISTORICAL_MONITOR_URL: "https://codex-resets.com/",
   };
-  // Exact compose.yaml forecaster-web environment: NO provider secret files, NO gateway/LLM URLs
+  // Exact compose.yaml forecaster-web environment: NO provider secret files, NO LLM URLs
   const webEnv = {
     ...process.env,
     RESET_CONFIG: configPath,
@@ -157,19 +147,12 @@ test("Item 1: compose.yaml split environments for collector and web produce iden
     RESET_PUBLICATION_ENABLED: "true",
     RESET_SEMANTIC_ASSISTANCE_ENABLED: "true",
     RESET_SEMANTIC_ASSISTANCE_MODEL: "deepseek-flash",
-    X_SEARCH_GATEWAY_ENABLED: "true",
-    X_SEARCH_GATEWAY_PROVIDER: "grokbuild",
     HISTORICAL_MONITOR_ENABLED: "true",
     HISTORICAL_MONITOR_URL: "https://codex-resets.com/",
     RSSHUB_BASE_URL: "https://rss.dreaife.tokyo",
     WEB_PUSH_ENABLED: "false",
     WEB_PUSH_VAPID_KEYS_FILE: "/run/secrets/web-push-vapid.json",
-    TRAFFIC_MONITOR_ENABLED: "true",
-    FORECASTER_OPERATIONS_TOKEN_FILE: "/run/secrets/forecaster-operations-token",
   };
-  delete webEnv.X_BEARER_TOKEN_FILE;
-  delete webEnv.X_SEARCH_GATEWAY_URL;
-  delete webEnv.X_SEARCH_GATEWAY_TOKEN_FILE;
   delete webEnv.RESET_SEMANTIC_ASSISTANCE_BASE_URL;
   delete webEnv.RESET_SEMANTIC_ASSISTANCE_TOKEN_FILE;
 
@@ -206,12 +189,6 @@ test("Item 1: compose.yaml split environments for collector and web produce iden
           token_file: null,
         },
       },
-      providers: {
-        x_search_gateway: {
-          enabled: true,
-          token_file: null,
-        },
-      },
     },
   });
   await publishModelBundle(store, baseConfig, { bundleDir, now, forceProvisional: true });
@@ -227,13 +204,6 @@ test("Item 1: compose.yaml split environments for collector and web produce iden
           token_file: "/run/secrets/semantic-token",
         },
       },
-      providers: {
-        x_search_gateway: {
-          enabled: true,
-          base_url: "http://host.docker.internal:8787",
-          token_file: "/run/secrets/gateway-token",
-        },
-      },
     },
   });
   const webConfig = await loadConfig({
@@ -247,12 +217,6 @@ test("Item 1: compose.yaml split environments for collector and web produce iden
       model: baseConfig.model,
       extractor: {
         semantic_assistance: {
-          enabled: true,
-          token_file: null,
-        },
-      },
-      providers: {
-        x_search_gateway: {
           enabled: true,
           token_file: null,
         },
@@ -920,9 +884,9 @@ test("Item 12: feature visibilityKey changes when a raw_observation revision bec
     native_relations: [],
     content: { media_type: "text/plain", text: "Codex outage", language: "en" },
   }, {
-    providerName: "x",
+    providerName: "rsshub_x_timeline",
     providerVersion: "test",
-    config: config.providers.x,
+    config: config.providers.rsshub_x_timeline,
     firstSeenAt: "2026-07-10T00:05:00.000Z",
     fetchedAt: "2026-07-10T00:05:00.000Z",
   });
@@ -1025,9 +989,9 @@ test("Item 13: online forecast matches offline full-window allocation bit-for-bi
       language: "en",
     },
   }, {
-    providerName: "x",
+    providerName: "rsshub_x_timeline",
     providerVersion: "test",
-    config: config.providers.x,
+    config: config.providers.rsshub_x_timeline,
     firstSeenAt: addHours(cutoff, -0.25).toISOString(),
     fetchedAt: addHours(cutoff, -0.25).toISOString(),
   });
@@ -1204,17 +1168,25 @@ test("Item 14: validateModelBundle deep checks, validated-model regression/downg
     /horizon 4h/,
   );
 
-  // B. Provisional minimum_outcomes gate
-  const lowOutcomesConfig = await loadConfig({
-    overrides: {
-      runtime: {
-        ...config.runtime,
-        provisional_bootstrap: { enabled: true, minimum_outcomes: 999 },
-      },
-      model: config.model,
-    },
-  });
+  // B. Minimum outcomes gate
   const provBundle = await cloneBundle("prov-low", ({ manifest, model, evalSum, cal }) => {
+    model.validation_status = "provisional";
+    model.event_count = 1;
+    model.artifact_hash = computePortableModelHash(model);
+    manifest.validation_status = "provisional";
+    manifest.artifact_hash = model.artifact_hash;
+    evalSum.validation_status = "provisional";
+    evalSum.model.artifact_hash = model.artifact_hash;
+    cal.artifact_hash = model.artifact_hash;
+  });
+  const blockedLow = await publishModelBundle(store, config, {
+    bundleDir: provBundle,
+    now,
+  });
+  assert.equal(blockedLow.published, false);
+  assert.equal(blockedLow.reason, "model_insufficient_outcomes");
+
+  const provValidCount = await cloneBundle("prov-ok-count", ({ manifest, model, evalSum, cal }) => {
     model.validation_status = "provisional";
     model.artifact_hash = computePortableModelHash(model);
     manifest.validation_status = "provisional";
@@ -1223,12 +1195,6 @@ test("Item 14: validateModelBundle deep checks, validated-model regression/downg
     evalSum.model.artifact_hash = model.artifact_hash;
     cal.artifact_hash = model.artifact_hash;
   });
-  const blockedLow = await publishModelBundle(store, lowOutcomesConfig, {
-    bundleDir: provBundle,
-    now,
-  });
-  assert.equal(blockedLow.published, false);
-  assert.equal(blockedLow.reason, "provisional_model_insufficient_outcomes");
 
   // C. Publish validated Bundle A (good Brier/ECE) -> then verify downgrade & regression protection + atomic switch to Bundle B
   const validatedA = await cloneBundle("val-a", ({ manifest, model, evalSum, cal }) => {
@@ -1256,7 +1222,7 @@ test("Item 14: validateModelBundle deep checks, validated-model regression/downg
 
   // Downgrade validated -> provisional rejected by default
   const downgradeBlocked = await publishModelBundle(store, config, {
-    bundleDir: provBundle,
+    bundleDir: provValidCount,
     now,
     forceProvisional: true,
   });
@@ -1330,9 +1296,9 @@ test("Item 14: validateModelBundle deep checks, validated-model regression/downg
 });
 
 // ---------------------------------------------------------------------------
-// Item 15: Single coverage blob verification per collector round & train_external.py accuracy
+// Item 15: Single coverage blob verification per collector round & content-sensitive training_data_hash
 // ---------------------------------------------------------------------------
-test("Item 15: collector verifies coverage blobs once per round and train_external.py hashes actual training features and reports actual linear solver backend", async (t) => {
+test("Item 15: collector verifies coverage blobs once per round and Node trainer hashes actual training features", async (t) => {
   const { dir, store, config, now, datasetDir, bundleDir } = await seedTrainedStore(t);
   await publishModelBundle(store, config, { bundleDir, now, forceProvisional: true });
 
@@ -1357,113 +1323,26 @@ test("Item 15: collector verifies coverage blobs once per round and train_extern
     );
   }
 
-  // train_external.py: actual compute_backend & content-sensitive training_data_hash
+  // Node trainer: content-sensitive training_data_hash
   const dsCopy = path.join(dir, "dataset-mutated");
   await fs.cp(datasetDir, dsCopy, { recursive: true });
   const trainPath = path.join(dsCopy, "train_dataset.json");
   const trainDoc = JSON.parse(await fs.readFile(trainPath, "utf8"));
-  // Change a single feature value without changing negative_count or event_count
   trainDoc.negative_examples[0].row[0] += 0.12345;
   await writeJson(trainPath, trainDoc);
 
-  const outA = path.join(dir, "py-lin-a");
-  const outB = path.join(dir, "py-lin-b");
-  const [{ stdout: repA }, { stdout: repB }] = await Promise.all([
-    execFileAsync("python3", [
-      PYTHON_TRAINER,
-      "--dataset",
-      datasetDir,
-      "--output",
-      outA,
-      "--arch",
-      "linear",
-      "--epochs",
-      "50",
-    ]),
-    execFileAsync("python3", [
-      PYTHON_TRAINER,
-      "--dataset",
-      dsCopy,
-      "--output",
-      outB,
-      "--arch",
-      "linear",
-      "--epochs",
-      "50",
-    ]),
+  const outA = path.join(dir, "node-lin-a");
+  const outB = path.join(dir, "node-lin-b");
+  const [resA, resB] = await Promise.all([
+    trainModelBundleFromDataset({ datasetDir, outputDir: outA, now }),
+    trainModelBundleFromDataset({ datasetDir: dsCopy, outputDir: outB, now }),
   ]);
-  const parsedA = JSON.parse(repA);
-  const parsedB = JSON.parse(repB);
-  assert.ok(
-    ["python-numpy-cpu", "python-stdlib-cpu"].includes(parsedA.compute_backend),
-    `linear ridge solver must report actual CPU backend, got ${parsedA.compute_backend}`,
-  );
-  const modelA = JSON.parse(await fs.readFile(path.join(outA, "model.json"), "utf8"));
-  const modelB = JSON.parse(await fs.readFile(path.join(outB, "model.json"), "utf8"));
-  assert.equal(modelA.compute_backend, parsedA.compute_backend);
+  assert.equal(resA.model.compute_backend, "node-cpu");
   assert.notEqual(
-    modelA.training_data_hash,
-    modelB.training_data_hash,
+    resA.model.training_data_hash,
+    resB.model.training_data_hash,
     "training_data_hash must hash actual training sample features/exposures, not only counts",
   );
-});
-
-// ---------------------------------------------------------------------------
-// Round-2 Item 1: Explicit X_ENABLED keeps web & collector config_hash aligned
-// ---------------------------------------------------------------------------
-test("Round-2 Item 1: explicit X_ENABLED prevents X_BEARER_TOKEN_FILE from diverging web and collector config_hash", async () => {
-  const configPath = path.join(projectRoot, "config", "tibo-authority-live.json");
-  const inspectScript = `
-    import { loadConfig } from "./src/core/config.mjs";
-    const c = await loadConfig();
-    console.log(JSON.stringify({ x_enabled: c.providers.x.enabled, config_hash: c.config_hash }));
-  `;
-  const runInspect = async (env) => {
-    const cleanEnv = { ...process.env, RESET_CONFIG: configPath, ...env };
-    for (const [k, v] of Object.entries(env)) {
-      if (v === undefined) delete cleanEnv[k];
-    }
-    const { stdout } = await execFileAsync(
-      "node",
-      ["--input-type=module", "-e", inspectScript],
-      { cwd: projectRoot, env: cleanEnv },
-    );
-    return JSON.parse(stdout);
-  };
-
-  // Case A: X_ENABLED=true on both, X_BEARER_TOKEN_FILE only on collector
-  const [colOn, webOn] = await Promise.all([
-    runInspect({
-      X_ENABLED: "true",
-      X_BEARER_TOKEN_FILE: "/run/secrets/x-bearer-token",
-      X_BEARER_TOKEN: undefined,
-    }),
-    runInspect({
-      X_ENABLED: "true",
-      X_BEARER_TOKEN_FILE: undefined,
-      X_BEARER_TOKEN: undefined,
-    }),
-  ]);
-  assert.equal(colOn.x_enabled, true);
-  assert.equal(webOn.x_enabled, true);
-  assert.equal(colOn.config_hash, webOn.config_hash);
-
-  // Case B: X_ENABLED=false on both, even if X_BEARER_TOKEN_FILE is populated on collector
-  const [colOff, webOff] = await Promise.all([
-    runInspect({
-      X_ENABLED: "false",
-      X_BEARER_TOKEN_FILE: "/run/secrets/x-bearer-token",
-      X_BEARER_TOKEN: undefined,
-    }),
-    runInspect({
-      X_ENABLED: "false",
-      X_BEARER_TOKEN_FILE: undefined,
-      X_BEARER_TOKEN: undefined,
-    }),
-  ]);
-  assert.equal(colOff.x_enabled, false);
-  assert.equal(webOff.x_enabled, false);
-  assert.equal(colOff.config_hash, webOff.config_hash);
 });
 
 // ---------------------------------------------------------------------------
@@ -1568,115 +1447,6 @@ test("Round-2 Item 4: collector pins one active-bundle pointer per load and publ
   assert.equal(res.status, 503);
   const body = await res.json();
   assert.equal(body.error, "notification_calibration_unavailable");
-});
-
-// ---------------------------------------------------------------------------
-// Round-2 Item 6: Outcome / coverage assertion ref staleness checks at publish & online collector
-// ---------------------------------------------------------------------------
-test("Round-2 Item 6: superseded outcomes or revoked coverage assertions invalidate offline evaluation and block validated publish without --force", async (t) => {
-  const { dir, store, config, now, bundleDir } = await seedTrainedStore(t, { days: 84 });
-
-  // Prepare a validated bundle referencing the current store's outcomes & coverage assertions
-  const valDir = path.join(dir, "bundle-validated-lineage");
-  await fs.cp(bundleDir, valDir, { recursive: true });
-  const manifest = JSON.parse(await fs.readFile(path.join(valDir, "manifest.json"), "utf8"));
-  const model = JSON.parse(await fs.readFile(path.join(valDir, "model.json"), "utf8"));
-  const evalSum = JSON.parse(await fs.readFile(path.join(valDir, "evaluation-summary.json"), "utf8"));
-  const cal = JSON.parse(await fs.readFile(path.join(valDir, "calibration-profiles.json"), "utf8"));
-  assert.ok(evalSum.provenance.outcome_refs.length > 0);
-  assert.ok(evalSum.provenance.coverage_assertion_refs.length > 0);
-  model.validation_status = "validated";
-  model.artifact_hash = computePortableModelHash(model);
-  manifest.validation_status = "validated";
-  manifest.artifact_hash = model.artifact_hash;
-  evalSum.validation_status = "validated";
-  evalSum.model.artifact_hash = model.artifact_hash;
-  evalSum.metrics.evaluated_windows = 500;
-  evalSum.metrics.evaluated_events = 10;
-  evalSum.gate.passed = true;
-  cal.artifact_hash = model.artifact_hash;
-  await writeJson(path.join(valDir, "manifest.json"), manifest);
-  await writeJson(path.join(valDir, "model.json"), model);
-  await writeJson(path.join(valDir, "evaluation-summary.json"), evalSum);
-  await writeJson(path.join(valDir, "calibration-profiles.json"), cal);
-
-  // Initially publishes cleanly and online collector sees compatible evaluation
-  const initialPub = await publishModelBundle(store, config, { bundleDir: valDir, now });
-  assert.equal(initialPub.published, true);
-  await collectAndProject(store, config, { now, collect: false, process: false });
-  const snapBefore = await createPublishedReader(dir).readServingSnapshot();
-  assert.equal(snapBefore.evaluation_result.compatibility.compatible, true);
-
-  // Supersede one referenced reset_outcome with a retraction revision (rev 2)
-  const outcomes = await store.all("reset_outcome");
-  const targetOutcomeRef = evalSum.provenance.outcome_refs[0];
-  const targetOutcome = outcomes.find((o) => o.record_id === targetOutcomeRef.record_id);
-  assert.ok(targetOutcome);
-  const retracted = {
-    ...structuredClone(targetOutcome),
-    revision: targetOutcome.revision + 1,
-    supersedes: recordRef(targetOutcome),
-    created_at: addHours(now, 0.5).toISOString(),
-    producer: producer("test-adjudicator", "1.0.0"),
-    data: {
-      ...structuredClone(targetOutcome.data),
-      status: "rejected",
-      known_at: addHours(now, 0.5).toISOString(),
-    },
-  };
-  await store.append(retracted);
-
-  // Online collector immediately marks the active offline evaluation incompatible!
-  await collectAndProject(store, config, {
-    now: addHours(now, 0.5),
-    collect: false,
-    process: false,
-  });
-  const snapAfterOutcome = await createPublishedReader(dir).readServingSnapshot();
-  assert.equal(snapAfterOutcome.evaluation_result.evaluation, null);
-  assert.ok(
-    snapAfterOutcome.evaluation_result.invalidated[0].reasons.includes(
-      "referenced_outcome_superseded",
-    ),
-  );
-
-  // Re-publishing the stale validated bundle without --force is rejected
-  const blockedByOutcome = await publishModelBundle(store, config, {
-    bundleDir: valDir,
-    now: addHours(now, 0.6),
-  });
-  assert.equal(blockedByOutcome.published, false);
-  assert.equal(blockedByOutcome.reason, "evaluation_lineage_stale");
-  assert.ok(blockedByOutcome.reasons.includes("referenced_outcome_superseded"));
-
-  // Also test revoking a referenced coverage assertion -> detected by assessOfflineEvaluationCompatibility
-  const assertions = await verifiedCoverageAssertionRevisions(
-    store,
-    config.model.outcome_coverage_providers,
-    { config },
-  );
-  const targetCovRef = evalSum.provenance.coverage_assertion_refs[0];
-  const targetCov = assertions.find((a) => a.assertion_id === targetCovRef.assertion_id);
-  assert.ok(targetCov);
-  const revokedAssertions = assertions.map((a) =>
-    a.assertion_id === targetCov.assertion_id
-      ? { ...a, revision: a.revision + 1, revoked: true }
-      : a
-  );
-  const covCompat = assessOfflineEvaluationCompatibility(evalSum, config, model, {
-    currentOutcomes: outcomes, // original un-retracted outcomes
-    currentCoverageAssertions: revokedAssertions,
-  });
-  assert.equal(covCompat.compatible, false);
-  assert.ok(covCompat.reasons.includes("referenced_coverage_assertion_superseded"));
-
-  // --force overrides staleness check when operator explicitly requests it
-  const forcedPub = await publishModelBundle(store, config, {
-    bundleDir: valDir,
-    now: addHours(now, 0.7),
-    force: true,
-  });
-  assert.equal(forcedPub.published, true);
 });
 
 // ---------------------------------------------------------------------------
@@ -1817,9 +1587,9 @@ test("Round-2 Item 7: replacing a validated model compares Brier/ECE on shared o
 });
 
 // ---------------------------------------------------------------------------
-// Cross-environment tzdata stability, RESET_HOST/RESET_PORT, & migrate-v1 legacy tzdata-* compat
+// Cross-environment tzdata stability & RESET_HOST/RESET_PORT
 // ---------------------------------------------------------------------------
-test("tzdata cross-environment stability: default/system resolves to utc, RESET_HOST/RESET_PORT work, and migrate-v1 upgrades legacy tzdata-2026a models", async (t) => {
+test("tzdata cross-environment stability: default/system resolves to utc and RESET_HOST/RESET_PORT work", async () => {
   const defaultCfg = await loadConfig();
   const legacySystemCfg = await loadConfig({
     overrides: { timezone_database_version: "system" },
@@ -1868,151 +1638,12 @@ test("tzdata cross-environment stability: default/system resolves to utc, RESET_
     RESET_PORT: "9876",
   });
   assert.deepEqual(viaPrimaryEnv, { host: "0.0.0.0", port: 8788 });
-
-  // Verify migrate-v1 upgrades a v1 model trained under legacy container tzdata-2026a
-  // to clean current "utc" model_contract_hash and serves 200 OK via forecaster-web!
-  const workDir = await fs.mkdtemp(path.join(os.tmpdir(), "reset-tzdata-migrate-"));
-  t.after(() => fs.rm(workDir, { recursive: true, force: true }));
-  const seedDir = path.join(workDir, "seed");
-  const v1Dir = path.join(workDir, "v1");
-  const v2Dir = path.join(workDir, "v2");
-  const now = new Date("2026-07-22T18:00:00.000Z");
-
-  const sharedOverrides = {
-    providers: {
-      x: { enabled: true },
-      rsshub_x_timeline: { enabled: false },
-    },
-    runtime: {
-      data_dir: v2Dir,
-      provisional_bootstrap: { enabled: true, minimum_outcomes: 3 },
-      publication: { enabled: true },
-    },
-    model: {
-      max_iterations: 450,
-      minimum_outcomes: 3,
-      outcome_coverage_providers: ["x"],
-    },
-  };
-  const v1ContainerConfig = await loadConfig({
-    overrides: {
-      ...sharedOverrides,
-      timezone_database_version: "tzdata-2026a",
-    },
-  });
-  const v2HostConfig = await loadConfig({ overrides: sharedOverrides });
-  assert.equal(v2HostConfig.timezone_database_version, "utc");
-  assert.notEqual(
-    modelContractHash(v1ContainerConfig),
-    modelContractHash(v2HostConfig),
-  );
-
-  const seedStore = await new SqliteStore(seedDir).init();
-  await new FixtureProvider({
-    items: generateDemoHistory({ now, days: 42 }),
-    name: "x",
-    now: () => now,
-  }).collect(seedStore);
-  await processRecords(seedStore, v1ContainerConfig, { now });
-  const legacyTrained = await trainChallenger(seedStore, v1ContainerConfig, {
-    trainingCutoff: now,
-  });
-  assert.equal(
-    legacyTrained.model.model_contract_hash,
-    modelContractHash(v1ContainerConfig),
-  );
-
-  // Stage v1 layout with the tzdata-2026a challenger + matching walk-forward summary
-  await fs.mkdir(path.join(v1Dir, "records"), { recursive: true });
-  await fs.mkdir(path.join(v1Dir, "audit"), { recursive: true });
-  await fs.mkdir(path.join(v1Dir, "state"), { recursive: true });
-  await fs.mkdir(path.join(v1Dir, "models"), { recursive: true });
-  for (const type of ["raw_observation", "normalized_signal", "event_candidate", "reset_outcome"]) {
-    const records = await seedStore.all(type, { latestOnly: false });
-    if (records.length > 0) {
-      await fs.writeFile(
-        path.join(v1Dir, "records", `${type}.jsonl`),
-        records.map((rec) => `${JSON.stringify(rec)}\n`).join(""),
-        "utf8",
-      );
-    }
-  }
-  const seedCov = await seedStore.allAudit("coverage_assertion");
-  await fs.writeFile(
-    path.join(v1Dir, "audit", "coverage_assertion.jsonl"),
-    seedCov.map((rec) => `${JSON.stringify(rec)}\n`).join(""),
-    "utf8",
-  );
-  seedStore.close();
-  await fs.cp(seedStore.blobsDir, path.join(v1Dir, "blobs"), { recursive: true });
-  await writeJson(path.join(v1Dir, "models", "challenger.json"), legacyTrained.model);
-  await writeJson(path.join(v1Dir, "state", "x-provider.json"), {
-    last_success_at: now.toISOString(),
-    last_error: null,
-  });
-  await writeJson(path.join(v1Dir, "state", "walk-forward-summary.json"), {
-    evaluation_version: "reset-evaluation/0.3.0",
-    generated_at: now.toISOString(),
-    evaluation_cutoff: now.toISOString(),
-    provenance: {
-      model_contract_hash: modelContractHash(v1ContainerConfig),
-      evaluation_contract_hash: evaluationContractHash(v1ContainerConfig),
-      feature_schema_version: v1ContainerConfig.feature_schema_version,
-    },
-    candidate: {
-      model_version: legacyTrained.model.model_version,
-      artifact_hash: legacyTrained.model.artifact_hash,
-      model_contract_hash: modelContractHash(v1ContainerConfig),
-    },
-    metrics: { evaluated_windows: 168, evaluated_events: 2, brier_score: 0.08 },
-    gate: { passed: false },
-    folds: [],
-    events: [],
-  });
-
-  const report = await migrateV1ToV2({
-    sourceDir: v1Dir,
-    targetDir: v2Dir,
-    config: v2HostConfig,
-    now,
-  });
-  assert.ok(report.active_model);
-  assert.equal(report.evaluation_summary_migrated, true);
-
-  const v2Store = await new SqliteStore(v2Dir).init();
-  const migratedModel = await v2Store.readActiveModel();
-  assert.equal(
-    migratedModel.model_contract_hash,
-    modelContractHash(v2HostConfig),
-  );
-  assert.equal(
-    migratedModel.evaluation_contract_hash,
-    evaluationContractHash(v2HostConfig),
-  );
-  const migratedEval = await v2Store.readPublishedJson("evaluation-summary");
-  assert.equal(migratedEval.model.model_contract_hash, modelContractHash(v2HostConfig));
-  assert.equal(
-    migratedEval.provenance.evaluation_contract_hash,
-    evaluationContractHash(v2HostConfig),
-  );
-  assert.equal(migratedEval.provenance.source_v1_timezone_database_version, "tzdata-2026a");
-
-  // forecaster-web serves 200 OK with clean utc host config
-  const server = http.createServer(createRequestHandler({
-    publishedReader: createPublishedReader(v2Dir),
-    config: v2HostConfig,
-    now: () => now,
-  }));
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  t.after(() => new Promise((resolve) => server.close(resolve)));
-  const res = await fetch(`http://127.0.0.1:${server.address().port}/api/forecast/current`);
-  assert.equal(res.status, 200);
 });
 
 // ---------------------------------------------------------------------------
-// Walk-forward fold label_fingerprint parity (Node <-> Python) & label-revision publishing
+// Walk-forward fold label_fingerprint & label-revision publishing
 // ---------------------------------------------------------------------------
-test("walk-forward fold label_fingerprint matches across Node and Python and handles same-week label revisions cleanly", async (t) => {
+test("walk-forward fold label_fingerprint matches exported folds and handles same-week label revisions cleanly", async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "reset-fold-label-fp-"));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   const now = new Date("2026-07-22T18:00:00.000Z");
@@ -2041,34 +1672,15 @@ test("walk-forward fold label_fingerprint matches across Node and Python and han
 
   const dsDir = path.join(dir, "ds");
   const nodeOut = path.join(dir, "node-bundle");
-  const pyOut = path.join(dir, "py-bundle");
   await exportTrainingBundle(store, config, { outputDir: dsDir, now });
   await trainModelBundleFromDataset({ datasetDir: dsDir, outputDir: nodeOut, now });
-  await execFileAsync("python3", [
-    path.join(projectRoot, "scripts", "train_external.py"),
-    "--dataset",
-    dsDir,
-    "--output",
-    pyOut,
-    "--arch",
-    "linear",
-    "--backend",
-    "stdlib",
-  ]);
 
   const wfDoc = JSON.parse(await fs.readFile(path.join(dsDir, "walk_forward_folds.json"), "utf8"));
   const nodeEval = JSON.parse(await fs.readFile(path.join(nodeOut, "evaluation-summary.json"), "utf8"));
-  const pyEval = JSON.parse(await fs.readFile(path.join(pyOut, "evaluation-summary.json"), "utf8"));
   assert.ok(nodeEval.folds.length >= 2);
-  assert.equal(nodeEval.folds.length, pyEval.folds.length);
   for (let i = 0; i < nodeEval.folds.length; i += 1) {
     assert.match(nodeEval.folds[i].label_fingerprint, /^sha256:[a-f0-9]{64}$/);
     assert.equal(nodeEval.folds[i].label_fingerprint, wfDoc.folds[i].label_fingerprint);
-    assert.equal(
-      nodeEval.folds[i].label_fingerprint,
-      pyEval.folds[i].label_fingerprint,
-      `Node and Python must emit identical label_fingerprint for fold ${i}`,
-    );
   }
 
   const baseManifest = JSON.parse(await fs.readFile(path.join(nodeOut, "manifest.json"), "utf8"));

@@ -303,17 +303,10 @@ subscriptions. The Chinese `TELEGRAM_*_CHAT_IDS` and English
 `TELEGRAM_EN_*_CHAT_IDS` static notification lists are isolated and may contain
 only that instance's administrators or explicitly allowed groups.
 
-`/traffic` and capacity alerts are operations-plane data, not publication events.
-They require an independent bearer token read from a regular `0400` or `0600`
-file, are available only in an administrator's own private chat, and use a
-separate durable cursor/outbox job class. Ordinary `/subscribe` state cannot
-authorize these alerts. English alert polling has its own
-`TELEGRAM_EN_OPERATIONS_ALERTS_ENABLED` switch and defaults to `false`, preventing
-duplicate administrator alerts unless it is deliberately enabled. Never put the
-operations token or either BotFather token in `.env`, checked-in JSON, command
-output, health responses, or logs. Run exactly one replica against each bot-data
-volume. State is bound to the Telegram bot ID and locale, but each JSON state file
-deliberately has a single writer and is not a multi-replica coordination database.
+Never put either BotFather token in `.env`, checked-in JSON, command output,
+health responses, or logs. Run exactly one replica against each bot-data volume.
+State is bound to the Telegram bot ID and locale, and each JSON state file has a
+single writer rather than being a multi-replica coordination database.
 
 See `examples/publication-event.json` for a stable outcome event. It is validated
 separately from canonical examples by `node scripts/validate.mjs`.

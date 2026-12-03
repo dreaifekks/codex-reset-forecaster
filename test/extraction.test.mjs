@@ -194,141 +194,20 @@ test("experience severity and competitive releases are semantic categories, not 
     { identityId: "community_reporter", handle: "reporter" },
   );
   assert.equal(userIssue.data.claim.event_type, "experience_issue");
-  assert.deepEqual(userIssue.data.claim.impact, {
-    category: "tool_execution",
-    severity: "medium",
-    lifecycle: "active",
-    affected_scope: "unknown",
-    affected_surfaces: ["cli", "tool_use", "mcp"],
-    workaround: "unknown",
-    evidence_basis: "first_party_report",
-  });
+  assert.deepEqual(userIssue.data.claim.impact, { kind: "degradation" });
   assert.equal(userIssue.data.provenance.source_role, "community");
-  assert.equal(userIssue.data.provenance.feature_eligible, false);
-  assert.deepEqual(selectCurrentSignals([userIssue]), []);
+  assert.equal(userIssue.data.provenance.feature_eligible, true);
+  assert.deepEqual(selectCurrentSignals([userIssue]), [userIssue]);
   assert.deepEqual(selectCurrentRelevantSignals([userIssue]), [userIssue]);
 
-  const launchCrash = signalForConfig(
-    "Codex desktop crashes on launch with an auth error for multiple users.",
+  const quotaIssue = signalForConfig(
+    "Codex quota accounting bug causes rate limit 429 usage drain for multiple users.",
     "2082000000000000004",
     config,
     { identityId: "community_reporter", handle: "reporter" },
   );
-  assert.equal(launchCrash.data.claim.event_type, "experience_issue");
-  assert.equal(launchCrash.data.claim.impact.category, "auth");
-  assert.equal(launchCrash.data.claim.impact.severity, "high");
-
-  const securityIssue = signalForConfig(
-    "Codex has a security vulnerability that exposes authentication tokens for multiple users.",
-    "2082000000000000005",
-    config,
-    { identityId: "community_reporter", handle: "reporter" },
-  );
-  assert.equal(securityIssue.data.claim.event_type, "experience_issue");
-  assert.equal(securityIssue.data.claim.impact.category, "security_privacy");
-  assert.equal(securityIssue.data.claim.impact.severity, "high");
-
-  const reverseSecurityIssue = signalForConfig(
-    "Codex leaked authentication tokens for multiple users.",
-    "2082000000000000008",
-    config,
-    { identityId: "community_reporter", handle: "reporter" },
-  );
-  assert.equal(reverseSecurityIssue.data.claim.event_type, "experience_issue");
-  assert.equal(reverseSecurityIssue.data.claim.impact.category, "security_privacy");
-  assert.equal(reverseSecurityIssue.data.claim.impact.severity, "high");
-
-  const forwardSecurityVariants = [
-    "Codex authentication tokens were exposed.",
-    "Codex credentials were leaked.",
-    "Codex API keys were compromised.",
-    "Codex private customer data was exposed.",
-  ].map((text, index) =>
-    signalForConfig(
-      text,
-      `20820000000000001${index + 4}`,
-      config,
-      { identityId: "community_reporter", handle: "reporter" },
-    )
-  );
-  for (const signal of forwardSecurityVariants) {
-    assert.equal(signal.data.claim.event_type, "experience_issue");
-    assert.equal(signal.data.claim.impact.category, "security_privacy");
-    assert.notEqual(signal.data.claim.impact.severity, "unknown");
-  }
-
-  const dataIntegrityIssue = signalForConfig(
-    "Codex lost local changes because session data was corrupted for multiple users.",
-    "2082000000000000006",
-    config,
-    { identityId: "community_reporter", handle: "reporter" },
-  );
-  assert.equal(dataIntegrityIssue.data.claim.event_type, "experience_issue");
-  assert.equal(dataIntegrityIssue.data.claim.impact.category, "data_integrity");
-
-  const destructivePlatformIssue = signalForConfig(
-    "Codex data was truncated across the platform.",
-    "2082000000000000009",
-    config,
-    { identityId: "community_reporter", handle: "reporter" },
-  );
-  assert.equal(destructivePlatformIssue.data.claim.event_type, "experience_issue");
-  assert.equal(destructivePlatformIssue.data.claim.impact.category, "data_integrity");
-  assert.equal(destructivePlatformIssue.data.claim.impact.affected_scope, "platform");
-  assert.equal(destructivePlatformIssue.data.claim.impact.severity, "critical");
-
-  const compatibilityIssue = signalForConfig(
-    "Codex has a compatibility regression after the latest IDE update.",
-    "2082000000000000007",
-    config,
-    { identityId: "community_reporter", handle: "reporter" },
-  );
-  assert.equal(compatibilityIssue.data.claim.event_type, "experience_issue");
-  assert.equal(compatibilityIssue.data.claim.impact.category, "compatibility");
-
-  const continuingWithWorkaround = signalForConfig(
-    "Codex is still broken for multiple users, but a workaround is available.",
-    "2082000000000000010",
-    config,
-    { identityId: "community_reporter", handle: "reporter" },
-  );
-  assert.equal(
-    continuingWithWorkaround.data.claim.event_type,
-    "experience_issue",
-  );
-  assert.equal(
-    continuingWithWorkaround.data.claim.impact.lifecycle,
-    "mitigating",
-  );
-  assert.equal(
-    continuingWithWorkaround.data.claim.impact.workaround,
-    "available",
-  );
-  assert.equal(continuingWithWorkaround.data.claim.impact.severity, "high");
-
-  const failedFix = signalForConfig(
-    "Codex is still broken for multiple users after it was fixed.",
-    "2082000000000000012",
-    config,
-    { identityId: "community_reporter", handle: "reporter" },
-  );
-  assert.equal(failedFix.data.claim.event_type, "experience_issue");
-  assert.equal(failedFix.data.claim.impact.lifecycle, "active");
-  assert.equal(failedFix.data.claim.impact.severity, "high");
-
-  const failedSecurityPatch = signalForConfig(
-    "Codex continues leaking authentication tokens after being patched.",
-    "2082000000000000013",
-    config,
-    { identityId: "community_reporter", handle: "reporter" },
-  );
-  assert.equal(failedSecurityPatch.data.claim.event_type, "experience_issue");
-  assert.equal(
-    failedSecurityPatch.data.claim.impact.category,
-    "security_privacy",
-  );
-  assert.equal(failedSecurityPatch.data.claim.impact.lifecycle, "active");
-  assert.notEqual(failedSecurityPatch.data.claim.impact.severity, "unknown");
+  assert.equal(quotaIssue.data.claim.event_type, "experience_issue");
+  assert.deepEqual(quotaIssue.data.claim.impact, { kind: "quota_issue" });
 
   const resolvedMcpIssue = signalForConfig(
     "The Codex MCP issue is fixed and working again.",
@@ -337,8 +216,7 @@ test("experience severity and competitive releases are semantic categories, not 
     { identityId: "org_openai", handle: "OpenAI" },
   );
   assert.equal(resolvedMcpIssue.data.claim.event_type, "experience_recovery");
-  assert.equal(resolvedMcpIssue.data.claim.impact.category, "tool_execution");
-  assert.equal(resolvedMcpIssue.data.claim.impact.lifecycle, "resolved");
+  assert.deepEqual(resolvedMcpIssue.data.claim.impact, { kind: "recovery" });
 
   const officialOutage = signalForConfig(
     "Codex is unavailable platform-wide while we investigate an outage.",
@@ -347,9 +225,7 @@ test("experience severity and competitive releases are semantic categories, not 
     { identityId: "org_openai", handle: "OpenAI" },
   );
   assert.equal(officialOutage.data.claim.event_type, "incident");
-  assert.equal(officialOutage.data.claim.impact.severity, "critical");
-  assert.equal(officialOutage.data.claim.impact.affected_scope, "platform");
-  assert.equal(officialOutage.data.claim.impact.evidence_basis, "official_incident");
+  assert.deepEqual(officialOutage.data.claim.impact, { kind: "incident" });
 
   const competitor = signalForConfig(
     "Anthropic released Claude Code 5 for general availability.",

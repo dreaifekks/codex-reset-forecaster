@@ -94,6 +94,24 @@ export function createTarGzPacker({
   let directories = 0;
   let uncompressedBytes = 0;
   const stagedDirs = new Set();
+  const orderedDepth1 = [];
+  const seenDepth1 = new Set();
+  const orderedDepth2 = [];
+  const seenDepth2 = new Set();
+
+  function recordMemberOrder(safeArchivePath) {
+    const parts = safeArchivePath.split("/");
+    const d1 = parts[0];
+    if (d1 && !seenDepth1.has(d1)) {
+      seenDepth1.add(d1);
+      orderedDepth1.push(d1);
+    }
+    const d2 = parts.length >= 2 ? `${parts[0]}/${parts[1]}` : d1;
+    if (d2 && !seenDepth2.has(d2)) {
+      seenDepth2.add(d2);
+      orderedDepth2.push(d2);
+    }
+  }
 
   async function ensureStagingDir() {
     if (!workDirPromise) {
@@ -155,6 +173,7 @@ export function createTarGzPacker({
     const destPath = path.join(staging, safeArchivePath);
     await fs.copyFile(fullPath, destPath);
     await fs.chmod(destPath, (stats.mode & 0o777) || 0o644).catch(() => {});
+    recordMemberOrder(safeArchivePath);
     files += 1;
     uncompressedBytes += stats.size;
     return 1;
@@ -239,8 +258,15 @@ export function createTarGzPacker({
     try {
       const staging = await ensureStagingDir();
       const archivePath = path.join(workDirPath, "archive.tar.gz");
-      const topEntries = (await fs.readdir(staging)).sort();
-      const tarMembers = topEntries.length > 0 ? topEntries : ["."];
+      let tarMembers;
+      if (orderedDepth2.length > 0 && orderedDepth2.length <= 500) {
+        tarMembers = orderedDepth2;
+      } else if (orderedDepth1.length > 0) {
+        tarMembers = orderedDepth1;
+      } else {
+        const topEntries = (await fs.readdir(staging)).sort();
+        tarMembers = topEntries.length > 0 ? topEntries : ["."];
+      }
       await runTar(["-czf", archivePath, "-C", staging, ...tarMembers]);
       const buffer = await fs.readFile(archivePath);
       return {

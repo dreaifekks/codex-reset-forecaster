@@ -14,7 +14,7 @@ import { generateDemoHistory } from "../src/demo/history.mjs";
 import { exportTrainingBundle } from "../src/model/dataset-export.mjs";
 import { trainModelBundleFromDataset } from "../src/model/batch-train.mjs";
 import { publishModelBundle } from "../src/model/batch-publish.mjs";
-import { MLP_ARCHITECTURE } from "../src/model/portable-model.mjs";
+import { RIDGE_ARCHITECTURE } from "../src/model/portable-model.mjs";
 import {
   collectAndProject,
   createActiveModelLoader,
@@ -43,6 +43,9 @@ import {
 } from "../src/storage/tar-archive.mjs";
 import {
   backupSnapshotToS3,
+  optimizeViaS3,
+  pullAndPublishModelFromS3,
+  pushDatasetToS3,
   restoreSnapshotFromS3,
   syncS3ModelPull,
 } from "../src/storage/s3-sync.mjs";
@@ -567,7 +570,7 @@ test("tar-archive achieves lossless Node <-> Python PAX/USTAR interop and reject
   }
 });
 
-test("End-to-end S3 loop: VPS A auto-push -> Python MLP trainer --s3 -> VPS A hot-reload, bad-model loop guard, 503 resilience, and VPS B restore with zero duplicate alerts", async (t) => {
+test("End-to-end S3 loop: VPS A auto-push -> Node batch s3-optimize -> VPS A hot-reload, bad-model loop guard, 503 resilience, and VPS B restore with zero duplicate alerts", async (t) => {
   const rootTmp = await fs.mkdtemp(path.join(os.tmpdir(), "reset-s3-e2e-"));
   t.after(() => fs.rm(rootTmp, { recursive: true, force: true }));
 
@@ -657,12 +660,11 @@ test("End-to-end S3 loop: VPS A auto-push -> Python MLP trainer --s3 -> VPS A ho
   });
   assert.equal(initialPub.published, true);
 
-  // Write delivery/traffic-monitor.json AND a temp file to ensure temp files are excluded from backup
+  // Write delivery/custom-state.json AND a temp file to ensure temp files are excluded from backup
   const deliveryA = await new DeliveryStore(vpsADir).init();
-  await deliveryA.writeState("traffic-monitor", {
-    schema_version: 2,
-    marker: "vps-a-traffic-preserved",
-    days: [],
+  await deliveryA.writeState("custom-state", {
+    schema_version: 1,
+    marker: "vps-a-delivery-preserved",
   });
   await fs.writeFile(path.join(vpsADir, "state", "ephemeral.1234.tmp"), "ignore-me", "utf8");
 
@@ -739,52 +741,69 @@ test("End-to-end S3 loop: VPS A auto-push -> Python MLP trainer --s3 -> VPS A ho
   assert.equal(round3.s3_sync.dataset.reason, "outcomes_changed");
   assert.equal(round3.s3_sync.snapshot.status, "skipped");
 
-  // 3. Real Python external trainer (--s3 --arch mlp --epochs 20 --ensemble 1) against Mock S3
-  const reqCountBeforePy = mock.requests.length;
-  const { stdout: pyStdout } = await execFileAsync(
-    "python3",
+  // 3. Pure-Node remote trainer (`batch s3-optimize`) against Mock S3 without local /data store
+  const cliConfigPath = path.join(rootTmp, "test-config.json");
+  await fs.writeFile(
+    cliConfigPath,
+    JSON.stringify({
+      runtime: {
+        provisional_bootstrap: { enabled: true, minimum_outcomes: 3 },
+        publication: { enabled: true },
+      },
+      model: {
+        max_iterations: 450,
+        minimum_outcomes: 3,
+        outcome_coverage_providers: ["demo"],
+      },
+    }),
+    "utf8",
+  );
+  const reqCountBeforeOpt = mock.requests.length;
+  const { stdout: optStdout } = await execFileAsync(
+    "node",
     [
-      path.join(projectRoot, "scripts", "train_external.py"),
-      "--s3",
-      "--s3-credentials-file",
-      credsFile,
-      "--arch",
-      "mlp",
-      "--epochs",
-      "20",
-      "--ensemble",
-      "1",
+      "--disable-warning=ExperimentalWarning",
+      path.join(projectRoot, "src", "cli.mjs"),
+      "batch",
+      "s3-optimize",
+      "--now",
+      addHours(baseNow, 0.4).toISOString(),
     ],
     {
       env: {
         ...process.env,
+        RESET_CONFIG: cliConfigPath,
+        RESET_DATA_DIR: path.join(rootTmp, "non-existent-s3-opt-data"),
         S3_ENDPOINT: mock.endpoint,
         S3_BUCKET: bucket,
         S3_REGION: "auto",
         S3_PREFIX: prefix,
         S3_FORCE_PATH_STYLE: "true",
+        S3_CREDENTIALS_FILE: credsFile,
       },
       timeout: 120_000,
     },
   );
-  const pyResult = JSON.parse(pyStdout);
-  assert.equal(pyResult.ok, true);
-  assert.equal(pyResult.architecture, MLP_ARCHITECTURE);
-  assert.equal(pyResult.s3_pull.key, "crf/datasets/latest.tar.gz");
-  assert.equal(pyResult.s3_push.key, "crf/models/latest.tar.gz");
-  assert.ok(pyResult.s3_push.etag);
+  const optResult = JSON.parse(optStdout);
+  assert.equal(optResult.ok, true);
+  assert.equal(optResult.architecture, RIDGE_ARCHITECTURE);
+  assert.equal(optResult.dataset.key, "crf/datasets/latest.tar.gz");
+  assert.equal(optResult.pushed.key, "crf/models/latest.tar.gz");
+  assert.ok(optResult.pushed.etag);
+  assert.notEqual(optResult.artifact_hash, initialPub.model.artifact_hash);
+  await assert.rejects(() => fs.stat(path.join(rootTmp, "non-existent-s3-opt-data")));
 
-  const pyRequests = mock.requests.slice(reqCountBeforePy);
+  const optRequests = mock.requests.slice(reqCountBeforeOpt);
   assert.ok(
-    pyRequests.some((r) => r.method === "GET" && r.key === "crf/datasets/latest.tar.gz" && r.status === 200),
-    "Python trainer must GET datasets/latest.tar.gz with valid SigV4",
+    optRequests.some((r) => r.method === "GET" && r.key === "crf/datasets/latest.tar.gz" && r.status === 200),
+    "batch s3-optimize must GET datasets/latest.tar.gz with valid SigV4",
   );
   assert.ok(
-    pyRequests.some((r) => r.method === "PUT" && r.key === "crf/models/latest.tar.gz" && r.status === 200),
-    "Python trainer must PUT models/latest.tar.gz with valid SigV4",
+    optRequests.some((r) => r.method === "PUT" && r.key === "crf/models/latest.tar.gz" && r.status === 200),
+    "batch s3-optimize must PUT models/latest.tar.gz with valid SigV4",
   );
 
-  // 4. VPS A collector round 4 -> HEAD detects new ETag, pulls & activates MLP, refreshes serving-snapshot
+  // 4. VPS A collector round 4 -> HEAD detects new ETag, pulls & activates retrained ridge model, refreshes serving-snapshot
   const round4 = await collectAndProject(storeA, vpsAConfig, {
     now: addHours(baseNow, 0.5),
     collect: false,
@@ -795,12 +814,12 @@ test("End-to-end S3 loop: VPS A auto-push -> Python MLP trainer --s3 -> VPS A ho
   });
   assert.equal(round4.status, "completed");
   assert.equal(round4.s3_sync.model_pull.status, "published");
-  assert.equal(round4.s3_sync.model_pull.architecture, MLP_ARCHITECTURE);
+  assert.equal(round4.s3_sync.model_pull.architecture, RIDGE_ARCHITECTURE);
   assert.equal(round4.model_reloaded, true);
-  assert.equal(round4.forecast.prediction.data.model.architecture, MLP_ARCHITECTURE);
-  const snapAfterMlp = await storeA.readPublishedJson("serving-snapshot", null);
-  assert.equal(snapAfterMlp.prediction.data.model.architecture, MLP_ARCHITECTURE);
-  assert.equal(snapAfterMlp.active_model_artifact_hash, pyResult.artifact_hash);
+  assert.equal(round4.forecast.prediction.data.model.architecture, RIDGE_ARCHITECTURE);
+  const snapAfterOptimize = await storeA.readPublishedJson("serving-snapshot", null);
+  assert.equal(snapAfterOptimize.prediction.data.model.architecture, RIDGE_ARCHITECTURE);
+  assert.equal(snapAfterOptimize.active_model_artifact_hash, optResult.artifact_hash);
 
   // Round 5 (unchanged ETag) -> ONLY HEAD, ZERO GET for models/latest.tar.gz
   const reqCountBeforeUnchanged = mock.requests.length;
@@ -833,7 +852,7 @@ test("End-to-end S3 loop: VPS A auto-push -> Python MLP trainer --s3 -> VPS A ho
   });
   assert.equal(roundBad1.status, "completed");
   assert.equal(roundBad1.s3_sync.model_pull.status, "invalid_bundle");
-  assert.equal(roundBad1.forecast.prediction.data.model.architecture, MLP_ARCHITECTURE);
+  assert.equal(roundBad1.forecast.prediction.data.model.architecture, RIDGE_ARCHITECTURE);
   const syncStateAfterBad = await storeA.readState("s3-sync", null);
   assert.equal(syncStateAfterBad.last_processed_model_etag, badEtag);
   assert.equal(syncStateAfterBad.last_model_pull_status, "invalid_bundle");
@@ -972,7 +991,7 @@ test("End-to-end S3 loop: VPS A auto-push -> Python MLP trainer --s3 -> VPS A ho
   await fs.writeFile(path.join(nonEmptyDir, "keep.txt"), "do-not-overwrite", "utf8");
   const cliEnv = {
     ...process.env,
-    RESET_CONFIG: path.join(rootTmp, "test-config.json"),
+    RESET_CONFIG: cliConfigPath,
     RESET_DATA_DIR: vpsADir,
     S3_ENDPOINT: mock.endpoint,
     S3_BUCKET: bucket,
@@ -981,21 +1000,6 @@ test("End-to-end S3 loop: VPS A auto-push -> Python MLP trainer --s3 -> VPS A ho
     S3_FORCE_PATH_STYLE: "true",
     S3_CREDENTIALS_FILE: credsFile,
   };
-  await fs.writeFile(
-    cliEnv.RESET_CONFIG,
-    JSON.stringify({
-      runtime: {
-        provisional_bootstrap: { enabled: true, minimum_outcomes: 3 },
-        publication: { enabled: true },
-      },
-      model: {
-        max_iterations: 450,
-        minimum_outcomes: 3,
-        outcome_coverage_providers: ["demo"],
-      },
-    }),
-    "utf8",
-  );
 
   await assert.rejects(
     () =>
@@ -1048,10 +1052,10 @@ test("End-to-end S3 loop: VPS A auto-push -> Python MLP trainer --s3 -> VPS A ho
   assert.equal(restoreReport.forecast_input_tail_sequence, inputMetaA.tail_sequence);
 
   // Verify delivery/ and state/publication-projection.json survived intact
-  const restoredTraffic = JSON.parse(
-    await fs.readFile(path.join(vpsBDir, "delivery", "traffic-monitor.json"), "utf8"),
+  const restoredDelivery = JSON.parse(
+    await fs.readFile(path.join(vpsBDir, "delivery", "custom-state.json"), "utf8"),
   );
-  assert.equal(restoredTraffic.marker, "vps-a-traffic-preserved");
+  assert.equal(restoredDelivery.marker, "vps-a-delivery-preserved");
   const restoredPubProj = JSON.parse(
     await fs.readFile(path.join(vpsBDir, "state", "publication-projection.json"), "utf8"),
   );
@@ -1213,17 +1217,41 @@ test("End-to-end S3 loop: VPS A auto-push -> Python MLP trainer --s3 -> VPS A ho
   );
   assert.equal(JSON.parse(cliBackupOut).ok, true);
 
-  // Verify allow_provisional_promotion=false blocks provisional model auto-pull on collector without re-download loop
-  const strictConfig = await makeConfig(vpsBDir, {
-    allow_provisional_promotion: false,
-    dataset_push_interval_minutes: 0,
-    snapshot_push_interval_minutes: 0,
+  // Verify contract-mismatched model rejection records ETag and avoids infinite re-download loop
+  const strictConfig = await loadConfig({
+    overrides: {
+      runtime: {
+        data_dir: vpsBDir,
+        publication: { enabled: true },
+        s3_sync: {
+          enabled: true,
+          endpoint: mock.endpoint,
+          region: "auto",
+          bucket,
+          prefix,
+          force_path_style: true,
+          credentials_file: credsFile,
+          request_timeout_ms: 15_000,
+          model_pull_enabled: true,
+          dataset_push_interval_minutes: 0,
+          snapshot_push_interval_minutes: 0,
+        },
+      },
+      model: {
+        max_iterations: 450,
+        minimum_outcomes: 999,
+        outcome_coverage_providers: ["demo"],
+      },
+    },
   });
   const strictStore = await new SqliteStore(vpsBDir).init();
-  // Re-upload bundle with a distinct gzip header/comment or slightly touched manifest timestamp? Easier: putRaw with same tar + trailing zero padding to produce a new ETag!
-  const distinctTar = await packDirectoryToTarGz(path.join(seedWork, "bundle"), {
-    compressionLevel: 1,
+  const distinctBundleDir = path.join(seedWork, "bundle-strict");
+  await trainModelBundleFromDataset({
+    datasetDir: path.join(seedWork, "ds"),
+    outputDir: distinctBundleDir,
+    now: addHours(backupNow, 0.45),
   });
+  const distinctTar = await packDirectoryToTarGz(distinctBundleDir);
   const strictEtag = mock.putRaw(bucket, "crf/models/latest.tar.gz", distinctTar);
   const strictRound1 = await collectAndProject(strictStore, strictConfig, {
     now: addHours(backupNow, 0.5),
@@ -1233,11 +1261,8 @@ test("End-to-end S3 loop: VPS A auto-push -> Python MLP trainer --s3 -> VPS A ho
     logger,
   });
   assert.equal(strictRound1.status, "completed");
-  assert.equal(strictRound1.s3_sync.model_pull.status, "rejected");
-  assert.equal(
-    strictRound1.s3_sync.model_pull.reason,
-    "provisional_model_requires_force_provisional_or_bootstrap",
-  );
+  assert.equal(strictRound1.s3_sync.model_pull.status, "invalid_bundle");
+  assert.match(strictRound1.s3_sync.model_pull.error, /model_contract_hash|contract/i);
   const strictState = await strictStore.readState("s3-sync", null);
   assert.equal(strictState.last_processed_model_etag, strictEtag);
 });
@@ -1267,7 +1292,7 @@ test("S3 hardening: streaming tar order, non-empty backup guard, S3_PREFIX valid
   });
   t.after(() => mock.close());
 
-  // 1. Strict S3_PREFIX validation in Node (config & s3-client) AND Python trainer
+  // 1. Strict S3_PREFIX validation in Node (config & s3-client)
   for (const badPrefix of ["./crf", "crf/../other", "crf\\sub", "a//b", "..", "."]) {
     assert.throws(
       () => normalizeAndValidateS3Prefix(badPrefix),
@@ -1292,25 +1317,6 @@ test("S3 hardening: streaming tar order, non-empty backup guard, S3_PREFIX valid
       `loadConfig must reject bad S3 prefix ${badPrefix}`,
     );
   }
-  await assert.rejects(
-    () =>
-      execFileAsync(
-        "python3",
-        [
-          path.join(projectRoot, "scripts", "train_external.py"),
-          "--s3",
-          "--s3-prefix",
-          "./crf",
-          "--s3-endpoint",
-          mock.endpoint,
-          "--s3-bucket",
-          bucket,
-          "--s3-credentials-file",
-          credsFile,
-        ],
-      ),
-    /Invalid S3 prefix/,
-  );
 
   // 2. Pre-backup recoverability check: empty or core-missing source must fail BEFORE calling PUT
   const emptyDir = path.join(rootTmp, "empty-data");
@@ -1725,7 +1731,6 @@ test("S3 hardening: streaming tar order, non-empty backup guard, S3_PREFIX valid
       staticExperimentalChatIds: new Set(),
       commandRateLimit: 12,
       commandRateWindowSeconds: 60,
-      operationsAlertsEnabled: false,
     },
     telegram: {
       async sendMessage() {
@@ -2313,7 +2318,7 @@ test("S3 hot backup orders SQLite freeze before canonical/blobs (preventing dang
   assert.equal(blobPayload.payload, "must-not-dangle");
 });
 
-test("restoreSnapshotFromS3 rejects legacy JSONL archives, rejects SQLite missing core tables, and rolls back on post-swap corrupt published JSON or projection failure", async (t) => {
+test("restoreSnapshotFromS3 rejects SQLite missing core tables and rolls back on post-swap corrupt published JSON or projection failure", async (t) => {
   const rootTmp = await fs.mkdtemp(path.join(os.tmpdir(), "reset-s3-guards-"));
   t.after(() => fs.rm(rootTmp, { recursive: true, force: true }));
 
@@ -2370,32 +2375,7 @@ test("restoreSnapshotFromS3 rejects legacy JSONL archives, rejects SQLite missin
     }
   };
 
-  // 1. Legacy v0.8.0 JSONL archive (canonical/*.jsonl, no canonical.sqlite) -> MUST reject
-  const legacyStage = path.join(rootTmp, "legacy-jsonl-archive");
-  await fs.mkdir(path.join(legacyStage, "canonical"), { recursive: true });
-  await fs.writeFile(
-    path.join(legacyStage, "canonical", "raw_observation.jsonl"),
-    '{"record_type":"raw_observation","record_id":"obs_old","revision":1}\n',
-    "utf8",
-  );
-  mock.putRaw(
-    "guard-bucket",
-    "crf/snapshots/state-latest.tar.gz",
-    await packDirectoryToTarGz(legacyStage),
-  );
-  await assert.rejects(
-    () =>
-      restoreSnapshotFromS3(cfg, {
-        targetDir: tgtData,
-        botZhDir: tgtBotZh,
-        force: true,
-        logger: silentLogger(),
-      }),
-    /legacy JSONL.*migrate-v2/i,
-  );
-  await assertOriginalsIntact("legacy JSONL rejection");
-
-  // 2. SQLite archive missing required schema tables -> MUST reject before swapping
+  // 1. SQLite archive missing required schema tables -> MUST reject before swapping
   const badSchemaStage = path.join(rootTmp, "bad-schema-archive");
   await fs.mkdir(path.join(badSchemaStage, "canonical"), { recursive: true });
   const badDb = new DatabaseSync(path.join(badSchemaStage, "canonical", "canonical.sqlite"));
@@ -2579,4 +2559,83 @@ test("restoreSnapshotFromS3 rejects legacy JSONL archives, rejects SQLite missin
     await fs.chmod(roCanonicalDir, 0o755).catch(() => {});
     await fs.chmod(roDbPath, 0o644).catch(() => {});
   }
+});
+
+test("optimizeViaS3 pulls dataset from S3, trains portable ridge bundle in pure Node, pushes models/latest.tar.gz, and activates cleanly", async (t) => {
+  const rootTmp = await fs.mkdtemp(path.join(os.tmpdir(), "reset-s3-optimize-"));
+  t.after(() => fs.rm(rootTmp, { recursive: true, force: true }));
+
+  const mock = await startMockS3Server();
+  t.after(() => mock.close());
+
+  const now = new Date("2026-07-22T18:00:00.000Z");
+  const dataDir = path.join(rootTmp, "data");
+  const config = await loadConfig({
+    overrides: {
+      runtime: {
+        data_dir: dataDir,
+        s3_sync: {
+          enabled: true,
+          endpoint: mock.endpoint,
+          region: "auto",
+          bucket: "opt-bucket",
+          prefix: "crf/",
+          force_path_style: true,
+        },
+      },
+      model: {
+        max_iterations: 450,
+        minimum_outcomes: 3,
+        outcome_coverage_providers: ["demo"],
+      },
+    },
+  });
+  const s3Client = createS3Client({
+    endpoint: mock.endpoint,
+    region: "auto",
+    bucket: "opt-bucket",
+    forcePathStyle: true,
+    credentials: {
+      accessKeyId: "AKIA_TEST_KEY",
+      secretAccessKey: "SECRET_TEST_KEY_0123456789",
+    },
+  });
+
+  const store = await new SqliteStore(dataDir, { logger: silentLogger() }).init();
+  t.after(() => store.close());
+  await new FixtureProvider({
+    items: generateDemoHistory({ now, days: 42 }),
+    name: "demo",
+    now: () => now,
+  }).collect(store);
+  await processRecords(store, config, { now });
+
+  const pushedDataset = await pushDatasetToS3(store, config, {
+    now,
+    client: s3Client,
+  });
+  assert.equal(pushedDataset.ok, true);
+  assert.equal(pushedDataset.key, "crf/datasets/latest.tar.gz");
+
+  const optimized = await optimizeViaS3(config, {
+    now: addHours(now, 0.25),
+    client: s3Client,
+  });
+  assert.equal(optimized.ok, true);
+  assert.equal(optimized.architecture, RIDGE_ARCHITECTURE);
+  assert.equal(optimized.compute_backend, "node-cpu");
+  assert.equal(optimized.dataset.key, "crf/datasets/latest.tar.gz");
+  assert.equal(optimized.pushed.key, "crf/models/latest.tar.gz");
+  assert.ok(optimized.artifact_hash);
+
+  const pulled = await pullAndPublishModelFromS3(store, config, {
+    now: addHours(now, 0.5),
+    client: s3Client,
+    skipLiveGuard: true,
+  });
+  assert.equal(pulled.published, true);
+  assert.equal(pulled.model.artifact_hash, optimized.artifact_hash);
+  assert.equal(pulled.model.architecture, RIDGE_ARCHITECTURE);
+  const active = await store.readActiveModel();
+  assert.equal(active.artifact_hash, optimized.artifact_hash);
 });

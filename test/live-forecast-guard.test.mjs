@@ -14,328 +14,95 @@ import {
 import { exportTrainingBundle } from "../src/model/dataset-export.mjs";
 import { trainModelBundleFromDataset } from "../src/model/batch-train.mjs";
 import { publishModelBundle } from "../src/model/batch-publish.mjs";
-import { processRecords } from "../src/pipeline/run.mjs";
+import { buildPortableRidgeModel } from "../src/model/portable-model.mjs";
 import { collectAndProject } from "../src/pipeline/collect-and-project.mjs";
+import { processRecords } from "../src/pipeline/run.mjs";
 import { FixtureProvider } from "../src/providers/fixture-provider.mjs";
 import { SqliteStore } from "../src/store/sqlite-store.mjs";
 
-function model({
-  version,
-  intercept = -6,
-  weight = 0,
-} = {}) {
-  return {
-    model_version: version,
-    artifact_hash: `${version}-artifact`,
-    training_cutoff: "2026-07-29T04:00:00.000Z",
-    feature_names: ["live_signal"],
-    means: [0],
-    scales: [1],
-    weights: [intercept, weight],
-    covariance: null,
-    uncertainty: {
-      status: "unavailable",
-      reason: "fixture",
-    },
-    feature_transform: {
-      version: "standardized-feature-transform/1",
-      standardized_feature_clip: 8,
-    },
-  };
-}
+const FEATURE_NAMES = ["f0", "f1"];
 
-function snapshots({
-  value = 0,
-  outOfDistribution = false,
-  count = 72,
-} = {}) {
-  return Array.from({ length: count }, (_, index) => ({
-    record_id: `feature_${String(index).padStart(3, "0")}`,
-    revision: 1,
-    data: {
-      target: {
-        start: new Date(
-          Date.parse("2026-07-29T05:00:00.000Z") + index * 3_600_000,
-        ).toISOString(),
-        end: new Date(
-          Date.parse("2026-07-29T06:00:00.000Z") + index * 3_600_000,
-        ).toISOString(),
-      },
-      features: { live_signal: value },
-      data_quality: {
-        out_of_distribution: outOfDistribution,
-      },
-    },
-  }));
-}
-
-test("guard rejects an order-of-magnitude near-term surge driven by a positive clip-bound contribution", () => {
-  const result = assessLiveForecastPromotionGuard({
-    candidate: model({
-      version: "candidate",
-      intercept: -6,
-      weight: 1.2,
-    }),
-    previous: model({ version: "previous" }),
-    snapshots: snapshots({ value: 100, outOfDistribution: true }),
-  });
-
-  assert.equal(
-    result.schema_version,
-    LIVE_FORECAST_PROMOTION_GUARD_VERSION,
-  );
-  assert.equal(result.mode, "enforced");
-  assert.equal(result.passed, false);
-  assert.deepEqual(result.blockers, [
-    "candidate_cumulative_probability_exceeds_safety_limit",
-    "combined_positive_clip_bound_contribution_exceeded",
-    "probability_anomaly_on_out_of_distribution_snapshots",
-  ]);
-  assert.equal(
-    result.data_quality_audit.out_of_distribution_snapshot_count,
-    72,
-  );
-  assert.equal(result.data_quality_audit.blocking, true);
-  assert.equal(
-    result.candidate_clip_diagnostics
-      .large_positive_clip_bound_features[0].feature_name,
-    "live_signal",
-  );
-  assert.ok(
-    result.candidate_clip_diagnostics
-      .large_positive_clip_bound_features[0]
-      .peak_positive_logit_contribution > 9,
-  );
-  assert.equal(
-    result.probability_comparison.first_rolling_4h.surge,
-    true,
-  );
-  assert.ok(
-    result.probability_comparison.first_rolling_4h.ratio > 10,
-  );
-});
-
-test("out-of-distribution data quality alone remains an audit signal", () => {
-  const stable = model({ version: "stable" });
-  const result = assessLiveForecastPromotionGuard({
-    candidate: model({ version: "candidate" }),
-    previous: stable,
-    snapshots: snapshots({ outOfDistribution: true }),
-  });
-
-  assert.equal(result.passed, true);
-  assert.deepEqual(result.blockers, []);
-  assert.equal(
-    result.data_quality_audit.out_of_distribution_snapshot_count,
-    72,
-  );
-});
-
-test("an unsafe clip-bound candidate is blocked even when the previous model matches it", () => {
-  const previous = model({
-    version: "previous",
-    intercept: -6,
-    weight: 1.2,
-  });
-  const result = assessLiveForecastPromotionGuard({
-    candidate: model({
-      version: "candidate",
-      intercept: -6,
-      weight: 1.2,
-    }),
-    previous,
-    snapshots: snapshots({ value: 100 }),
-  });
-
-  assert.equal(
-    result.candidate_clip_diagnostics
-      .large_positive_clip_bound_features.length,
-    1,
-  );
-  assert.equal(
-    result.probability_comparison.first_rolling_4h.surge,
-    false,
-  );
-  assert.equal(result.passed, false);
-  assert.ok(
-    result.blockers.includes(
-      "combined_positive_clip_bound_contribution_exceeded",
-    ),
-  );
-});
-
-test("a first bootstrap blocks probability saturation driven by a positive clip-bound contribution", () => {
-  const result = assessLiveForecastPromotionGuard({
-    candidate: model({
-      version: "candidate",
-      intercept: -6,
-      weight: 1.2,
-    }),
-    snapshots: snapshots({ value: 100 }),
-  });
-
-  assert.equal(result.mode, "bootstrap_enforced");
-  assert.equal(result.passed, false);
-  assert.ok(
-    result.blockers.includes(
-      "candidate_cumulative_probability_exceeds_safety_limit",
-    ),
-  );
-  assert.ok(
-    result.blockers.includes(
-      "combined_positive_clip_bound_contribution_exceeded",
-    ),
-  );
-  assert.ok(
-    result.probability_comparison.first_rolling_4h.candidate >
-      DEFAULT_LIVE_FORECAST_PROMOTION_GUARD_POLICY
-        .maximum_cumulative_probability_by_horizon["4"],
-  );
-  assert.equal(
-    result.candidate_clip_diagnostics
-      .large_positive_clip_bound_features.length,
-    1,
-  );
-});
-
-test("a non-saturated first bootstrap passes without a migration baseline", () => {
-  const result = assessLiveForecastPromotionGuard({
-    candidate: model({
-      version: "candidate",
-      intercept: -6,
-      weight: 0,
-    }),
-    snapshots: snapshots({ value: 100 }),
-  });
-
-  assert.equal(result.mode, "bootstrap_enforced");
-  assert.equal(result.passed, true);
-  assert.deepEqual(result.blockers, []);
-});
-
-test("guard policy rejects a zero probability-ratio denominator floor", () => {
-  assert.throws(
-    () =>
-      assessLiveForecastPromotionGuard({
-        candidate: model({ version: "candidate" }),
-        snapshots: snapshots(),
-        policy: {
-          ...DEFAULT_LIVE_FORECAST_PROMOTION_GUARD_POLICY,
-          probability_ratio_denominator_floor: 0,
-        },
-      }),
-    /supported versioned thresholds/,
-  );
-});
-
-test("a saturated candidate is blocked even without a clip-bound contribution", () => {
-  const result = assessLiveForecastPromotionGuard({
-    candidate: model({
-      version: "candidate",
-      intercept: 3,
-      weight: 0,
-    }),
-    previous: model({ version: "previous" }),
-    snapshots: snapshots({ value: 0 }),
-  });
-
-  assert.equal(
-    result.probability_comparison.first_rolling_4h.surge,
-    true,
-  );
-  assert.deepEqual(
-    result.candidate_clip_diagnostics.large_positive_clip_bound_features,
-    [],
-  );
-  assert.equal(result.passed, false);
-  assert.ok(
-    result.blockers.includes(
-      "candidate_cumulative_probability_exceeds_safety_limit",
-    ),
-  );
-});
-
-test("same-snapshot clipped contributions are combined before the threshold", () => {
-  const candidate = {
-    ...model({ version: "candidate" }),
-    feature_names: ["first", "second"],
+function modelWith({ intercept = -3.5, weights = [0.5, 0.2] } = {}) {
+  return buildPortableRidgeModel({
+    feature_names: FEATURE_NAMES,
     means: [0, 0],
     scales: [1, 1],
-    weights: [-12, 0.35, 0.35],
-  };
-  const liveSnapshots = snapshots().map((snapshot) => ({
-    ...snapshot,
-    data: {
-      ...snapshot.data,
-      features: { first: 100, second: 100 },
+    weights: [intercept, ...weights],
+    feature_transform: { standardized_feature_clip: 3 },
+    event_count: 10,
+    example_count: 500,
+    converged: true,
+  });
+}
+
+function makeSnapshots(count = 168, row = [0.2, -0.1]) {
+  const start = new Date("2026-07-29T00:00:00.000Z");
+  return Array.from({ length: count }, (_, index) => ({
+    slot_index: index,
+    row,
+    target: {
+      start: addHours(start, index).toISOString(),
+      end: addHours(start, index + 1).toISOString(),
     },
   }));
-  const result = assessLiveForecastPromotionGuard({
-    candidate,
-    snapshots: liveSnapshots,
-  });
+}
 
-  assert.equal(
-    result.candidate_clip_diagnostics
-      .large_positive_clip_bound_features.length,
-    0,
-  );
-  assert.equal(
-    result.candidate_clip_diagnostics
-      .peak_combined_positive_clip_logit_contribution
-      .positive_logit_contribution,
-    5.6,
-  );
-  assert.equal(result.passed, false);
-  assert.deepEqual(result.blockers, [
-    "combined_positive_clip_bound_contribution_exceeded",
-  ]);
+test("numerical safety guard passes valid finite monotonic hazards", () => {
+  const result = assessLiveForecastPromotionGuard({
+    candidate: modelWith(),
+    previous: modelWith({ intercept: -3.2 }),
+    snapshots: makeSnapshots(168),
+    policy: DEFAULT_LIVE_FORECAST_PROMOTION_GUARD_POLICY,
+  });
+  assert.equal(result.schema_version, LIVE_FORECAST_PROMOTION_GUARD_VERSION);
+  assert.equal(result.mode, "numerical_safety");
+  assert.equal(result.passed, true);
+  assert.deepEqual(result.blockers, []);
+  assert.equal(result.numerical_summary.slot_count, 168);
+  assert.ok(result.numerical_summary.min_hazard > 0 && result.numerical_summary.max_hazard < 1);
+  assert.ok(result.numerical_summary.horizon_cumulative_probability > result.numerical_summary.rolling_4h_probability);
 });
 
-test("a normal four-hour forecast cannot hide 24-hour saturation", () => {
-  const hourlyHazard = 0.18;
-  const result = assessLiveForecastPromotionGuard({
-    candidate: model({
-      version: "candidate",
-      intercept: Math.log(hourlyHazard / (1 - hourlyHazard)),
-    }),
-    snapshots: snapshots(),
+test("numerical safety guard blocks degenerate constant-0 and constant-1 hazard outputs", () => {
+  const allZero = modelWith({ intercept: -1000, weights: [0, 0] });
+  const zeroResult = assessLiveForecastPromotionGuard({
+    candidate: allZero,
+    snapshots: makeSnapshots(24),
+    policy: DEFAULT_LIVE_FORECAST_PROMOTION_GUARD_POLICY,
   });
+  assert.equal(zeroResult.passed, false);
+  assert.ok(zeroResult.blockers.includes("degenerate_constant_hazard"));
 
-  assert.equal(
-    result.probability_comparison.cumulative_by_horizon["4"]
-      .safety_limit_exceeded,
-    false,
-  );
-  assert.equal(
-    result.probability_comparison.cumulative_by_horizon["24"]
-      .safety_limit_exceeded,
-    true,
-  );
-  assert.equal(result.passed, false);
+  const allOne = modelWith({ intercept: 1000, weights: [0, 0] });
+  const oneResult = assessLiveForecastPromotionGuard({
+    candidate: allOne,
+    snapshots: makeSnapshots(24),
+    policy: DEFAULT_LIVE_FORECAST_PROMOTION_GUARD_POLICY,
+  });
+  assert.equal(oneResult.passed, false);
+  assert.ok(oneResult.blockers.includes("degenerate_constant_hazard"));
 });
 
-test("a normal 24-hour forecast cannot hide 72-hour saturation", () => {
-  const hourlyHazard = 0.08;
-  const result = assessLiveForecastPromotionGuard({
-    candidate: model({
-      version: "candidate",
-      intercept: Math.log(hourlyHazard / (1 - hourlyHazard)),
+test("guard policy rejects invalid configuration thresholds and non-finite snapshot features", () => {
+  assert.throws(
+    () => assessLiveForecastPromotionGuard({
+      candidate: modelWith(),
+      snapshots: makeSnapshots(24),
+      policy: {
+        ...DEFAULT_LIVE_FORECAST_PROMOTION_GUARD_POLICY,
+        probability_ratio_denominator_floor: 0,
+      },
     }),
-    snapshots: snapshots(),
-  });
-
-  assert.equal(
-    result.probability_comparison.cumulative_by_horizon["24"]
-      .safety_limit_exceeded,
-    false,
+    /supported versioned thresholds/,
   );
-  assert.equal(
-    result.probability_comparison.cumulative_by_horizon["72"]
-      .safety_limit_exceeded,
-    true,
+  assert.throws(
+    () => assessLiveForecastPromotionGuard({
+      candidate: modelWith(),
+      snapshots: makeSnapshots(4, [Number.NaN, 0]),
+      policy: DEFAULT_LIVE_FORECAST_PROMOTION_GUARD_POLICY,
+    }),
+    /finite/,
   );
-  assert.equal(result.passed, false);
 });
 
 test("publishModelBundle preserves the active model and collector preserves last-good snapshot when the live guard blocks", async (t) => {
@@ -345,20 +112,12 @@ test("publishModelBundle preserves the active model and collector preserves last
   ));
   t.after(() => fs.rm(directory, { recursive: true, force: true }));
   const config = await loadConfig({ overrides: {
-    runtime: {
-      data_dir: directory,
-      provisional_bootstrap: {
-        enabled: true,
-        minimum_outcomes: 3,
-      },
-    },
+    runtime: { data_dir: directory },
     model: {
       max_iterations: 450,
       minimum_outcomes: 3,
       outcome_coverage_providers: ["demo"],
-      live_forecast_promotion_guard: {
-        enabled: true,
-      },
+      live_forecast_promotion_guard: { enabled: true },
     },
   } });
   const store = await new SqliteStore(directory).init();
@@ -377,7 +136,6 @@ test("publishModelBundle preserves the active model and collector preserves last
   const firstPublish = await publishModelBundle(store, config, {
     bundleDir: bundleA,
     now,
-    forceProvisional: true,
   });
   assert.equal(firstPublish.published, true);
   const previous = await store.readActiveModel();
@@ -394,7 +152,6 @@ test("publishModelBundle preserves the active model and collector preserves last
     previous.artifact_hash,
   );
 
-  // Train a second bundle at a later cutoff and block its publish via the live guard
   const laterNow = addHours(now, 1);
   const datasetB = path.join(directory, "tmp-dataset-b");
   const bundleB = path.join(directory, "tmp-bundle-b");
@@ -405,7 +162,6 @@ test("publishModelBundle preserves the active model and collector preserves last
   const blockedPublish = await publishModelBundle(store, config, {
     bundleDir: bundleB,
     now: laterNow,
-    forceProvisional: true,
     assessPromotionGuard({ candidate, previous: compared, snapshots: live }) {
       inspectedPublish = true;
       assert.equal(live.length, 168);
@@ -413,9 +169,9 @@ test("publishModelBundle preserves the active model and collector preserves last
       assert.notEqual(candidate.artifact_hash, previous.artifact_hash);
       return {
         schema_version: LIVE_FORECAST_PROMOTION_GUARD_VERSION,
-        mode: "enforced",
+        mode: "numerical_safety",
         passed: false,
-        blockers: ["candidate_cumulative_probability_exceeds_safety_limit"],
+        blockers: ["degenerate_constant_hazard"],
       };
     },
   });
@@ -425,10 +181,8 @@ test("publishModelBundle preserves the active model and collector preserves last
   assert.equal(
     (await store.readActiveModel()).artifact_hash,
     previous.artifact_hash,
-    "blocked bundle publish must preserve existing active model",
   );
 
-  // Online collector guard blocks anomalous forecast and preserves last-good snapshot prediction
   let inspectedCollect = false;
   const blockedRound = await collectAndProject(store, config, {
     now: addHours(now, 2),
@@ -440,9 +194,9 @@ test("publishModelBundle preserves the active model and collector preserves last
       assert.equal(candidate.artifact_hash, previous.artifact_hash);
       return {
         schema_version: LIVE_FORECAST_PROMOTION_GUARD_VERSION,
-        mode: "bootstrap_enforced",
+        mode: "numerical_safety",
         passed: false,
-        blockers: ["candidate_cumulative_probability_exceeds_safety_limit"],
+        blockers: ["degenerate_constant_hazard"],
       };
     },
   });
@@ -452,7 +206,6 @@ test("publishModelBundle preserves the active model and collector preserves last
   assert.equal(
     blockedRound.snapshot.prediction.record_id,
     initialRound.forecast.prediction.record_id,
-    "blocked collector round preserves the previous serving snapshot prediction",
   );
 });
 
@@ -463,20 +216,12 @@ test("cold bootstrap rejection never persists active-model.json or calibration-p
   ));
   t.after(() => fs.rm(directory, { recursive: true, force: true }));
   const config = await loadConfig({ overrides: {
-    runtime: {
-      data_dir: directory,
-      provisional_bootstrap: {
-        enabled: true,
-        minimum_outcomes: 3,
-      },
-    },
+    runtime: { data_dir: directory },
     model: {
       max_iterations: 450,
       minimum_outcomes: 3,
       outcome_coverage_providers: ["demo"],
-      live_forecast_promotion_guard: {
-        enabled: true,
-      },
+      live_forecast_promotion_guard: { enabled: true },
     },
   } });
   const store = await new SqliteStore(directory).init();
@@ -496,16 +241,13 @@ test("cold bootstrap rejection never persists active-model.json or calibration-p
   const publish = await publishModelBundle(store, config, {
     bundleDir,
     now,
-    forceProvisional: true,
     assessPromotionGuard({ previous }) {
       assert.equal(previous, null);
       return {
         schema_version: LIVE_FORECAST_PROMOTION_GUARD_VERSION,
-        mode: "bootstrap_enforced",
+        mode: "numerical_safety",
         passed: false,
-        blockers: [
-          "bootstrap_probability_saturation_with_positive_clip_bound_contribution",
-        ],
+        blockers: ["non_finite_hazard_output"],
       };
     },
   });

@@ -32,7 +32,6 @@ import {
   buildRecentEvidenceProjection,
   collectAndProject,
 } from "../src/pipeline/collect-and-project.mjs";
-import { impactEpisodeContract } from "../src/pipeline/impact-episodes.mjs";
 import {
   MODEL_ARTIFACT_VERSION,
   MODEL_VERSION_PREFIX,
@@ -503,58 +502,6 @@ function timelineObservation({
   };
   item.data.content.media_type = mediaType;
   return item;
-}
-
-function impactEpisode(
-  id,
-  currentPressure,
-  lastUpdate,
-  runConfig = config(),
-) {
-  const contractHash = hashLabel(impactEpisodeContract(runConfig));
-  const impact = {
-    category: "tool_execution",
-    severity: "medium",
-    lifecycle: "active",
-    affected_scope: "multiple_users",
-    affected_surfaces: ["cli", "tool_use"],
-    workaround: "unknown",
-    evidence_basis: "first_party_report",
-  };
-  return {
-    record_id: id,
-    revision: 1,
-    created_at: lastUpdate,
-    producer: {
-      name: "impact-episode-builder",
-      version: "0.1.0",
-      config_hash: contractHash,
-    },
-    data: {
-      as_of: lastUpdate,
-      policy_version: "impact-episode-policy/1",
-      policy_config_hash: contractHash,
-      policy_parameters: {
-        cluster_gap_hours: 72,
-        active_evidence_ttl_hours: 24,
-        freshness_half_life_hours: 36,
-      },
-      state: "active",
-      trend: "rising",
-      category: "tool_execution",
-      update_kind: "evidence_added",
-      current_pressure: currentPressure,
-      peak_pressure: Math.max(currentPressure, 0.9),
-      pressure_components: {
-        independent_evidence_count: 1,
-      },
-      current_impact: impact,
-      peak_impact: impact,
-      first_observed_at: "2026-07-24T00:00:00.000Z",
-      last_independent_update_at: lastUpdate,
-      evidence: [{ record_id: `signal_${id}`, revision: 1 }],
-    },
-  };
 }
 
 function signal({
@@ -1169,15 +1116,7 @@ test("recent evidence partitions experience impact and competition by semantics"
     role: "community",
     derivation: "independent_observation",
     eventType: "experience_issue",
-    impact: {
-      category: "tool_execution",
-      severity: "medium",
-      lifecycle: "active",
-      affected_scope: "individual",
-      affected_surfaces: ["cli", "mcp"],
-      workaround: "unknown",
-      evidence_basis: "first_party_report",
-    },
+    impact: { kind: "degradation" },
     runConfig: appConfig,
   });
   experience.data.provenance.feature_eligible = false;
@@ -1215,7 +1154,7 @@ test("recent evidence partitions experience impact and competition by semantics"
     evidence.competition.map((item) => item.signal_ref.record_id),
     ["sig_competition"],
   );
-  assert.equal(evidence.experience[0].impact.severity, "medium");
+  assert.equal(evidence.experience[0].impact.kind, "degradation");
   assert.equal(evidence.experience[0].forecast_feature_eligible, false);
   assert.equal(evidence.experience[0].known_at_forecast_cutoff, true);
   assert.equal(evidence.experience[0].included_in_forecast, false);
@@ -1408,112 +1347,7 @@ test("recent evidence exposes unclassified Tibo originals and ranked impact epis
   assert.equal(evidence.timeline[2].matched_signal, true);
   assert.equal(evidence.timeline[2].event_type, "release");
   assert.equal(evidence.timeline[2].relevance, "relevant");
-
-  assert.equal(evidence.impact_episodes.length, 8);
-  assert.deepEqual(evidence.impact_tracking, {
-    enabled: true,
-    policy_version: "impact-episode-policy/1",
-    contract_hash: hashLabel(impactEpisodeContract(appConfig)),
-    latest_episode_as_of: "2026-07-25T10:10:00.000Z",
-    episode_count: 8,
-  });
-  assert.deepEqual(
-    evidence.impact_episodes.slice(0, 2).map((item) => item.last_independent_update_at),
-    ["2026-07-25T09:50:00.000Z", "2026-07-25T09:40:00.000Z"],
-  );
-  assert.ok(
-    evidence.impact_episodes.every((item, index, all) =>
-      index === 0 ||
-      Number(all[index - 1].current_pressure) >= Number(item.current_pressure)
-    ),
-  );
-});
-
-test("disabled impact tracking does not project episodes from impact signals", async (t) => {
-  const appConfig = config({
-    impact_tracking: {
-      version: "impact-episode-policy/1",
-      enabled: false,
-      cluster_gap_hours: 72,
-      active_evidence_ttl_hours: 24,
-      freshness_half_life_hours: 36,
-    },
-  });
-  const savedPrediction = prediction({ appConfig });
-  const extractor = extractorContract(appConfig);
-  const store = new MemoryStore({
-    records: {
-      raw_observation: [{
-        record_type: "raw_observation",
-        record_id: "obs_disabled_impact",
-        revision: 1,
-        created_at: "2026-07-24T09:50:00.000Z",
-        data: {
-          ingest_provider: "rsshub_x_timeline",
-          provider_item_id: "disabled_impact",
-          canonical_url: "https://x.com/example/status/9990001",
-          published_at: "2026-07-24T09:50:00.000Z",
-          first_seen_at: "2026-07-24T09:50:00.000Z",
-          fetched_at: "2026-07-24T09:50:00.000Z",
-          author: { identity_id: "u1", display_handle: "@u1" },
-          content: { media_type: "text/plain", text: "Codex MCP hangs on tool return" },
-        },
-      }],
-      normalized_signal: [{
-        record_type: "normalized_signal",
-        record_id: "sig_disabled_impact",
-        revision: 1,
-        created_at: "2026-07-24T09:50:00.000Z",
-        producer: { name: "rule-claim-extractor", version: extractor.model_version },
-        data: {
-          available_at: "2026-07-24T09:50:00.000Z",
-          observation_refs: [{ record_id: "obs_disabled_impact", revision: 1 }],
-          claim: {
-            event_type: "experience_issue",
-            phase: "started",
-            scope: { vendor: "openai", product: "codex", population: "affected_users" },
-            impact: {
-              category: "tool_execution",
-              severity: "high",
-              lifecycle: "active",
-              affected_scope: "platform",
-              affected_surfaces: ["cli"],
-              workaround: "none",
-              evidence_basis: "first_party_report",
-            },
-            competitive_context: null,
-          },
-          provenance: {
-            source_role: "community",
-            source_identity_id: "u1",
-            derivation: "primary_statement",
-            independence_group_id: "ind_disabled_impact",
-            feature_eligible: false,
-          },
-          extraction: {
-            model: extractor.model,
-            model_version: extractor.model_version,
-            prompt_version: extractor.prompt_version,
-            semantic_policy_hash: extractor.semantic_policy_hash,
-            relevance: {
-              policy_version: extractor.topic_relevance_policy_version,
-              decision: "relevant",
-              reason_code: "target_operational_claim",
-            },
-          },
-        },
-      }],
-    },
-  });
-  const evidence = await serveProjectedEvidence(t, { store, appConfig, savedPrediction });
-  assert.deepEqual(evidence.impact_episodes, []);
-  assert.deepEqual(evidence.impact_tracking, {
-    enabled: false,
-    policy_version: "impact-episode-policy/1",
-    contract_hash: hashLabel(impactEpisodeContract(appConfig)),
-    latest_episode_as_of: null,
-    episode_count: 0,
-  });
+  assert.equal("impact_episodes" in evidence, false);
 });
 
 test("recent evidence sorts reprocessed exact sources by publication time before slicing", async (t) => {
@@ -1650,10 +1484,10 @@ test("a fresh compatible provisional active model is served provisionally withou
   const readiness = await getReadiness(store, appConfig, { now });
   assert.equal(readiness.forecast_available, true);
   assert.equal(readiness.serving_ready, true);
-  assert.equal(readiness.serving_stage, "provisional");
+  assert.equal(readiness.serving_stage, "ready");
   assert.deepEqual(readiness.serving_blockers, []);
-  assert.equal(readiness.publication_ready, false);
-  assert.ok(readiness.publication_blockers.includes("forecast_not_validated"));
+  assert.equal(readiness.publication_ready, true);
+  assert.deepEqual(readiness.publication_blockers, []);
   assert.equal(readiness.prediction_integrity.valid, true);
   assert.equal(
     readiness.prediction_integrity.checked_model_version,
@@ -1674,18 +1508,18 @@ test("a fresh compatible provisional active model is served provisionally withou
   ]);
   assert.equal(forecastResponse.status, 200);
   const forecast = await forecastResponse.json();
-  assert.equal(forecast.serving.status, "provisional");
+  assert.equal(forecast.serving.status, "fresh");
   assert.equal(forecast.serving.ready, true);
-  assert.equal(forecast.serving.stage, "provisional");
-  assert.equal(forecast.serving.publication_ready, false);
+  assert.equal(forecast.serving.stage, "ready");
+  assert.equal(forecast.serving.publication_ready, true);
   assert.equal(forecast.data.model.validation_status, "provisional");
 
   assert.equal(healthResponse.status, 200);
   const health = await healthResponse.json();
-  assert.equal(health.status, "degraded");
+  assert.equal(health.status, "ok");
   assert.equal(health.serving_ready, true);
-  assert.equal(health.serving_stage, "provisional");
-  assert.equal(health.publication_ready, false);
+  assert.equal(health.serving_stage, "ready");
+  assert.equal(health.publication_ready, true);
 });
 
 test("stale forecasts are explicit and cannot make health or publication readiness green", async (t) => {
@@ -1824,8 +1658,7 @@ test("coverage stability observation is a machine-readable wait, not a pipeline 
   );
   assert.equal(readiness.coverage_waiting.recheck_due, false);
   assert.equal(readiness.publication_ready, false);
-  assert.ok(readiness.publication_blockers.includes("negative_label_coverage_pending"));
-  assert.ok(!readiness.publication_blockers.includes("negative_label_coverage_missing"));
+  assert.ok(readiness.publication_blockers.includes("forecast_missing"));
   assert.ok(!readiness.publication_blockers.includes("pipeline_error"));
 
   const snapshot = makeServingSnapshot(appConfig, {

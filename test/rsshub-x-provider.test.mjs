@@ -191,6 +191,8 @@ test("RSSHub JSON Feed collection keeps exact status lineage, strips quoted text
     records: 2,
     quarantined: 0,
     feeds: 1,
+    context_skipped: 0,
+    context_feed_errors: {},
     coverage_created: false,
     health: { ok: true, delay_seconds: 0, error: null },
   });
@@ -684,6 +686,8 @@ test("RSSHub collection quarantines one ambiguous relation without promoting it 
     records: 2,
     quarantined: 1,
     feeds: 1,
+    context_skipped: 0,
+    context_feed_errors: {},
     coverage_created: false,
     health: { ok: true, delay_seconds: 0, error: null },
   });
@@ -1148,4 +1152,94 @@ test("RSSHub feed URL rejects unsafe origins and unbounded counts", () => {
     }),
     /provider_name must be rsshub_x_timeline/,
   );
+});
+
+test("RSSHub isolates context_identities failures from core confirmation health and throttles via context_refresh_interval_minutes", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "reset-rsshub-ctx-iso-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const store = await new SqliteStore(dir).init();
+  t.after(() => store.close());
+
+  const snowflakeAt = (iso) =>
+    String(((BigInt(Date.parse(iso)) - 1288834974657n) << 22n) + 1n);
+  const coreItem = postBy({
+    username: "thsottiaux",
+    name: "Tibo",
+    id: snowflakeAt("2026-08-01T10:00:00.000Z"),
+    title: "Codex usage limits are healthy today.",
+    contentHtml: "Codex usage limits are healthy today.",
+    datePublished: "2026-08-01T10:00:00.000Z",
+  });
+  const openaiItem = postBy({
+    username: "OpenAI",
+    name: "OpenAI",
+    id: snowflakeAt("2026-08-01T10:02:00.000Z"),
+    title: "Investigating elevated Codex outage for paid users.",
+    contentHtml: "Investigating elevated Codex outage for paid users.",
+    datePublished: "2026-08-01T10:02:00.000Z",
+  });
+  const anthropicItem = postBy({
+    username: "AnthropicAI",
+    name: "Anthropic",
+    id: snowflakeAt("2026-08-01T10:03:00.000Z"),
+    title: "Claude Opus 4.5 is now generally available.",
+    contentHtml: "Claude Opus 4.5 is now generally available.",
+    datePublished: "2026-08-01T10:03:00.000Z",
+  });
+  let clock = new Date("2026-08-01T10:05:00.000Z");
+  let failAnthropic = false;
+  const fetchedUsers = [];
+  const cfg = providerConfig({
+    refresh_interval_minutes: 5,
+    context_refresh_interval_minutes: 30,
+    context_identities: [
+      { username: "OpenAI", identity_id: "org_openai", source_role: "official" },
+      { username: "AnthropicAI", identity_id: "org_anthropic", source_role: "official" },
+    ],
+  });
+  const provider = new RsshubXProvider({
+    config: cfg,
+    now: () => clock,
+    fetchFn: async (url) => {
+      const m = String(url).match(/\/twitter\/user\/([^/]+)\//);
+      const user = m?.[1] ?? "";
+      fetchedUsers.push(user);
+      if (user === "thsottiaux") return response(feedFor("thsottiaux", [coreItem]));
+      if (user === "OpenAI") return response(feedFor("OpenAI", [openaiItem]));
+      if (user === "AnthropicAI") {
+        if (failAnthropic) return new Response("rate limited", { status: 429 });
+        return response(feedFor("AnthropicAI", [anthropicItem]), { etag: "\"anth-etag-1\"" });
+      }
+      return new Response("not found", { status: 404 });
+    },
+  });
+
+  // 1. Initial collection fetches core + both context feeds cleanly.
+  const first = await provider.collect(store);
+  assert.equal(first.health.ok, true);
+  assert.equal(first.collected, 3);
+  assert.equal(first.context_skipped, 0);
+  assert.deepEqual(first.context_feed_errors, {});
+
+  // 2. 10 minutes later: core feed refreshes, context feeds are skipped by 30m throttle.
+  fetchedUsers.length = 0;
+  clock = new Date("2026-08-01T10:15:00.000Z");
+  const second = await provider.collect(store);
+  assert.deepEqual(fetchedUsers, ["thsottiaux"]);
+  assert.equal(second.context_skipped, 2);
+  assert.equal(second.health.ok, true);
+
+  // 3. 35 minutes after initial fetch, AnthropicAI returns HTTP 429:
+  // core succeeds, provider does NOT throw, last_error stays null, prior AnthropicAI cursor preserved!
+  fetchedUsers.length = 0;
+  failAnthropic = true;
+  clock = new Date("2026-08-01T10:40:00.000Z");
+  const third = await provider.collect(store);
+  assert.equal(third.health.ok, true);
+  assert.equal(third.health.error, null);
+  assert.match(third.context_feed_errors.AnthropicAI ?? "", /429/);
+  const state = await store.readState("rsshub-x-timeline-provider", {});
+  assert.equal(state.last_error, null);
+  assert.match(state.last_warning ?? "", /AnthropicAI/);
+  assert.equal(state.feeds.anthropicai.etag, "\"anth-etag-1\"");
 });

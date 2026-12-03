@@ -35,8 +35,6 @@ import {
   appendRawObservationRevision,
   rawObservationFromItem,
 } from "../src/providers/raw.mjs";
-import { XSearchGatewayProvider } from "../src/providers/x-search-gateway-provider.mjs";
-import { XProvider } from "../src/providers/x-provider.mjs";
 import { SqliteStore } from "../src/store/sqlite-store.mjs";
 
 async function temporaryStore(t, prefix) {
@@ -332,89 +330,6 @@ test("providers append a raw revision only when stable item content changes", as
     revisions[1].data.content.raw_payload_ref,
     revisions[0].data.content.raw_payload_ref,
   );
-});
-
-test("Grokbuild summaries share the canonical X root without inheriting source recency or authority", async (t) => {
-  const { directory, store } = await temporaryStore(t, "reset-gateway-root-");
-  const config = await loadConfig({ overrides: {
-    runtime: { data_dir: directory },
-    providers: {
-      x_search_gateway: {
-        enabled: true,
-        upstream_provider: "grokbuild",
-        queries: [{ name: "reset", query: "from:thsottiaux reset" }],
-      },
-    },
-  } });
-  const statusId = "2075657265508647008";
-  const sourcePublishedAt = "2026-07-10T19:03:50.601Z";
-  const collectedAt = new Date("2026-07-22T20:00:00Z");
-  await appendRawObservationRevision(store, {
-    provider_item_id: statusId,
-    canonical_url: `https://x.com/thsottiaux/status/${statusId}`,
-    published_at: sourcePublishedAt,
-    availability_attestation: {
-      available_at: sourcePublishedAt,
-      basis: "direct_source_publication",
-      attestor_url: `https://x.com/thsottiaux/status/${statusId}`,
-      verified_at: collectedAt.toISOString(),
-      verification: "source archive",
-    },
-    author: {
-      provider_author_id: "thsottiaux",
-      identity_id: "person_tibo_sottiaux",
-      display_handle: "@thsottiaux",
-    },
-    native_relations: [],
-    content: {
-      media_type: "text/plain",
-      text: "We have reset Codex usage limits across all paid plans.",
-      language: "en",
-    },
-  }, {
-    providerName: "historical_monitor",
-    providerVersion: "test",
-    config: {},
-    firstSeenAt: collectedAt,
-    fetchedAt: collectedAt,
-  });
-  const provider = new XSearchGatewayProvider({
-    config: config.providers.x_search_gateway,
-    token: "test",
-    now: () => collectedAt,
-    fetchFn: async () => new Response(JSON.stringify({
-      ok: true,
-      provider: "grokbuild",
-      all_events: [{
-        event_id: `https://twitter.com/thsottiaux/status/${statusId}`,
-        handle: "thsottiaux",
-        url: `https://twitter.com/thsottiaux/status/${statusId}`,
-        created_at: sourcePublishedAt,
-        text: "We have reset Codex usage limits across all paid plans.",
-      }],
-    }), { headers: { "content-type": "application/json" } }),
-  });
-  await provider.collect(store);
-  await normalizeNewObservations(store, config, { now: collectedAt });
-  const signals = await store.all("normalized_signal");
-  const direct = signals.find((signal) => signal.data.provenance.source_role !== "aggregator");
-  const summary = signals.find((signal) => signal.data.provenance.source_role === "aggregator");
-  assert.equal(summary.data.provenance.derivation, "summarizes");
-  assert.equal(summary.data.provenance.root_evidence_id, `x_post:${statusId}`);
-  assert.equal(summary.data.provenance.root_evidence_id, direct.data.provenance.root_evidence_id);
-  assert.equal(
-    summary.data.provenance.independence_group_id,
-    direct.data.provenance.independence_group_id,
-  );
-  assert.equal(summary.data.available_at, collectedAt.toISOString());
-  assert.equal(summary.data.provenance.source_published_at, sourcePublishedAt);
-  const summaryObservation = (await store.all("raw_observation"))
-    .find((record) => record.data.content.media_type === "application/vnd.x-search-summary+text");
-  assert.deepEqual(summaryObservation.data.native_relations, [{
-    type: "links",
-    provider_item_id: statusId,
-    url: `https://x.com/thsottiaux/status/${statusId}`,
-  }]);
 });
 
 test("outcome-conditioned linked observations are auditable but excluded from feature selection", async (t) => {
@@ -1273,94 +1188,21 @@ test("loss of a repeated confirmation never rejects an outcome without an explic
   assert.equal(outcome.data.verification[0].observation_ref.revision, 3);
 });
 
-test("X poll coverage is outcome-only without an independent exhaustiveness attestation", async (t) => {
-  const { directory, store } = await temporaryStore(t, "reset-x-poll-interval-");
-  const config = await loadConfig({ overrides: {
-    runtime: { data_dir: directory },
-    providers: {
-      x: {
-        enabled: true,
-        backfill_start: null,
-        max_retries: 0,
-        context_identities: [],
-        context_queries: ["Codex community"],
-      },
-    },
-  } });
-  let now = new Date("2026-07-22T12:05:00Z");
-  let timelinePoll = 0;
-  const provider = new XProvider({
-    config: config.providers.x,
-    bearerToken: "test",
-    now: () => now,
-    fetchFn: async (url) => {
-      if (url.pathname.endsWith("/users/by/username/thsottiaux")) {
-        return new Response(JSON.stringify({
-          data: { id: "10", username: "thsottiaux", name: "Tibo" },
-        }), { headers: { "content-type": "application/json" } });
-      }
-      if (url.pathname.endsWith("/tweets/search/recent")) {
-        return new Response("optional search unavailable", { status: 503 });
-      }
-      if (url.pathname === "/2/tweets") {
-        return new Response(JSON.stringify({
-          data: [{
-            id: "2121000000000000001",
-            author_id: "10",
-            created_at: "2026-07-22T12:00:00Z",
-            text: "Corrected Codex capacity update.",
-            lang: "en",
-          }],
-          includes: { users: [{ id: "10", username: "thsottiaux" }] },
-        }), { headers: { "content-type": "application/json" } });
-      }
-      timelinePoll += 1;
-      return new Response(JSON.stringify({
-        data: timelinePoll === 1 ? [{
-          id: "2121000000000000001",
-          author_id: "10",
-          created_at: "2026-07-22T12:00:00Z",
-          text: "Codex capacity update.",
-          lang: "en",
-        }] : [],
-        includes: { users: [{ id: "10", username: "thsottiaux" }] },
-        meta: {},
-      }), { headers: { "content-type": "application/json" } });
-    },
-  });
-  const first = await provider.collect(store);
-  assert.equal(first.health.ok, true);
-  assert.equal(first.context_errors.length, 1);
-  assert.deepEqual(await adequateCoverageIntervals(store, ["x"]), []);
-
-  now = new Date("2026-07-22T12:30:00Z");
-  await provider.collect(store);
-  assert.deepEqual(await adequateCoverageIntervals(store, ["x"]), []);
-  const [assertion] = await coverageAssertions(store, ["x"]);
-  assert.equal(assertion.adequacy, "outcome_only");
-  assert.equal(assertion.end, "2026-07-22T12:30:00.000Z");
-  const revised = (await store.all("raw_observation"))
-    .find((record) => record.data.provider_item_id === "2121000000000000001");
-  assert.equal(revised.revision, 2);
-  assert.equal(revised.data.content.text, "Corrected Codex capacity update.");
-});
-
 test("optional provider failures are isolated and each provider result is retained", async (t) => {
   const { directory, store } = await temporaryStore(t, "reset-provider-isolation-");
   const collectionOrder = [];
   const config = await loadConfig({ overrides: {
     runtime: { data_dir: directory },
     providers: {
-      x: { enabled: false },
-      x_search_gateway: { enabled: true },
+      rsshub_x_timeline: { enabled: true },
       historical_monitor: { enabled: true },
     },
     model: { outcome_coverage_providers: ["historical_monitor"] },
   } });
   const results = await collectConfiguredProviders(store, config, {
     instances: {
-      x_search_gateway: {
-        providerName: "x_search_gateway_hermes",
+      rsshub_x_timeline: {
+        providerName: "rsshub_x_timeline",
         collect: async () => {
           collectionOrder.push("context");
           throw new Error("optional context unavailable");
@@ -1375,11 +1217,11 @@ test("optional provider failures are isolated and each provider result is retain
       },
     },
   });
-  assert.deepEqual(results.x_search_gateway, {
+  assert.deepEqual(results.rsshub_x_timeline, {
     ok: false,
     fetched: false,
     required: false,
-    provider: "x_search_gateway_hermes",
+    provider: "rsshub_x_timeline",
     error: "optional context unavailable",
   });
   assert.equal(results.historical_monitor.ok, true);

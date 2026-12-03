@@ -2,73 +2,66 @@
 
 ## Project role
 
-This repository owns platform-level Codex reset timing intelligence: provider
-normalization, evidence lineage, confirmed outcome records, feature snapshots,
-probability forecasts, calibration, and the interfaces consumed by later personal
-optimization.
+Single-maintainer Codex reset timing forecaster: provider normalization, evidence
+lineage, confirmed outcome records, 14-feature hazard snapshots, 168-hour probability
+forecasts, and notification delivery (Atom, Web Push, Chinese/English Telegram bots).
 
-## Hard boundaries
+## Three-plane architecture
 
-- Do not make a specific watchdog, X account, community, or vendor API the core
-  abstraction. Each source is a provider adapter.
-- Do not treat an announcement, rumor, or LLM judgment as a confirmed reset.
-- Do not train directly on raw post counts. Collapse quotes, reposts, and derivative
-  articles to independent evidence roots.
-- Do not let records learned after a forecast cutoff enter that historical forecast.
-- Do not use LLM extraction confidence as the reset probability.
-- Do not start with reinforcement learning. The reset forecast is an online,
-  supervised, discrete-time survival problem. A later notification policy may use a
-  bandit or decision process.
-- Do not put personal quota state or reset-voucher policy into the platform model.
-  Those belong to the downstream optimizer described in
-  `docs/personal-optimizer.md`.
+- **Plane 1 (`forecaster-web`, `src/web/`)**: Strictly read-only HTTP server. Never
+  import `node:sqlite`, `SqliteStore`, pipeline, model, or provider modules. Reads
+  only atomic snapshots under `<data_dir>/published/` (and writes only Web Push
+  subscriptions under `<data_dir>/delivery/`).
+- **Plane 2 (`forecaster-collector`, `src/collector.mjs`)**: Single online writer
+  using `SqliteStore` (`canonical/canonical.sqlite`, `node:sqlite` WAL). Runs
+  collect → extract/review → link/adjudicate → 168-hour inference → atomic snapshot
+  projection every 10 minutes.
+- **Plane 3 (offline `batch`, `src/cli.mjs`)**: Pure-Node zero-dependency training
+  (`ridge_logistic_hazard/1`), evaluation, S3/R2 sync (`batch s3-optimize`,
+  `s3-backup`, `s3-restore`), and canonical reprocessing.
 
-## Contract invariants
+## Hard domain invariants
 
-- Store canonical timestamps as RFC 3339 UTC.
-- Store all intervals as half-open `[start, end)` ranges.
-- Keep `published_at`, `first_seen_at`, `available_at`, asserted event time,
-  occurred event time, and `known_at` semantically separate.
-- Canonical records are append-only. Corrections create a new revision and point to
-  the exact superseded revision.
-- `event_candidate` is a hypothesis. Only `reset_outcome` can settle a label.
-- Windows without adequate outcome coverage are `pending` or `censored`, never
-  automatic negatives.
-- Version provider configuration, taxonomy, extractor prompt/model, deduplication,
-  feature schema, model, calibrator, and time-zone database inputs.
-- Keep probability, epistemic uncertainty, data quality, and extraction confidence
-  as separate fields.
+- Store canonical timestamps as RFC 3339 UTC and intervals as half-open `[start, end)`.
+- Causality: use only records with `available_at <= knowledge_cutoff` when building
+  features, training sets, or evaluations.
+- Never treat an announcement, rumor, banked/voucher reset, narrow-tier reset, or
+  unverified LLM output as a confirmed platform reset (`reset_outcome`).
+- Collapse quotes, reposts, and duplicates to independent evidence roots before
+  feature computation.
+- Model hourly conditional hazard (`ridge_logistic_hazard/1` in `portable-model/1`);
+  derive rolling 4h/24h/72h/168h probabilities from the same 168 hourly hazards.
+- Never put personal quota state or reset-voucher policy into the platform model
+  (deferred to `docs/personal-optimizer.md`).
+- Keep `canonical/canonical.sqlite` 4 core tables (`canonical_records`, `audit_events`,
+  `normalization_cursors`, `store_meta`) backward-compatible with `v4-sqlite`.
+- When running `batch reprocess --apply`, pass `--baseline-notifications` so
+  reprocessed historical outcomes silently advance cursors instead of spamming alerts.
 
-## Modeling rules
+## Single-maintainer anti-over-defensive rules
 
-- Model hourly conditional hazard. Derive rolling four-hour probability from the
-  hourly hazards.
-- Do not learn 168 unrelated hour-of-week parameters. Use a smoothed periodic
-  baseline such as Fourier features plus strongly regularized intelligence features.
-- Use only information with `available_at <= knowledge_cutoff`.
-- Evaluate with rolling-origin / walk-forward predictions grouped by event or week.
-- Prefer Brier score, log loss, calibration, event recall, false alerts, and useful
-  lead time over accuracy.
-- A challenger replaces the champion only after it improves out-of-sample
-  probability quality and calibration.
+- Keep code direct and proportionate to a single-maintainer project.
+- Do not add speculative provider abstractions, unused ML backends, custom binary
+  parsers when standard OS tools (`tar`) suffice, or self-built APM frameworks.
+- Do not add legacy v1/v2 migration code or triple-redundant hash/regex checks
+  second-guessing structured LLM JSON beyond minimal hard-fact verification.
+- Do not block live readiness with multi-week sample walls once a compatible model
+  has converged and required live sources are fresh; keep walk-forward metrics as
+  honest diagnostics rather than permanent provisional locks.
+- Preserve existing `v4-sqlite` read-only compatibility (including already-confirmed
+  `authority-reset-review/2` records) without re-invoking LLMs on settled history.
 
-## Documentation placement
+## Documentation & verification
 
-- `README.md` is for external visitors: what the project does, what it offers,
-  caveats, quick start, configuration overview, and links. Do not record design
-  decisions, contract versions, model internals, or implementation status there.
-- Record decisions in `docs/design.md` (or the relevant contract document), current
-  versions and acceptance gates in `docs/implementation-status.md`, and run
-  procedures in `docs/operations.md`.
+- `README.md`: external overview, quick start, configuration, and links.
+- `docs/design.md`, `docs/architecture.md`, `docs/data-contract.md`,
+  `docs/model-contract.md`, `docs/implementation-status.md`, `docs/operations.md`:
+  keep concise and aligned with code and `schemas/*.json`.
 
-## Verification
-
-Run before committing contract changes:
+Run before committing:
 
 ```bash
-node scripts/validate.mjs
+npm run validate
+npm test
 git diff --check
 ```
-
-Keep documentation, examples, and `schemas/reset-intel.schema.json` aligned whenever
-a canonical field or enum changes.

@@ -3,7 +3,7 @@ import path from "node:path";
 
 /**
  * Delivery-plane state store for forecaster-web.
- * Strictly confined to <data_dir>/delivery/ (traffic-monitor.json, web-push.json).
+ * Strictly confined to <data_dir>/delivery/ (e.g. web-push.json).
  * Never reads or writes canonical/, state/, models/, or published/.
  */
 export class DeliveryStore {

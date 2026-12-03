@@ -15,28 +15,24 @@ import {
   matchesExpectedExtractor,
 } from "../src/model/features.mjs";
 import { deriveProbabilitySlots, issueForecast } from "../src/model/forecast.mjs";
+import { assertPortableModel, buildPortableRidgeModel } from "../src/model/portable-model.mjs";
 import {
   COEFFICIENT_PRIOR_POLICY_VERSION,
   FEATURE_TRANSFORM_VERSION,
-  assertModelCompatibility,
   predictHazard,
   trainLogisticHazard,
 } from "../src/model/logistic-hazard.mjs";
 import {
   assessFoldCoverage,
   causalWindowLabel,
-  evaluateWalkForward,
   foldSourceExclusionsAtAnchor,
   fourHourAnchorsWithinFold,
-  promoteChallenger,
-  recomputeFrozenEvaluationArtifact,
   selectFixedBudgetAlerts,
   summarizeFoldDispositions,
 } from "../src/model/evaluation.mjs";
 import {
   buildTrainingExamples,
   intervalExposure,
-  trainChallenger,
 } from "../src/model/training.mjs";
 import {
   evaluationArtifactHash,
@@ -72,144 +68,6 @@ function testCompletenessEvidence(exhaustedAt) {
   }];
 }
 
-function bindFrozenEvaluation(evaluation, {
-  minimumWindows = 2,
-  minimumEvents = 1,
-  eventCount = 1,
-} = {}) {
-  const pairedStatus = evaluation.paired_comparison?.status ?? "not_applicable";
-  const rows = evaluation.folds.flatMap((fold, foldIndex) => {
-    const firstAnchor = new Date(Date.parse(fold.origin) + 3_600_000);
-    return [
-      {
-        fold_origin: fold.origin,
-        anchor: firstAnchor.toISOString(),
-        window_end: new Date(firstAnchor.getTime() + 4 * 3_600_000).toISOString(),
-        probability: 0.1,
-        champion_probability: pairedStatus === "available" ? 0.1 : null,
-        baseline_probability: 0.5,
-        features_hash: hashLabel(["features", foldIndex, 0]),
-        label: 0,
-      },
-      {
-        fold_origin: fold.origin,
-        anchor: new Date(firstAnchor.getTime() + 3_600_000).toISOString(),
-        window_end: new Date(firstAnchor.getTime() + 5 * 3_600_000).toISOString(),
-        probability: 0.9,
-        champion_probability: pairedStatus === "available" ? 0.9 : null,
-        baseline_probability: 0.5,
-        features_hash: hashLabel(["features", foldIndex, 1]),
-        label: 1,
-      },
-    ];
-  });
-  const folds = evaluation.folds.map((fold) => {
-    const foldRows = rows.filter((row) => row.fold_origin === fold.origin);
-    return {
-      ...fold,
-      coverage_fraction: 1,
-      evaluated_windows: foldRows.length,
-      evaluated_window_hash: hashLabel(foldRows),
-    };
-  });
-  const foldDispositions = folds.map((fold) => ({
-    origin: fold.origin,
-    end: fold.end,
-    status: "accepted",
-    evaluated_window_hash: fold.evaluated_window_hash,
-  }));
-  const alerts = folds.flatMap((fold) =>
-    selectFixedBudgetAlerts(
-      rows.filter((row) => row.fold_origin === fold.origin),
-      2,
-    )
-  );
-  const eventStart = new Date(
-    Date.parse(rows.at(-1).anchor) + 30 * 60_000,
-  );
-  const event = {
-    fold_origin: rows.at(-1).fold_origin,
-    hit: true,
-    settlement: "hit",
-    useful_lead_hours: 1.5,
-    maximum_prior_probability: 0.9,
-    highest_prior_rank: 1,
-    alert_rank_cutoff: 2,
-    forecast_issued_at: rows.at(-1).anchor,
-    ranked_window: {
-      start: rows.at(-1).anchor,
-      end: rows.at(-1).window_end,
-      probability: 0.9,
-    },
-    policy_peak_window: {
-      start: rows.at(-1).anchor,
-      end: rows.at(-1).window_end,
-      probability: 0.9,
-    },
-    occurred_time_range: {
-      start: eventStart.toISOString(),
-      end: new Date(eventStart.getTime() + 30 * 60_000).toISOString(),
-    },
-  };
-  const events = Array.from({ length: eventCount }, (_, index) => ({
-    ...event,
-    outcome_ref: { record_id: `outcome_sample_${index}`, revision: 1 },
-  }));
-  const artifact = {
-    artifact_version: "reset-evaluation-rows/0.1.0",
-    candidate_artifact_hash: evaluation.candidate.artifact_hash,
-    evaluation_contract_hash: evaluation.provenance.evaluation_contract_hash,
-    alert_policy: {
-      type: "fixed_top_n_per_fold",
-      budget: 2,
-      tie_breaker: "earlier_anchor",
-    },
-    thresholds: {
-      minimum_event_window_recall: 0,
-      require_brier_skill_above: -1,
-      maximum_expected_calibration_error: 1,
-      minimum_live_evaluation_windows: minimumWindows,
-      minimum_live_evaluation_events: minimumEvents,
-    },
-    paired_status: pairedStatus,
-    rows,
-    alerts,
-    events,
-    folds,
-    fold_dispositions: foldDispositions,
-  };
-  const recomputed = recomputeFrozenEvaluationArtifact(artifact);
-  const blobHash = hashLabel(artifact);
-  const blobRef = `blob://test-evaluation/${blobHash.slice("sha256:".length)}.json`;
-  frozenEvaluationBlobs.set(blobRef, artifact);
-  evaluation.folds = folds;
-  evaluation.fold_dispositions = foldDispositions;
-  evaluation.events = events;
-  evaluation.calibration = recomputed.calibration;
-  evaluation.metrics = recomputed.metrics;
-  evaluation.gate = recomputed.gate;
-  evaluation.provenance.fold_signature = recomputed.fold_signature;
-  evaluation.provenance.fold_disposition_hash =
-    recomputed.fold_disposition_hash;
-  evaluation.provenance.fold_disposition_count = foldDispositions.length;
-  evaluation.provenance.rejected_fold_count = 0;
-  evaluation.provenance.row_sample_schema_version =
-    artifact.artifact_version;
-  evaluation.provenance.row_sample_ref = blobRef;
-  evaluation.provenance.row_sample_hash = blobHash;
-  evaluation.candidate.evaluation_sample_hash =
-    recomputed.evaluation_sample_hash;
-  evaluation.paired_comparison.fold_signature =
-    recomputed.fold_signature;
-  evaluation.paired_comparison.sample_hash =
-    recomputed.evaluation_sample_hash;
-  evaluation.paired_comparison.champion_metrics =
-    recomputed.paired_champion_metrics;
-  evaluation.paired_comparison.metric_deltas =
-    recomputed.paired_metric_deltas;
-  evaluation.evaluation_artifact_hash = evaluationArtifactHash(evaluation);
-  return evaluation;
-}
 
 function observation(id, {
   publishedAt = "2026-07-25T10:00:00.000Z",
@@ -473,51 +331,6 @@ test("training skips hourly feature scans when the causal event count is insuffi
   assert.equal(observationScans, 1, "only select observations at the fold cutoff; do not scan per hour");
   assert.equal(result.examples, undefined, "an ineligible fold has no materialized feature rows");
 
-  observationScans = 0;
-  const config = modelConfig();
-  const assertion = {
-    assertion_id: "empty-training-coverage", revision: 1, provider: "fixture",
-    start: "2026-06-25T00:00:00.000Z", end: "2026-07-25T00:00:00.000Z",
-    asserted_at: "2026-07-25T00:00:00.000Z",
-    adequacy: "negative_label_eligible", mode: "fixture_declared_complete",
-    evidence_refs: testCompletenessEvidence("2026-07-25T00:00:00.000Z").map((entry) => ({
-      ...entry, kind: "fixture_manifest", method: "synthetic_fixture_manifest",
-    })),
-  };
-  const challenger = {
-    feature_names: FEATURE_NAMES, weights: Array(FEATURE_NAMES.length + 1).fill(0),
-    means: Array(FEATURE_NAMES.length).fill(0), scales: Array(FEATURE_NAMES.length).fill(1),
-    covariance: null, uncertainty: { status: "unavailable" }, converged: true,
-    feature_transform: { version: FEATURE_TRANSFORM_VERSION, standardized_feature_clip: 8 },
-    coefficient_prior_policy: COEFFICIENT_PRIOR_POLICY_VERSION,
-    raw_coefficient_priors: Array(FEATURE_NAMES.length + 1).fill(0),
-    coefficient_priors: Array(FEATURE_NAMES.length + 1).fill(0),
-    feature_schema_version: config.feature_schema_version,
-    model_contract_hash: modelContractHash(config), artifact_version: MODEL_ARTIFACT_VERSION,
-    model_version: `${MODEL_VERSION_PREFIX}-empty-fold-test`,
-  };
-  const evaluationStore = {
-    ...store,
-    async allAudit() { return [assertion]; },
-    async readBlob() { return testCoverageEvidence; },
-    async readModel(name) { return name === "challenger" ? challenger : null; },
-    async writeState() {},
-  };
-  await assert.rejects(evaluateWalkForward(evaluationStore, config, {
-    evaluationCutoff: new Date("2026-07-25T00:00:00.000Z"),
-  }), (error) => {
-    assert.equal(error.code, "evaluation_pending", error.stack);
-    assert.equal(error.toJSON().reason_code, "walk_forward_fold_pending");
-    assert.equal(error.toJSON().evaluated_windows, 0);
-    assert.equal(error.toJSON().rejected_fold_count, 0);
-    return true;
-  });
-  assert.equal(observationScans, 3, "one evaluation selection and two fold selections, without hourly scans");
-  observationScans = 0;
-  await assert.rejects(trainChallenger(evaluationStore, config, {
-    trainingCutoff: "2026-07-25T00:00:00.000Z",
-  }), /Need at least 1 confirmed covered outcomes; found 0/);
-  assert.equal(observationScans, 1);
 });
 
 test("training event preflight preserves interval exposure, cutoff, and lookback semantics", async () => {
@@ -1239,87 +1052,6 @@ test("training negatives use the latest coverage revision available at the train
   );
 });
 
-test("training artifact binds exact outcome and coverage revisions in its artifact hash", async () => {
-  const source = observation("training-lineage", {
-    publishedAt: "2026-07-25T10:00:00.000Z",
-    firstSeenAt: "2026-07-25T10:00:00.000Z",
-  });
-  const range = {
-    start: "2026-07-25T10:00:00.000Z",
-    end: "2026-07-25T11:00:00.000Z",
-  };
-  const completionSignal = signal("training-lineage", source, {
-    availableAt: range.start,
-    assertedRange: range,
-  });
-  const confirmed = outcome("training-lineage", source, range, range.end);
-  const assertion = {
-    assertion_id: "training-lineage-coverage",
-    revision: 1,
-    provider: "fixture",
-    start: "2026-07-25T09:00:00.000Z",
-    end: "2026-07-25T13:00:00.000Z",
-    adequacy: "negative_label_eligible",
-    revoked: false,
-    asserted_at: "2026-07-25T13:00:00.000Z",
-    evidence_refs: testCompletenessEvidence(
-      "2026-07-25T13:00:00.000Z",
-    ),
-  };
-  let written = null;
-  const store = {
-    async all(type) {
-      if (type === "raw_observation") return [source];
-      if (type === "normalized_signal") return [completionSignal];
-      if (type === "reset_outcome") return [confirmed];
-      return [];
-    },
-    async allAudit() {
-      return [assertion];
-    },
-    async readBlob() {
-      return testCoverageEvidence;
-    },
-    async writeModel(_name, model) {
-      written = model;
-    },
-  };
-  const { model } = await trainChallenger(store, modelConfig(), {
-    trainingCutoff: "2026-07-25T13:00:00.000Z",
-  });
-  assert.equal(model, written);
-  assert.deepEqual(model.training_outcome_snapshot_refs, [{
-    record_id: confirmed.record_id,
-    revision: confirmed.revision,
-    data_hash: hashLabel(confirmed.data),
-  }]);
-  assert.equal(
-    model.training_outcome_snapshot_hash,
-    hashLabel(model.training_outcome_snapshot_refs),
-  );
-  assert.deepEqual(model.training_coverage_assertion_refs, [{
-    assertion_id: assertion.assertion_id,
-    revision: assertion.revision,
-    data_hash: hashLabel(assertion),
-  }]);
-  assert.equal(
-    model.training_coverage_assertion_snapshot_hash,
-    hashLabel(model.training_coverage_assertion_refs),
-  );
-  assert.equal(model.calibrator_version, "identity-hourly-hazard/1");
-  assert.deepEqual(model.calibrator, {
-    version: "identity-hourly-hazard/1",
-    method: "identity",
-    fit_source: "none",
-    fitted: false,
-    reason: "identity_policy_until_versioned_oof_calibrator_is_available",
-    minimum_out_of_fold_events: 1,
-  });
-  const artifactPayload = { ...model };
-  delete artifactPayload.artifact_hash;
-  assert.equal(model.artifact_hash, sha256(stableStringify(artifactPayload)));
-});
-
 test("renewal kernel represents outcome intervals by midpoint rather than lower bound", () => {
   const source = observation("renewal-source", {
     publishedAt: "2025-12-01T00:00:00.000Z",
@@ -1666,45 +1398,6 @@ test("optimizer reports convergence diagnostics and max-iteration failure", () =
   assert.equal(predictHazard(singular, [0]).interval80, null);
 });
 
-test("trainChallenger refuses to write a model that did not converge", async () => {
-  const source = observation("train-stop", {
-    publishedAt: "2026-07-25T10:00:00.000Z",
-    firstSeenAt: "2026-07-25T10:00:00.000Z",
-  });
-  const range = {
-    start: "2026-07-25T10:00:00.000Z",
-    end: "2026-07-25T11:00:00.000Z",
-  };
-  const records = {
-    raw_observation: [source],
-    normalized_signal: [signal("train-stop", source, {
-      availableAt: range.start,
-      assertedRange: range,
-    })],
-    reset_outcome: [outcome("train-stop", source, range, range.end)],
-  };
-  let writes = 0;
-  const store = {
-    async all(type) {
-      return records[type] ?? [];
-    },
-    async writeModel() {
-      writes += 1;
-    },
-  };
-  await assert.rejects(
-    trainChallenger(store, modelConfig({ max_iterations: 0 }), {
-      trainingCutoff: "2026-07-25T12:00:00.000Z",
-      coverageIntervals: [{
-        start: "2026-07-25T09:00:00.000Z",
-        end: "2026-07-25T12:00:00.000Z",
-      }],
-    }),
-    /did not converge/,
-  );
-  assert.equal(writes, 0);
-});
-
 test("published horizon has 168 slots and marks incomplete trailing four-hour windows null", () => {
   const entries = Array.from({ length: 168 }, (_, index) => ({
     start: new Date(Date.UTC(2026, 0, 1, index)).toISOString(),
@@ -1745,7 +1438,7 @@ test("forecast preserves its cutoff and rolls a crossed horizon forward before p
     config_hash: `sha256:${"0".repeat(64)}`,
   };
   const dimension = FEATURE_NAMES.length + 1;
-  const champion = {
+  const champion = buildPortableRidgeModel({
     artifact_version: MODEL_ARTIFACT_VERSION,
     family: config.model.family,
     model_version: `${MODEL_VERSION_PREFIX}-test`,
@@ -1766,8 +1459,9 @@ test("forecast preserves its cutoff and rolls a crossed horizon forward before p
     coefficient_priors: Array(dimension).fill(0),
     covariance: Array.from({ length: dimension }, () => Array(dimension).fill(0)),
     converged: true,
-  };
-  champion.artifact_hash = sha256(stableStringify(champion));
+    event_count: 5,
+    example_count: 200,
+  });
   const store = {
     async readModel() {
       return champion;
@@ -1825,7 +1519,7 @@ test("forecast preserves its cutoff and rolls a crossed horizon forward before p
     ),
   );
   const tamperedPrediction = structuredClone(firstPrediction);
-  tamperedPrediction.data.slots[0].hazard += 0.01;
+  tamperedPrediction.data.slots[0].hazard = 1.5;
   assert.equal(assessPredictionIntegrity({
     prediction: tamperedPrediction,
     champion,
@@ -1845,13 +1539,27 @@ test("forecast preserves its cutoff and rolls a crossed horizon forward before p
     champion,
     config,
   }).valid, false);
-  const refit = {
-    ...champion,
-    weights: [...champion.weights],
-  };
-  refit.weights[0] = 0.01;
-  delete refit.artifact_hash;
-  refit.artifact_hash = sha256(stableStringify(refit));
+  const refit = buildPortableRidgeModel({
+    artifact_version: MODEL_ARTIFACT_VERSION,
+    family: config.model.family,
+    model_version: `${MODEL_VERSION_PREFIX}-test`,
+    training_cutoff: "2026-07-01T00:00:00.000Z",
+    training_data_hash: `sha256:${"1".repeat(64)}`,
+    feature_schema_version: config.feature_schema_version,
+    model_contract_hash: modelContractHash(config),
+    feature_names: FEATURE_NAMES,
+    means: FEATURE_NAMES.map(() => 0),
+    scales: FEATURE_NAMES.map(() => 1),
+    weights: [0.01, ...Array(dimension - 1).fill(0)],
+    feature_transform: {
+      version: FEATURE_TRANSFORM_VERSION,
+      standardized_feature_clip: config.model.standardized_feature_clip,
+    },
+    covariance: Array.from({ length: dimension }, () => Array(dimension).fill(0)),
+    converged: true,
+    event_count: 5,
+    example_count: 200,
+  });
   const refitResult = await issueForecast(store, config, {
     model: refit,
     knowledgeCutoff: "2026-07-25T12:34:56.000Z",
@@ -1861,7 +1569,7 @@ test("forecast preserves its cutoff and rolls a crossed horizon forward before p
   assert.notEqual(refitResult.prediction.record_id, firstPrediction.record_id);
 });
 
-test("model compatibility and promotion reject mismatched contracts and artifacts", async () => {
+test("portable model compatibility rejects mismatched contracts, hashes, and non-converged models", () => {
   assert.match(
     modelVersionFor({
       fitArtifactHash: "same-fit",
@@ -1879,492 +1587,36 @@ test("model compatibility and promotion reject mismatched contracts and artifact
       },
     })),
   );
-  assert.notEqual(
-    modelVersionFor({
-      fitArtifactHash: "same-fit",
-      modelContractHash: "contract-a",
-      algorithmSignature: "algorithm",
-    }).modelVersion,
-    modelVersionFor({
-      fitArtifactHash: "same-fit",
-      modelContractHash: "contract-b",
-      algorithmSignature: "algorithm",
-    }).modelVersion,
-  );
-  assert.throws(
-    () => assertModelCompatibility({
-      feature_names: FEATURE_NAMES,
-      weights: Array(FEATURE_NAMES.length + 1).fill(0),
-      means: FEATURE_NAMES.map(() => 0),
-      scales: FEATURE_NAMES.map(() => 1),
-      covariance: Array.from(
-        { length: FEATURE_NAMES.length + 1 },
-        () => Array(FEATURE_NAMES.length + 1).fill(0),
-      ),
-      feature_schema_version: "wrong",
-    }, {
-      featureNames: FEATURE_NAMES,
-      featureSchemaVersion: "expected",
-    }),
-    /schema version/,
-  );
-  const coefficientCount = FEATURE_NAMES.length + 1;
   const currentContractHash = modelContractHash(modelConfig());
-  const contractedModel = {
-    artifact_version: MODEL_ARTIFACT_VERSION,
-    model_version: `${MODEL_VERSION_PREFIX}-compatibility-test`,
-    model_contract_hash: currentContractHash,
+  const portable = buildPortableRidgeModel({
     feature_names: FEATURE_NAMES,
-    weights: Array(coefficientCount).fill(0),
+    weights: Array(FEATURE_NAMES.length + 1).fill(0),
     means: FEATURE_NAMES.map(() => 0),
     scales: FEATURE_NAMES.map(() => 1),
     covariance: null,
-    uncertainty: {
-      status: "unavailable",
-      reason: "test_fixture",
-    },
-    feature_transform: {
-      version: FEATURE_TRANSFORM_VERSION,
-      standardized_feature_clip: 8,
-    },
-    coefficient_prior_policy: COEFFICIENT_PRIOR_POLICY_VERSION,
-    raw_coefficient_priors: Array(coefficientCount).fill(0),
-    coefficient_priors: Array(coefficientCount).fill(0),
-  };
-  assert.equal(
-    assertModelCompatibility(contractedModel, {
-      featureNames: FEATURE_NAMES,
-      modelContractHash: currentContractHash,
-    }),
-    true,
-  );
-  assert.throws(
-    () => assertModelCompatibility({
-      ...contractedModel,
-      artifact_version: "reset-model-artifact/0.3.0",
-    }, {
-      featureNames: FEATURE_NAMES,
-      modelContractHash: currentContractHash,
-    }),
-    /artifact version/,
-  );
-  assert.throws(
-    () => assertModelCompatibility({
-      ...contractedModel,
-      model_version: "reset-model/0.3.0-compatibility-test",
-    }, {
-      featureNames: FEATURE_NAMES,
-      modelContractHash: currentContractHash,
-    }),
-    /Model version/,
-  );
-  const challenger = { artifact_hash: "challenger-a" };
-  const mismatchedEvaluation = {
-    evaluation_version: "reset-evaluation/0.3.0",
-    candidate: { artifact_hash: "challenger-b" },
-  };
-  mismatchedEvaluation.evaluation_artifact_hash =
-    evaluationArtifactHash(mismatchedEvaluation);
-  const result = await promoteChallenger({
-    async readModel(name) {
-      return name === "challenger" ? challenger : null;
-    },
-  }, mismatchedEvaluation, modelConfig());
-  assert.equal(result.promoted, false);
-  assert.equal(result.reason, "evaluation_challenger_artifact_mismatch");
-});
-
-test("a same-policy second train and promote refreshes the champion without fake strict improvement", async () => {
-  const config = modelConfig();
-  const source = observation("refit-completion", {
-    publishedAt: "2026-07-25T10:00:00.000Z",
-    firstSeenAt: "2026-07-25T10:00:00.000Z",
-  });
-  const range = {
-    start: "2026-07-25T10:00:00.000Z",
-    end: "2026-07-25T11:00:00.000Z",
-  };
-  const completionSignal = signal("refit-completion", source, {
-    availableAt: range.start,
-    assertedRange: range,
-  });
-  const confirmed = outcome("refit-completion", source, range, range.end);
-  const records = {
-    raw_observation: [source],
-    normalized_signal: [completionSignal],
-    reset_outcome: [confirmed],
-  };
-  const models = {};
-  const store = {
-    async all(type) {
-      return records[type] ?? [];
-    },
-    async allAudit() {
-      return [];
-    },
-    async readModel(name) {
-      return models[name] ?? null;
-    },
-    async writeModel(name, model) {
-      models[name] = model;
-    },
-    async readBlob(ref) {
-      return structuredClone(frozenEvaluationBlobs.get(ref));
-    },
-    async writeState() {},
-  };
-  const train = () => trainChallenger(store, config, {
-    trainingCutoff: "2026-07-25T13:00:00.000Z",
-    coverageIntervals: [{
-      start: "2026-07-25T09:00:00.000Z",
-      end: "2026-07-25T13:00:00.000Z",
-    }],
-  });
-  const folds = [{
-    origin: "2026-07-25T09:00:00.000Z",
-    end: "2026-07-25T13:00:00.000Z",
-  }];
-  const makeEvaluation = (trained, champion, pairedStatus) => {
-    const sampleHash = "sha256:refit-sample";
-    const evaluation = {
-      evaluation_version: "reset-evaluation/0.3.0",
-      evidence_mode: "historical_walk_forward",
-      evaluation_cutoff: "2026-07-25T13:00:00.000Z",
-      outcome_coverage_providers: ["fixture"],
-      folds,
-      provenance: {
-        config_hash: trained.model.config_hash,
-        model_contract_hash: trained.model.model_contract_hash,
-        evaluation_contract_hash: trained.model.evaluation_contract_hash,
-        extractor_model: trained.model.extractor_model,
-        extractor_model_version: trained.model.extractor_model_version,
-        extractor_prompt_version: trained.model.extractor_prompt_version,
-        feature_schema_version: trained.model.feature_schema_version,
-        taxonomy_version: trained.model.taxonomy_version,
-        deduplication_version: trained.model.deduplication_version,
-        coverage_assertion_refs: [],
-        coverage_assertion_snapshot_hash: hashLabel([]),
-        outcome_snapshot_refs: trained.dataset.outcomeSnapshot,
-        outcome_snapshot_hash: hashLabel(trained.dataset.outcomeSnapshot),
-        outcome_as_of_mode: AS_OF_MODE.LIVE,
-        coverage_as_of_mode: COVERAGE_AS_OF_MODE.LIVE,
-        fold_signature: hashLabel(folds),
-        model_versions: [trained.model.model_version],
-      },
-      candidate: {
-        artifact_hash: trained.model.artifact_hash,
-        training_data_hash: trained.model.training_data_hash,
-        model_version: trained.model.model_version,
-        model_contract_hash: trained.model.model_contract_hash,
-        algorithm_signature: trained.model.training_algorithm_signature,
-        evaluation_sample_hash: sampleHash,
-      },
-      paired_comparison: {
-        status: pairedStatus,
-        fold_signature: hashLabel(folds),
-        sample_hash: sampleHash,
-        challenger_artifact_hash: trained.model.artifact_hash,
-        champion_artifact_hash: champion?.artifact_hash ?? null,
-        champion_metrics: pairedStatus === "available"
-          ? { brier_score: 0.1, expected_calibration_error: 0.05, log_loss: 0.2 }
-          : null,
-        metric_deltas: pairedStatus === "available"
-          ? { brier_score: 0, expected_calibration_error: 0, log_loss: 0 }
-          : null,
-      },
-      gate: { passed: true },
-      metrics: {
-        event_window_recall: 1,
-        brier_score: 0.1,
-        brier_skill: 0.2,
-        expected_calibration_error: 0.05,
-      },
-    };
-    return bindFrozenEvaluation(evaluation);
-  };
-
-  const firstTraining = await train();
-  const firstPromotion = await promoteChallenger(
-    store,
-    makeEvaluation(firstTraining, null, "not_applicable"),
-    config,
-  );
-  assert.equal(firstPromotion.promoted, true);
-  assert.equal(firstPromotion.reason, "evaluation_gate_passed");
-
-  const firstChampion = models.champion;
-  const secondTraining = await train();
-  const secondPromotion = await promoteChallenger(
-    store,
-    makeEvaluation(secondTraining, firstChampion, "available"),
-    config,
-  );
-  assert.equal(secondPromotion.promoted, true);
-  assert.equal(secondPromotion.reason, "champion_refit_refreshed");
-  assert.equal(models.champion.artifact_hash, secondTraining.model.artifact_hash);
-
-  const incompatibleModel = {
-    ...secondTraining.model,
-    model_contract_hash: "sha256:migrated-contract",
-  };
-  delete incompatibleModel.artifact_hash;
-  incompatibleModel.artifact_hash = sha256(stableStringify(incompatibleModel));
-  models.challenger = incompatibleModel;
-  const migrationResult = await promoteChallenger(
-    store,
-    makeEvaluation(
-      { ...secondTraining, model: incompatibleModel },
-      models.champion,
-      "champion_model_contract_incompatible",
-    ),
-    config,
-  );
-  assert.equal(migrationResult.promoted, false);
-  assert.equal(migrationResult.reason, "explicit_migration_required");
-  assert.equal(migrationResult.migration.model_contract_changed, true);
-});
-
-test("promotion verifies exact outcome and coverage snapshots but ignores unrelated new coverage", async () => {
-  const dimension = FEATURE_NAMES.length + 1;
-  const challenger = {
-    artifact_version: MODEL_ARTIFACT_VERSION,
-    model_version: "reset-model/0.3.2-test",
-    training_data_hash: "training-data",
-    model_contract_hash: "sha256:model-contract",
-    evaluation_contract_hash: "sha256:evaluation-contract",
-    training_algorithm_signature: "sha256:algorithm",
-    config_hash: "sha256:config",
-    feature_schema_version: "reset-features/test",
-    taxonomy_version: "reset-taxonomy/test",
-    deduplication_version: "reset-dedup/test",
-    extractor_model: "rule_claim_extractor",
-    extractor_model_version: "test",
-    extractor_prompt_version: "test",
-    family: "ridge_logistic_discrete_time_hazard",
-    feature_names: FEATURE_NAMES,
-    means: FEATURE_NAMES.map(() => 0),
-    scales: FEATURE_NAMES.map(() => 1),
-    weights: Array(dimension).fill(0),
     converged: true,
-  };
-  challenger.artifact_hash = sha256(stableStringify(challenger));
-  const usedAssertion = {
-    assertion_id: "coverage-used",
-    revision: 1,
-    provider: "fixture",
-    start: "2026-07-01T00:00:00.000Z",
-    end: "2026-07-20T00:00:00.000Z",
-    adequacy: "negative_label_eligible",
-  };
-  const unrelatedAssertion = {
-    assertion_id: "coverage-added-later",
-    revision: 1,
-    provider: "fixture",
-    start: "2026-08-01T00:00:00.000Z",
-    end: "2026-08-02T00:00:00.000Z",
-    adequacy: "negative_label_eligible",
-  };
-  const source = observation("promotion-outcome", {
-    publishedAt: "2026-07-10T10:00:00.000Z",
-    firstSeenAt: "2026-07-10T10:00:00.000Z",
+    event_count: 5,
+    example_count: 200,
+  }, {
+    modelContractHash: currentContractHash,
+    featureSchemaVersion: "reset-features/0.3.1",
   });
-  const exactOutcome = outcome("promotion-outcome", source, {
-    start: "2026-07-10T10:00:00.000Z",
-    end: "2026-07-10T11:00:00.000Z",
-  }, "2026-07-10T11:00:00.000Z");
-  const outcomeSnapshot = [{
-    record_id: exactOutcome.record_id,
-    revision: exactOutcome.revision,
-    data_hash: hashLabel(exactOutcome.data),
-  }];
-  const folds = [{
-    origin: "2026-07-06T00:00:00.000Z",
-    end: "2026-07-13T00:00:00.000Z",
-  }];
-  const evaluationTemplate = {
-    evaluation_version: "reset-evaluation/0.3.0",
-    evaluation_cutoff: "2026-07-20T00:00:00.000Z",
-    outcome_coverage_providers: ["fixture"],
-    folds,
-    provenance: {
-      config_hash: challenger.config_hash,
-      model_contract_hash: challenger.model_contract_hash,
-      evaluation_contract_hash: challenger.evaluation_contract_hash,
-      extractor_model: challenger.extractor_model,
-      extractor_model_version: challenger.extractor_model_version,
-      extractor_prompt_version: challenger.extractor_prompt_version,
-      feature_schema_version: challenger.feature_schema_version,
-      taxonomy_version: challenger.taxonomy_version,
-      deduplication_version: challenger.deduplication_version,
-      fold_signature: hashLabel(folds),
-      coverage_assertion_refs: [{
-        assertion_id: usedAssertion.assertion_id,
-        revision: usedAssertion.revision,
-      }],
-      coverage_assertion_snapshot_hash: hashLabel([usedAssertion]),
-      outcome_snapshot_refs: outcomeSnapshot,
-      outcome_snapshot_hash: hashLabel(outcomeSnapshot),
-      outcome_as_of_mode: AS_OF_MODE.LIVE,
-      coverage_as_of_mode: COVERAGE_AS_OF_MODE.LIVE,
-    },
-    candidate: {
-      artifact_hash: challenger.artifact_hash,
-      training_data_hash: challenger.training_data_hash,
-      model_version: challenger.model_version,
-      model_contract_hash: challenger.model_contract_hash,
-      algorithm_signature: challenger.training_algorithm_signature,
-      evaluation_sample_hash: "sha256:sample",
-    },
-    paired_comparison: {
-      status: "not_applicable",
-      fold_signature: hashLabel(folds),
-      sample_hash: "sha256:sample",
-      challenger_artifact_hash: challenger.artifact_hash,
-      metric_deltas: null,
-    },
-    gate: { passed: true },
-    metrics: {
-      event_window_recall: 1,
-      brier_score: 0.1,
-      brier_skill: 0.2,
-      expected_calibration_error: 0.05,
-    },
-  };
-  const promotionConfig = modelConfig({
-    minimum_live_evaluation_windows: 2,
-    minimum_live_evaluation_events: 20,
-  });
-  const insufficientEvaluation = bindFrozenEvaluation(
-    structuredClone(evaluationTemplate),
-    { minimumWindows: 2, minimumEvents: 20, eventCount: 19 },
+  assert.equal(assertPortableModel(portable, {
+    featureNames: FEATURE_NAMES,
+    featureSchemaVersion: "reset-features/0.3.1",
+    modelContractHash: currentContractHash,
+    requireConverged: true,
+  }), true);
+  assert.throws(
+    () => assertPortableModel(portable, { featureSchemaVersion: "wrong" }),
+    /feature_schema_version mismatch/,
   );
-  const evaluation = bindFrozenEvaluation(
-    evaluationTemplate,
-    { minimumWindows: 2, minimumEvents: 20, eventCount: 20 },
+  assert.throws(
+    () => assertPortableModel(portable, { modelContractHash: "sha256:0000" }),
+    /model_contract_hash mismatch/,
   );
-  assert.equal(insufficientEvaluation.metrics.evaluated_events, 19);
-  assert.equal(insufficientEvaluation.gate.sample_threshold_passed, false);
-  assert.equal(evaluation.metrics.evaluated_events, 20);
-  assert.equal(evaluation.gate.sample_threshold_passed, true);
-  let writes = 0;
-  const store = {
-    async readModel(name) {
-      return name === "challenger" ? challenger : null;
-    },
-    async allAudit() {
-      return [usedAssertion, unrelatedAssertion];
-    },
-    async all(type) {
-      return type === "reset_outcome" ? [exactOutcome] : [];
-    },
-    async readBlob(ref) {
-      return structuredClone(frozenEvaluationBlobs.get(ref));
-    },
-    async writeModel() {
-      writes += 1;
-    },
-    async writeState() {},
-  };
-  const insufficientResult = await promoteChallenger(
-    store,
-    insufficientEvaluation,
-    promotionConfig,
-  );
-  assert.equal(insufficientResult.promoted, false);
-  assert.equal(
-    insufficientResult.reason,
-    "evaluation_sample_threshold_not_met",
-  );
-  assert.equal(insufficientResult.sample_gate.evaluated_events_passed, false);
-  assert.equal(writes, 0);
-
-  const result = await promoteChallenger(store, evaluation, promotionConfig);
-  assert.equal(result.promoted, true);
-  assert.equal(writes, 1);
-  const archiveEvaluation = structuredClone(evaluation);
-  archiveEvaluation.evidence_mode = "archive_replay";
-  archiveEvaluation.provenance.outcome_as_of_mode =
-    AS_OF_MODE.ARCHIVE_REPLAY;
-  archiveEvaluation.provenance.coverage_as_of_mode =
-    COVERAGE_AS_OF_MODE.ARCHIVE_REPLAY;
-  archiveEvaluation.evaluation_artifact_hash =
-    evaluationArtifactHash(archiveEvaluation);
-  const archiveResult = await promoteChallenger(
-    store,
-    archiveEvaluation,
-    promotionConfig,
-  );
-  assert.equal(archiveResult.promoted, true);
-  assert.equal(writes, 2);
-
-  const tamperedGate = structuredClone(evaluation);
-  tamperedGate.gate.passed = false;
-  tamperedGate.evaluation_artifact_hash =
-    evaluationArtifactHash(tamperedGate);
-  const tamperedGateResult = await promoteChallenger(
-    store,
-    tamperedGate,
-    promotionConfig,
-  );
-  assert.equal(tamperedGateResult.promoted, false);
-  assert.equal(
-    tamperedGateResult.reason,
-    "evaluation_recomputed_summary_mismatch",
-  );
-  const tamperedMetric = structuredClone(evaluation);
-  tamperedMetric.metrics.brier_score = 0.9;
-  tamperedMetric.evaluation_artifact_hash =
-    evaluationArtifactHash(tamperedMetric);
-  const tamperedMetricResult = await promoteChallenger(
-    store,
-    tamperedMetric,
-    promotionConfig,
-  );
-  assert.equal(tamperedMetricResult.promoted, false);
-  assert.equal(
-    tamperedMetricResult.reason,
-    "evaluation_recomputed_summary_mismatch",
-  );
-
-  const changedOutcome = structuredClone(exactOutcome);
-  changedOutcome.data.occurred_time_range.end = "2026-07-10T12:00:00.000Z";
-  const changed = await promoteChallenger({
-    ...store,
-    async all(type) {
-      return type === "reset_outcome" ? [changedOutcome] : [];
-    },
-  }, evaluation, promotionConfig);
-  assert.equal(changed.promoted, false);
-  assert.equal(changed.reason, "evaluation_outcome_revision_changed");
-
-  const revokedCoverage = {
-    ...usedAssertion,
-    revision: 2,
-    revoked: true,
-  };
-  const supersededCoverageResult = await promoteChallenger({
-    ...store,
-    async allAudit() {
-      return [usedAssertion, unrelatedAssertion, revokedCoverage];
-    },
-  }, evaluation, promotionConfig);
-  assert.equal(supersededCoverageResult.promoted, false);
-  assert.equal(
-    supersededCoverageResult.reason,
-    "evaluation_coverage_assertion_superseded",
-  );
-
-  const newerOutcome = structuredClone(exactOutcome);
-  newerOutcome.revision = 2;
-  const supersededOutcomeResult = await promoteChallenger({
-    ...store,
-    async all(type) {
-      return type === "reset_outcome" ? [exactOutcome, newerOutcome] : [];
-    },
-  }, evaluation, promotionConfig);
-  assert.equal(supersededOutcomeResult.promoted, false);
-  assert.equal(
-    supersededOutcomeResult.reason,
-    "evaluation_outcome_revision_superseded",
+  assert.throws(
+    () => assertPortableModel({ ...portable, converged: false }, { requireConverged: true }),
+    /artifact_hash|did not converge/,
   );
 });

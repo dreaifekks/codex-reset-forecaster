@@ -14,10 +14,13 @@ import { deriveProbabilitySlots } from "../src/model/forecast.mjs";
 import {
   COEFFICIENT_PRIOR_POLICY_VERSION,
   FEATURE_TRANSFORM_VERSION,
-  assertModelCompatibility,
   predictHazard,
   trainLogisticHazard,
 } from "../src/model/logistic-hazard.mjs";
+import {
+  assertPortableModel,
+  buildPortableRidgeModel,
+} from "../src/model/portable-model.mjs";
 import { startScheduler } from "../src/runtime/scheduler.mjs";
 import { latestRevisionsAsOf } from "../src/core/revisions.mjs";
 import { addCoverageInterval } from "../src/pipeline/coverage.mjs";
@@ -69,7 +72,7 @@ test("demo seed and demo server share one explicit model contract", async () => 
   assert.equal(seed.config_hash, server.config_hash);
   assert.equal(modelContractHash(seed), modelContractHash(server));
   assert.notEqual(modelContractHash(seed), modelContractHash(live));
-  assert.deepEqual(live.model.outcome_coverage_providers, ["x"]);
+  assert.deepEqual(live.model.outcome_coverage_providers, ["historical_monitor"]);
   assert.equal(live.config_version, "provider-config/0.3.9");
   assert.equal(live.taxonomy_version, "reset-taxonomy/0.3.1");
   assert.equal(live.feature_schema_version, "reset-features/0.3.1");
@@ -79,7 +82,7 @@ test("demo seed and demo server share one explicit model contract", async () => 
     live.extractor.prompt_version,
     "reset-extract/rules-0.3.7",
   );
-  assert.equal(live.extractor.reset_review.policy_version, "authority-reset-review/2");
+  assert.equal(live.extractor.reset_review.policy_version, "authority-reset-review/3");
   assert.equal(live.extractor.reset_review.window_hours, 36);
   assert.equal(live.extractor.reset_review.transient_retry_minutes, 10);
   assert.equal(
@@ -615,14 +618,11 @@ test("ridge hazard retains an explicit coefficient prior when evidence is sparse
     informed.coefficient_priors[1],
     informed.raw_coefficient_priors[1] * informed.scales[0],
   );
-  const inconsistent = structuredClone(informed);
-  delete inconsistent.artifact_hash;
-  inconsistent.coefficient_priors[1] += 0.25;
+  const portable = buildPortableRidgeModel(informed);
+  assert.equal(assertPortableModel(portable, { featureNames: ["intent"] }), true);
   assert.throws(
-    () => assertModelCompatibility(inconsistent, {
-      featureNames: ["intent"],
-    }),
-    /effective coefficient priors/,
+    () => assertPortableModel({ ...portable, parameters: { ...portable.parameters, intercept: 999 } }),
+    /artifact_hash/,
   );
   assert.ok(informed.weights[1] > neutral.weights[1]);
 });
@@ -1162,51 +1162,17 @@ test("outcome-only archive coverage never proves real negative-label readiness",
   assert.equal(readiness.outcome_coverage.negative_label_eligible.hours, 0);
   assert.equal(readiness.outcome_coverage.outcome_only.hours, 30 * 24);
   assert.equal(readiness.model.real_walk_forward_acceptance_proven, false);
-  assert.ok(readiness.publication_blockers.includes("negative_label_coverage_missing"));
+  assert.equal(readiness.publication_ready, false);
 });
 
-test("freshness exposes an exact gateway by canonical adapter ID without granting coverage", async (t) => {
-  const store = await temporaryStore(t);
-  const now = new Date("2026-07-25T10:00:00Z");
-  const config = await loadConfig({ overrides: {
-    providers: {
-      x: { enabled: false },
-      x_search_gateway: { enabled: true, upstream_provider: "socialdata" },
-    },
-  } });
-  await store.writeState("x-search-gateway-provider", {
-    upstream_provider: "socialdata",
-    last_success_at: now.toISOString(),
-    last_error: null,
-  });
-  const freshness = await getProviderFreshness(store, config, now);
-  assert.equal(
-    freshness.providers.x_search_gateway.provider_id,
-    "x_search_gateway_socialdata",
-  );
-  assert.deepEqual(
-    freshness.providers.x_search_gateway.roles,
-    ["exact", "context"],
-  );
-  assert.ok(
-    !freshness.groups.required_outcome.providers.includes("x_search_gateway"),
-  );
-});
-
-test("X Search Gateway cannot be configured as exhaustive outcome coverage", async () => {
+test("RSSHub timeline cannot be configured as exhaustive outcome coverage", async () => {
   await assert.rejects(
     loadConfig({ overrides: {
-      providers: {
-        x_search_gateway: {
-          enabled: true,
-          upstream_provider: "socialdata",
-        },
-      },
       model: {
-        outcome_coverage_providers: ["x_search_gateway_socialdata"],
+        outcome_coverage_providers: ["rsshub_x_timeline"],
       },
     } }),
-    /cannot use discovery-only gateway or RSSHub timeline providers/,
+    /cannot use discovery-only RSSHub timeline providers/,
   );
 });
 
@@ -1218,70 +1184,6 @@ test("RSSHub exact timelines cannot be configured as outcome coverage", async ()
       },
     } }),
     /finite feeds are not exhaustive coverage/,
-  );
-});
-
-test("impact episode policy is versioned and bounded", async () => {
-  const config = await loadConfig();
-  assert.deepEqual(config.impact_tracking, {
-    version: "impact-episode-policy/1",
-    enabled: true,
-    cluster_gap_hours: 72,
-    active_evidence_ttl_hours: 24,
-    freshness_half_life_hours: 36,
-  });
-  await assert.rejects(
-    loadConfig({ overrides: {
-      impact_tracking: {
-        active_evidence_ttl_hours: 0,
-      },
-    } }),
-    /supported bounded impact-episode-policy/,
-  );
-});
-
-test("gateway impact discovery mirrors high-impact and recovery vocabulary", async () => {
-  const config = await loadConfig();
-  const query = config.providers.x_search_gateway.queries.find((entry) =>
-    entry.name === "codex-impact-lifecycle"
-  )?.query ?? "";
-  for (const term of [
-    "vulnerability",
-    "compromised",
-    "credential",
-    "truncated",
-    "incompatible",
-    "\"version mismatch\"",
-    "\"working again\"",
-    "recovered",
-    "restored",
-    "workaround",
-  ]) {
-    assert.ok(query.includes(term), `gateway impact query should include ${term}`);
-  }
-  assert.equal(config.providers.x_search_gateway.refresh_interval_minutes, 360);
-  await assert.rejects(
-    loadConfig({ overrides: {
-      providers: {
-        x_search_gateway: {
-          queries: [],
-        },
-      },
-    } }),
-    /non-empty uniquely named queries/,
-  );
-  await assert.rejects(
-    loadConfig({ overrides: {
-      providers: {
-        x_search_gateway: {
-          queries: [
-            { name: "duplicate", query: "Codex broken" },
-            { name: "duplicate", query: "Codex fixed" },
-          ],
-        },
-      },
-    } }),
-    /non-empty uniquely named queries/,
   );
 });
 
@@ -1367,37 +1269,5 @@ test("RSSHub timeline freshness is exact evidence without coverage authority", a
     !freshness.groups.required_outcome.providers.includes(
       "rsshub_x_timeline",
     ),
-  );
-});
-
-test("Grokbuild gateway readiness is context-only rather than an exact source", async (t) => {
-  const store = await temporaryStore(t);
-  const now = new Date("2026-07-26T10:00:00Z");
-  const config = await loadConfig({ overrides: {
-    providers: {
-      x: { enabled: false },
-      x_search_gateway: { enabled: true, upstream_provider: "grokbuild" },
-    },
-  } });
-  await store.writeState("x-search-gateway-provider", {
-    upstream_provider: "grokbuild",
-    last_success_at: now.toISOString(),
-    last_error: null,
-  });
-
-  const freshness = await getProviderFreshness(store, config, now);
-  assert.equal(
-    freshness.providers.x_search_gateway.provider_id,
-    "x_search_gateway_grokbuild",
-  );
-  assert.deepEqual(
-    freshness.providers.x_search_gateway.roles,
-    ["context"],
-  );
-  assert.ok(
-    !freshness.groups.exact.providers.includes("x_search_gateway"),
-  );
-  assert.ok(
-    freshness.groups.context.providers.includes("x_search_gateway"),
   );
 });

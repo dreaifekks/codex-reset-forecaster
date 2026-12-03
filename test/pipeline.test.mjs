@@ -272,8 +272,7 @@ test("covered end-to-end pipeline passes the meaningful 80% gate and serves the 
   assert.equal(published.published, true);
   assert.equal(published.model.validation_status, "validated");
 
-  await store.writeState("x-search-gateway-provider", {
-    upstream_provider: "hermes",
+  await store.writeState("rsshub-x-timeline-provider", {
     last_success_at: "2026-07-22T17:30:00.000Z",
     last_error: null,
   });
@@ -354,7 +353,7 @@ test("covered end-to-end pipeline passes the meaningful 80% gate and serves the 
     `health evaluation compatibility failed: ${JSON.stringify(health.evaluation_invalidated)}`,
   );
   assert.equal(health.provider_last_success_at, "2026-07-22T17:30:00.000Z");
-  assert.equal(health.providers.x_search_gateway.upstream_provider, "hermes");
+  assert.equal(health.providers.rsshub_x_timeline.last_success_at, "2026-07-22T17:30:00.000Z");
   assert.equal(forecastResponse.status, 200);
   assert.equal(historyResponse.status, 200);
   assert.equal(accuracyPageResponse.status, 200);
@@ -608,10 +607,10 @@ test("covered end-to-end pipeline passes the meaningful 80% gate and serves the 
   assert.match(appScript, /实时来源正常/);
   assert.match(appScript, /负标签按审计延迟成熟/);
   assert.doesNotMatch(appScript, /data_quality\?\.score/);
-  assert.match(page, /app\.js\?v=v08-2/);
+  assert.match(page, /app\.js\?v=v08-3/);
   assert.doesNotMatch(page, /lite-mode-notice/);
   assert.doesNotMatch(appScript, /lite_mode/);
-  assert.match(page, /styles\.css\?v=v08-2/);
+  assert.match(page, /styles\.css\?v=v08-3/);
   assert.match(
     page,
     /href="https:\/\/t\.me\/codex_reset_7day_bot"[\s\S]*?target="_blank"[\s\S]*?rel="noopener noreferrer"[\s\S]*?>Telegram Bot<\/a>/,
@@ -804,18 +803,6 @@ test("provisional offline bundles gate bootstrap and required source freshness g
   });
   assert.equal(trained.model.validation_status, "provisional");
 
-  const rejectedPublish = await publishModelBundle(store, config, {
-    bundleDir,
-    now,
-  });
-  assert.equal(rejectedPublish.published, false);
-  assert.equal(
-    rejectedPublish.reason,
-    "provisional_model_requires_force_provisional_or_bootstrap",
-  );
-  assert.equal(await store.readActiveModel({ invalidAsNull: true }), null);
-
-  config.runtime.provisional_bootstrap.enabled = true;
   const acceptedPublish = await publishModelBundle(store, config, {
     bundleDir,
     now,
@@ -843,6 +830,8 @@ test("provisional offline bundles gate bootstrap and required source freshness g
   );
   const readiness = await getReadiness(store, config, { now: servingNow });
   assert.equal(readiness.serving_ready, true);
+  assert.equal(readiness.serving_stage, "ready");
+  assert.equal(readiness.publication_ready, true);
   assert.deepEqual(readiness.serving_blockers, []);
 
   const publishedReader = createPublishedReader(directory);

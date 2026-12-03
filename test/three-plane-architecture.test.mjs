@@ -12,8 +12,7 @@ import { exportTrainingBundle } from "../src/model/dataset-export.mjs";
 import { trainModelBundleFromDataset } from "../src/model/batch-train.mjs";
 import { publishModelBundle } from "../src/model/batch-publish.mjs";
 import {
-  MLP_ARCHITECTURE,
-  PORTABLE_MODEL_SCHEMA_VERSION,
+  RIDGE_ARCHITECTURE,
   computePortableModelHash,
 } from "../src/model/portable-model.mjs";
 import {
@@ -28,7 +27,6 @@ import {
   createActiveModelLoader,
 } from "../src/pipeline/collect-and-project.mjs";
 import { processRecords } from "../src/pipeline/run.mjs";
-import { createOperationsRuntime } from "../src/operations/runtime.mjs";
 import { FixtureProvider } from "../src/providers/fixture-provider.mjs";
 import { DeliveryStore } from "../src/store/delivery-store.mjs";
 import { SqliteStore } from "../src/store/sqlite-store.mjs";
@@ -161,18 +159,10 @@ test("Plane 1 serves all public routes with canonical/ and published/ read-only 
   await fs.chmod(path.join(dir, "canonical"), 0o555);
   await fs.chmod(path.join(dir, "published"), 0o555);
 
-  const deliveryStore = await new DeliveryStore(dir).init();
-  const operationsRuntime = await createOperationsRuntime({
-    store: deliveryStore,
-    now: () => now,
-  });
-  const trafficMonitor = operationsRuntime.monitor;
-  t.after(() => operationsRuntime.stop());
   const publishedReader = createPublishedReader(dir);
   const server = http.createServer(createRequestHandler({
     publishedReader,
     config,
-    trafficMonitor,
     now: () => now,
   }));
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -231,11 +221,6 @@ test("Plane 1 serves all public routes with canonical/ and published/ read-only 
   assert.equal(eventsRes.status, 200);
   assert.equal(inputsRes.status, 200);
   assert.equal(atomRes.status, 200);
-
-  // Flush traffic monitor and confirm it writes strictly under delivery/
-  await operationsRuntime.stop();
-  const deliveryFiles = await fs.readdir(path.join(dir, "delivery"));
-  assert.ok(deliveryFiles.includes("traffic-monitor.json"));
 });
 
 test("bounded published/forecast-inputs.jsonl trims old entries and enforces 409 cursor reset", async (t) => {
@@ -444,49 +429,22 @@ test("Plane 2 collector hot-reloads active-model.json (ridge -> MLP) without res
   });
   assert.equal(round2.model_reloaded, false);
 
-  // Swap models/active-model.json to a valid MLP model without recreating modelLoader
+  // Swap models/active-model.json to a refreshed ridge model without recreating modelLoader
   const activeRidge = await store.readActiveModel();
-  const featureCount = activeRidge.feature_names.length;
-  const mlpModel = {
-    schema_version: PORTABLE_MODEL_SCHEMA_VERSION,
-    artifact_version: activeRidge.artifact_version,
-    architecture: MLP_ARCHITECTURE,
-    family: "mlp_tabular_discrete_time_hazard",
-    compute_backend: "python-pytorch-cuda",
-    model_version: "reset-model/0.8.0-mlp-hotreload",
-    validation_status: "provisional",
+  const updatedRidge = {
+    ...structuredClone(activeRidge),
+    model_version: "reset-model/0.8.0-ridge-hotreload",
     trained_at: addHours(now, 0.3).toISOString(),
-    training_cutoff: activeRidge.training_cutoff,
-    training_data_hash: activeRidge.training_data_hash,
-    event_count: activeRidge.event_count,
-    example_count: activeRidge.example_count,
-    feature_schema_version: activeRidge.feature_schema_version,
-    model_contract_hash: activeRidge.model_contract_hash,
-    feature_names: activeRidge.feature_names,
-    feature_transform: activeRidge.feature_transform,
     parameters: {
-      layers: [
-        {
-          weights: Array.from({ length: 4 }, () => Array(featureCount).fill(0)),
-          bias: [0, 0, 0, 0],
-          activation: "gelu",
-        },
-        {
-          weights: [[0, 0, 0, 0]],
-          bias: [-4.5],
-          activation: "linear",
-        },
-      ],
-      ensemble: null,
+      ...activeRidge.parameters,
+      intercept: activeRidge.parameters.intercept - 0.05,
     },
-    uncertainty: { status: "unavailable", reason: "single_mlp_member" },
-    calibrator_version: "identity-hourly-hazard/1",
-    calibrator: { method: "identity" },
-    converged: true,
-    stop_reason: "epochs_completed",
   };
-  mlpModel.artifact_hash = computePortableModelHash(mlpModel);
-  await store.writeActiveModel(mlpModel);
+  delete updatedRidge.artifact_hash;
+  delete updatedRidge.promoted_at;
+  delete updatedRidge.promotion_evaluation;
+  updatedRidge.artifact_hash = computePortableModelHash(updatedRidge);
+  await store.writeActiveModel(updatedRidge);
 
   const round3 = await collectAndProject(store, config, {
     now: addHours(now, 0.4),
@@ -495,8 +453,8 @@ test("Plane 2 collector hot-reloads active-model.json (ridge -> MLP) without res
     modelLoader,
   });
   assert.equal(round3.model_reloaded, true);
-  assert.equal(round3.forecast.prediction.data.model.architecture, MLP_ARCHITECTURE);
-  assert.equal(round3.forecast.prediction.data.model.compute_backend, "python-pytorch-cuda");
+  assert.equal(round3.forecast.prediction.data.model.architecture, RIDGE_ARCHITECTURE);
+  assert.equal(round3.forecast.prediction.data.model.version, "reset-model/0.8.0-ridge-hotreload");
 
   // Healthcheck is healthy at +5 minutes and stale at +60 minutes
   const freshCheck = await checkCollectorHealth({

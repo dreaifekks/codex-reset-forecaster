@@ -13,9 +13,7 @@ import { TelegramBotRuntime } from "../src/telegram/runtime.mjs";
 import { TelegramStateStore } from "../src/telegram/state-store.mjs";
 import {
   formatNotificationEvent,
-  formatOperationsAlert,
   formatProbabilityNotification,
-  formatTraffic,
 } from "../src/telegram/format.mjs";
 import { checkTelegramHeartbeat } from "../src/telegram-healthcheck.mjs";
 
@@ -50,76 +48,6 @@ function runtimeConfig(overrides = {}) {
     ...overrides,
   };
 }
-
-test("traffic growth ratios are always rendered as percentages", () => {
-  const base = {
-    traffic: {
-      current: { requests: 1 },
-      yesterday: { requests: 1 },
-      seven_days: { requests: 1 },
-      growth: { day_over_day: 2 },
-    },
-    capacity: { level: "normal" },
-  };
-  assert.match(formatTraffic(base), /日增长：\+200\.0%/);
-  assert.match(formatTraffic({
-    ...base,
-    traffic: {
-      ...base.traffic,
-      growth: { day_over_day: -0.5 },
-    },
-  }), /日增长：-50\.0%/);
-});
-
-test("runtime-only operations alerts explain main-thread blocking without capacity wording", () => {
-  const text = formatOperationsAlert({
-    level: "critical",
-    title: "源站容量进入严重压力",
-    summary: "触发信号：event_loop_lag_p95_620ms、event_loop_utilization_0.94、cgroup_memory_0.81",
-    reasons: [
-      "event_loop_lag_p95_620ms",
-      "event_loop_utilization_0.94",
-      "cgroup_memory_0.81",
-      "node_heap_0.83",
-      "in_flight_14",
-      "event_loop_lag_critical",
-      "event_loop_utilization_critical",
-      "cgroup_memory_critical",
-    ],
-    observed_at: "2026-08-10T04:01:00Z",
-  });
-
-  assert.match(text, /源站主线程持续阻塞 \[critical\]/);
-  assert.match(text, /这不是请求量增长告警。/);
-  assert.match(text, /事件循环滞后 p95：620 毫秒/);
-  assert.match(text, /事件循环利用率：94\.0%/);
-  assert.match(text, /容器内存使用率：81\.0%/);
-  assert.match(text, /Node\.js 堆内存使用率：83\.0%/);
-  assert.match(text, /同时处理中请求：14 个/);
-  assert.doesNotMatch(text, /容量压力/);
-  assert.doesNotMatch(text, /event_loop|cgroup_memory|node_heap|in_flight/);
-});
-
-test("user-impact capacity alerts retain their original wording", () => {
-  const summary = [
-    "interactive_p95_900ms",
-    "true_errors_5",
-    "aborted_2.0pct",
-    "concurrency_critical",
-    "event_loop_utilization_0.80",
-  ].join("、");
-  const text = formatOperationsAlert({
-    level: "strained",
-    title: "源站容量开始吃紧",
-    summary: `触发信号：${summary}`,
-    reasons: summary.split("、"),
-  });
-
-  assert.match(text, /容量运维提醒（仅管理员）/);
-  assert.match(text, /源站容量开始吃紧 \[strained\]/);
-  assert.ok(text.includes(`触发信号：${summary}`));
-  assert.doesNotMatch(text, /源站主线程持续阻塞|这不是请求量增长告警/);
-});
 
 function predictionFixture() {
   const start = Date.parse("2026-08-10T04:00:00Z");
@@ -391,27 +319,10 @@ test("Telegram config reads safe secrets and configures a public-private bot", a
   );
 });
 
-test("Telegram operations secret and public-role boundaries fail closed", async (t) => {
+test("Telegram public-role boundaries fail closed", async (t) => {
   const directory = await temporaryDirectory(t);
   const tokenFile = path.join(directory, "token");
-  const operationsTokenFile = path.join(directory, "operations-token");
-  await fs.writeFile(tokenFile, "123456:abcdefghijklmnopqrstuvwxyz_ABCD\n", {
-    mode: 0o600,
-  });
-  await fs.writeFile(operationsTokenFile, `${"s".repeat(40)}\n`, {
-    mode: 0o600,
-  });
-  const config = await loadTelegramConfig({
-    env: {
-      TELEGRAM_BOT_TOKEN_FILE: tokenFile,
-      TELEGRAM_ADMIN_USER_IDS: "10",
-      FORECASTER_OPERATIONS_TOKEN_FILE: operationsTokenFile,
-      TELEGRAM_OPERATIONS_ALERTS_ENABLED: "true",
-    },
-  });
-  assert.equal(config.operationsToken, "s".repeat(40));
-  assert.equal(config.operationsAlertsEnabled, true);
-
+  await fs.writeFile(tokenFile, "123456:abcdefghijklmnopqrstuvwxyz_ABCD\n", { mode: 0o600 });
   await assert.rejects(
     loadTelegramConfig({
       env: {
@@ -432,19 +343,7 @@ test("Telegram operations secret and public-role boundaries fail closed", async 
     }),
     /negative group-chat ids/,
   );
-  await fs.chmod(operationsTokenFile, 0o644);
-  await assert.rejects(
-    loadTelegramConfig({
-      env: {
-        TELEGRAM_BOT_TOKEN_FILE: tokenFile,
-        TELEGRAM_ADMIN_USER_IDS: "10",
-        FORECASTER_OPERATIONS_TOKEN_FILE: operationsTokenFile,
-      },
-    }),
-    /mode must be 0400 or 0600/,
-  );
 });
-
 test("public private commands enqueue atomically without a per-user allowlist", async (t) => {
   const { runtime, telegram, stateStore } = await setupRuntime(t);
   telegram.updateBatches.push([
@@ -573,74 +472,6 @@ test("ordinary users are rate limited without limiting administrators", async (t
     1,
   );
   assert.equal(state.next_update_id, 9);
-});
-
-test("operations status is available only to an administrator in private", async (t) => {
-  const config = runtimeConfig({ operationsToken: "o".repeat(40) });
-  const { runtime, telegram, forecaster, stateStore } = await setupRuntime(t, {
-    config,
-  });
-  telegram.updateBatches.push([
-    {
-      update_id: 1,
-      message: {
-        from: { id: 20 },
-        chat: { id: 20, type: "private" },
-        text: "/traffic",
-      },
-    },
-    {
-      update_id: 2,
-      message: {
-        from: { id: 10 },
-        chat: { id: 10, type: "private" },
-        text: "/traffic",
-      },
-    },
-    {
-      update_id: 3,
-      message: {
-        from: { id: 20 },
-        chat: { id: 20, type: "private" },
-        text: "/help",
-      },
-    },
-    {
-      update_id: 4,
-      message: {
-        from: { id: 10 },
-        chat: { id: 10, type: "private" },
-        text: "/help",
-      },
-    },
-  ]);
-  assert.deepEqual(await runtime.pollUpdatesOnce(), { updates: 4, jobs: 4 });
-  const state = await stateStore.read();
-  assert.equal(forecaster.trafficRequests, 1);
-  assert.match(state.outbox[0].text, /只对管理员私聊开放/);
-  assert.match(state.outbox[1].text, /请求量与容量状态/);
-  assert.equal(state.outbox[1].kind, "admin_command");
-  assert.doesNotMatch(state.outbox[2].text, /\/traffic/);
-  assert.match(state.outbox[3].text, /\/traffic/);
-});
-
-test("a queued operations response is dropped after administrator removal", async (t) => {
-  const config = runtimeConfig();
-  const { runtime, telegram, stateStore } = await setupRuntime(t, { config });
-  await stateStore.commitUpdateBatch({
-    nextUpdateId: 1,
-    jobs: [{
-      id: "admin-command:traffic",
-      kind: "admin_command",
-      chatId: "10",
-      text: "sensitive aggregate",
-    }],
-  });
-  config.adminUserIds.delete("10");
-  assert.equal(await runtime.dispatchOnce(), true);
-  const state = await stateStore.read();
-  assert.equal(state.outbox[0].last_error, "recipient_not_authorized");
-  assert.equal(telegram.sent.length, 0);
 });
 
 test("ordinary forecast replies omit internal quality and degraded diagnostics", async (t) => {
@@ -816,23 +647,11 @@ test("English event, probability, and operations notifications do not reuse Chin
     timeZone: "UTC",
     publicBaseUrl: "https://codexreset.example/en",
   });
-  const operationsText = formatOperationsAlert({
-    level: "critical",
-    title: "源站容量进入严重压力",
-    summary: "触发信号：event_loop_lag_p95_620ms、event_loop_utilization_0.94",
-    reasons: [
-      "event_loop_lag_p95_620ms",
-      "event_loop_utilization_0.94",
-      "event_loop_lag_critical",
-    ],
-    observed_at: "2026-08-10T04:01:00Z",
-  }, { locale: "en", timeZone: "UTC" });
 
   for (const text of [
     eventText,
     ...sparseEvents,
     probabilityText,
-    operationsText,
   ]) {
     assert.doesNotMatch(text, /[\u3400-\u9fff]/u);
   }
@@ -840,7 +659,6 @@ test("English event, probability, and operations notifications do not reuse Chin
   assert.match(eventText, /https:\/\/codexreset\.example\/en\/accuracy/);
   assert.match(probabilityText, /Personalized probability alert/);
   assert.match(probabilityText, /https:\/\/codexreset\.example\/en\//);
-  assert.match(operationsText, /Origin main thread remains blocked/);
 });
 
 test("private users can configure and inspect a probability subscription", async (t) => {
@@ -1598,33 +1416,6 @@ test("outbox honors retry_after then marks a non-retryable Telegram failure dead
   assert.equal(state.outbox[0].attempts, 2);
 });
 
-test("an operations alert is not retried beyond its expiry", async (t) => {
-  const config = runtimeConfig({
-    operationsAlertsEnabled: true,
-    operationsToken: "o".repeat(40),
-  });
-  const { runtime, telegram, stateStore } = await setupRuntime(t, { config });
-  await stateStore.commitOperationsAlerts({
-    cursor: "1",
-    jobs: [{
-      id: "operations:g0:expiry:10",
-      kind: "operations_alert",
-      chatId: "10",
-      text: "short operations alert",
-      expiresAt: "2026-08-10T04:00:30Z",
-    }],
-  });
-  telegram.sendErrors.push(new TelegramApiError("Too Many Requests", {
-    status: 429,
-    retryAfter: 60,
-    retryable: true,
-  }));
-  await runtime.dispatchOnce();
-  const state = await stateStore.read();
-  assert.equal(state.outbox[0].status, "dead");
-  assert.equal(state.outbox[0].last_error, "operations_alert_expired");
-});
-
 test("a sending job is recovered for at-least-once delivery after restart", async (t) => {
   const directory = await temporaryDirectory(t);
   const now = () => new Date("2026-08-10T04:00:00Z");
@@ -1697,211 +1488,6 @@ test("healthcheck detects stalled update and event polling independently", async
   await assert.rejects(
     checkTelegramHeartbeat({ env, now: () => current }),
     /event poll is missing or stale/,
-  );
-});
-
-test("healthcheck requires the operations alert poll only when enabled", async (t) => {
-  const directory = await temporaryDirectory(t);
-  const current = new Date("2026-08-10T04:00:00Z");
-  const store = await new TelegramStateStore({
-    directory,
-    now: () => new Date(current),
-  }).init();
-  await store.heartbeat();
-  await store.recordUpdatePoll();
-  await store.recordEventPoll();
-  const env = {
-    TELEGRAM_BOT_DATA_DIR: directory,
-    TELEGRAM_OPERATIONS_ALERTS_ENABLED: "true",
-  };
-  await assert.rejects(
-    checkTelegramHeartbeat({ env, now: () => current }),
-    /operations alert poll is missing or stale/,
-  );
-  await store.baselineOperationsAlerts("0");
-  assert.equal(
-    await checkTelegramHeartbeat({ env, now: () => current }),
-    true,
-  );
-});
-
-test("operations health age follows a configured slow poll interval", async (t) => {
-  const directory = await temporaryDirectory(t);
-  let current = new Date("2026-08-10T04:00:00Z");
-  const store = await new TelegramStateStore({
-    directory,
-    now: () => new Date(current),
-  }).init();
-  await store.heartbeat();
-  await store.recordUpdatePoll();
-  await store.recordEventPoll();
-  await store.baselineOperationsAlerts("0");
-  const env = {
-    TELEGRAM_BOT_DATA_DIR: directory,
-    TELEGRAM_OPERATIONS_ALERTS_ENABLED: "true",
-    TELEGRAM_OPERATIONS_ALERT_POLL_INTERVAL_MS: "300000",
-    TELEGRAM_REQUEST_TIMEOUT_MS: "120000",
-    TELEGRAM_HEARTBEAT_MAX_AGE_SECONDS: "600",
-    TELEGRAM_UPDATE_POLL_MAX_AGE_SECONDS: "600",
-    TELEGRAM_EVENT_POLL_MAX_AGE_SECONDS: "600",
-    TELEGRAM_FORECAST_INPUT_POLL_MAX_AGE_SECONDS: "600",
-  };
-  current = new Date("2026-08-10T04:07:20Z");
-  assert.equal(await checkTelegramHeartbeat({ env, now: () => current }), true);
-  current = new Date("2026-08-10T04:07:31Z");
-  await assert.rejects(
-    checkTelegramHeartbeat({ env, now: () => current }),
-    /operations alert poll is missing or stale/,
-  );
-});
-
-test("healthcheck detects a stuck or failed administrator alert delivery", async (t) => {
-  const directory = await temporaryDirectory(t);
-  let current = new Date("2026-08-10T04:00:00Z");
-  const store = await new TelegramStateStore({
-    directory,
-    now: () => new Date(current),
-  }).init();
-  await store.heartbeat();
-  await store.recordUpdatePoll();
-  await store.recordEventPoll();
-  await store.commitOperationsAlerts({
-    cursor: "1",
-    jobs: [{
-      id: "operations:health:10",
-      kind: "operations_alert",
-      chatId: "10",
-      text: "capacity alert",
-      expiresAt: "2026-08-11T04:00:00Z",
-    }],
-  });
-  const env = {
-    TELEGRAM_BOT_DATA_DIR: directory,
-    TELEGRAM_OPERATIONS_ALERTS_ENABLED: "true",
-  };
-  current = new Date("2026-08-10T04:01:01Z");
-  await assert.rejects(
-    checkTelegramHeartbeat({ env, now: () => current }),
-    /outbox dispatch is stale/,
-  );
-  await store.markDead("operations:health:10", "telegram forbidden");
-  await assert.rejects(
-    checkTelegramHeartbeat({ env, now: () => current }),
-    /recent failed operations alert/,
-  );
-});
-
-test("healthcheck rejects an operations retry that already missed expiry", async (t) => {
-  const directory = await temporaryDirectory(t);
-  let current = new Date("2026-08-10T04:00:00Z");
-  const store = await new TelegramStateStore({
-    directory,
-    now: () => new Date(current),
-  }).init();
-  await store.heartbeat();
-  await store.recordUpdatePoll();
-  await store.recordEventPoll();
-  await store.commitOperationsAlerts({
-    cursor: "1",
-    jobs: [{
-      id: "operations:g0:missed:10",
-      kind: "operations_alert",
-      chatId: "10",
-      text: "missed operations alert",
-      expiresAt: "2026-08-10T04:01:00Z",
-    }],
-  });
-  await store.claimDueJob();
-  await store.markRetry("operations:g0:missed:10", {
-    notBefore: "2026-08-10T05:00:00Z",
-    error: "provider unavailable",
-  });
-  current = new Date("2026-08-10T04:02:00Z");
-  await store.heartbeat();
-  await store.recordUpdatePoll();
-  await store.recordEventPoll();
-  await store.recordOperationsAlertPoll();
-  await assert.rejects(
-    checkTelegramHeartbeat({
-      env: {
-        TELEGRAM_BOT_DATA_DIR: directory,
-        TELEGRAM_OPERATIONS_ALERTS_ENABLED: "true",
-      },
-      now: () => current,
-    }),
-    /missed an operations alert expiry/,
-  );
-});
-
-test("a recent operations delivery failure survives public terminal-job pruning", async (t) => {
-  const directory = await temporaryDirectory(t);
-  let current = new Date("2026-08-10T04:00:00Z");
-  const first = await new TelegramStateStore({
-    directory,
-    now: () => new Date(current),
-  }).init();
-  await first.commitOperationsAlerts({
-    cursor: "1",
-    jobs: [{
-      id: "operations:g0:failure:10",
-      kind: "operations_alert",
-      chatId: "10",
-      text: "failed operations alert",
-      expiresAt: "2026-08-10T05:00:00Z",
-    }],
-  });
-  await first.markDead("operations:g0:failure:10", "telegram forbidden");
-  const fixture = await first.read();
-  const template = fixture.outbox[0];
-  for (let index = 0; index < 260; index += 1) {
-    fixture.outbox.push({
-      ...template,
-      id: `command:prune:${index}`,
-      dedupe_key: `command:prune:${index}`,
-      kind: "command",
-      event_topic: null,
-      experimental: false,
-      text: "ordinary reply",
-      status: "delivered",
-      last_error: null,
-      expires_at: null,
-      updated_at: `2026-08-10T04:01:${String(index % 60).padStart(2, "0")}Z`,
-      telegram_message_id: index + 1,
-    });
-  }
-  fixture.heartbeat_at = "2026-08-10T04:02:00Z";
-  fixture.last_update_poll_at = "2026-08-10T04:02:00Z";
-  fixture.last_event_poll_at = "2026-08-10T04:02:00Z";
-  fixture.last_operations_alert_poll_at = "2026-08-10T04:02:00Z";
-  await fs.writeFile(
-    path.join(directory, "state.json"),
-    `${JSON.stringify(fixture)}\n`,
-    { mode: 0o600 },
-  );
-  current = new Date("2026-08-10T04:02:00Z");
-  const second = await new TelegramStateStore({
-    directory,
-    now: () => new Date(current),
-  }).init();
-  await second.heartbeat();
-  const pruned = await second.read();
-  assert.equal(
-    pruned.outbox.some((job) => job.id === "operations:g0:failure:10"),
-    false,
-  );
-  assert.equal(
-    pruned.last_operations_delivery_failure_error,
-    "telegram forbidden",
-  );
-  await assert.rejects(
-    checkTelegramHeartbeat({
-      env: {
-        TELEGRAM_BOT_DATA_DIR: directory,
-        TELEGRAM_OPERATIONS_ALERTS_ENABLED: "true",
-      },
-      now: () => current,
-    }),
-    /recent failed operations alert/,
   );
 });
 
@@ -2368,378 +1954,6 @@ test("Forecaster forecast input requests bind and validate a sparse horizon proj
   );
 });
 
-test("Forecaster operations requests alone receive the separate bearer token", async () => {
-  const requests = [];
-  const client = new ForecasterClient({
-    apiBase: "http://forecaster.test",
-    operationsToken: "s".repeat(40),
-    fetchImpl: async (url, options) => {
-      requests.push({ url: String(url), authorization: options.headers.authorization });
-      const pathname = new URL(url).pathname;
-      const payload = pathname.endsWith("/alerts")
-        ? { alerts: [], cursor: 4, next_cursor: "4", has_more: false }
-        : pathname.endsWith("/traffic")
-        ? { observed_at: "2026-08-10T04:00:00Z", current: { requests: 1 } }
-        : { status: "ok" };
-      return new Response(JSON.stringify(payload), {
-        status: 200,
-        headers: { "content-type": "application/json" },
-      });
-    },
-  });
-  await client.getHealth();
-  await client.getTraffic();
-  assert.deepEqual(await client.getOperationsAlerts(), {
-    alerts: [],
-    cursor: "4",
-    hasMore: false,
-  });
-  assert.equal(requests[0].authorization, undefined);
-  assert.equal(requests[1].authorization, `Bearer ${"s".repeat(40)}`);
-  assert.equal(requests[2].authorization, `Bearer ${"s".repeat(40)}`);
-});
-
-test("Forecaster operations cursor reset responses are explicit and bounded", async () => {
-  const client = new ForecasterClient({
-    apiBase: "http://forecaster.test",
-    operationsToken: "s".repeat(40),
-    fetchImpl: async () => new Response(JSON.stringify({
-      error: "operations_alert_cursor_reset_required",
-      reason: "ahead_of_tail",
-      cursor: 3,
-      next_cursor: "3",
-      has_more: false,
-    }), {
-      status: 409,
-      headers: { "content-type": "application/json" },
-    }),
-  });
-  assert.deepEqual(await client.getOperationsAlerts("9"), {
-    alerts: [],
-    cursor: "3",
-    hasMore: false,
-    resetRequired: true,
-    resetReason: "ahead_of_tail",
-  });
-});
-
-test("operations alerts establish their own baseline and preempt public delivery", async (t) => {
-  const config = runtimeConfig({
-    operationsToken: "o".repeat(40),
-    operationsAlertsEnabled: true,
-  });
-  const { runtime, telegram, forecaster, stateStore } = await setupRuntime(t, {
-    config,
-  });
-  forecaster.operationsAlertBatches.push({
-    alerts: [],
-    cursor: "3",
-    hasMore: false,
-  });
-  assert.deepEqual(await runtime.pollOperationsAlertsOnce(), {
-    baseline: true,
-    alerts: 0,
-    jobs: 0,
-  });
-  await stateStore.commitUpdateBatch({
-    nextUpdateId: 1,
-    jobs: [{
-      id: "command:public",
-      kind: "command",
-      chatId: "20",
-      text: "ordinary reply",
-    }],
-  });
-  forecaster.operationsAlertBatches.push({
-    alerts: [{
-      alert_id: "traffic-pressure-4",
-      level: "warning",
-      title: "容量压力升高",
-      summary: "请求增长进入观察区间。",
-      observed_at: "2026-08-10T04:01:00Z",
-      expires_at: "2026-08-10T05:00:00Z",
-    }],
-    cursor: "4",
-    hasMore: false,
-  });
-  assert.deepEqual(await runtime.pollOperationsAlertsOnce(), {
-    baseline: false,
-    alerts: 1,
-    jobs: 1,
-  });
-  let state = await stateStore.read();
-  assert.equal(state.operations_alert_cursor, "4");
-  assert.equal(state.event_cursor, null);
-  assert.equal(
-    state.outbox.filter((job) => job.kind === "operations_alert").length,
-    1,
-  );
-  assert.equal(await runtime.dispatchOnce(), true);
-  assert.equal(telegram.sent[0].chatId, "10");
-  assert.match(telegram.sent[0].text, /容量运维提醒/);
-  state = await stateStore.read();
-  assert.equal(
-    state.outbox.find((job) => job.kind === "operations_alert").status,
-    "delivered",
-  );
-});
-
-test("operations cursor gaps are recorded and rebased without an infinite retry", async (t) => {
-  const config = runtimeConfig({
-    operationsToken: "o".repeat(40),
-    operationsAlertsEnabled: true,
-  });
-  const { runtime, forecaster, stateStore } = await setupRuntime(t, { config });
-  forecaster.operationsAlertBatches.push({
-    alerts: [],
-    cursor: "9",
-    hasMore: false,
-  });
-  await runtime.pollOperationsAlertsOnce();
-  forecaster.operationsAlertBatches.push({
-    alerts: [],
-    cursor: "3",
-    hasMore: false,
-    resetRequired: true,
-    resetReason: "ahead_of_tail",
-  });
-  assert.deepEqual(await runtime.pollOperationsAlertsOnce(), {
-    baseline: true,
-    reset: true,
-    alerts: 0,
-    jobs: 1,
-  });
-  const state = await stateStore.read();
-  assert.equal(state.operations_alert_cursor, "3");
-  assert.equal(state.operations_alert_generation, 1);
-  assert.equal(state.operations_alert_cursor_reset_reason, "ahead_of_tail");
-  assert.ok(state.operations_alert_cursor_reset_at);
-  assert.equal(
-    state.outbox.filter((job) => job.kind === "operations_alert").length,
-    1,
-  );
-});
-
-test("operations alert polling drains bounded continuation pages immediately", async (t) => {
-  const config = runtimeConfig({
-    operationsToken: "o".repeat(40),
-    operationsAlertsEnabled: true,
-  });
-  const { runtime, forecaster, stateStore } = await setupRuntime(t, { config });
-  forecaster.operationsAlertBatches.push({ alerts: [], cursor: "0", hasMore: false });
-  await runtime.pollOperationsAlertsOnce();
-  forecaster.operationsAlertBatches.push(
-    {
-      alerts: [{
-        alert_id: "traffic:1",
-        level: "strained",
-        title: "容量压力",
-        summary: "first page",
-        observed_at: "2026-08-10T04:00:00Z",
-        expires_at: "2026-08-10T05:00:00Z",
-      }],
-      cursor: "1",
-      hasMore: true,
-    },
-    {
-      alerts: [{
-        alert_id: "traffic:2",
-        level: "critical",
-        title: "容量严重压力",
-        summary: "second page",
-        observed_at: "2026-08-10T04:01:00Z",
-        expires_at: "2026-08-10T05:00:00Z",
-      }],
-      cursor: "2",
-      hasMore: false,
-    },
-  );
-  assert.deepEqual(await runtime.pollOperationsAlertsOnce(), {
-    baseline: false,
-    alerts: 2,
-    jobs: 2,
-  });
-  const state = await stateStore.read();
-  assert.equal(state.operations_alert_cursor, "2");
-  assert.equal(
-    state.outbox.filter((job) => job.kind === "operations_alert").length,
-    2,
-  );
-});
-
-test("operations pagination persists five pages then resumes safely next poll", async (t) => {
-  const config = runtimeConfig({
-    operationsToken: "o".repeat(40),
-    operationsAlertsEnabled: true,
-  });
-  const { runtime, forecaster, stateStore } = await setupRuntime(t, { config });
-  forecaster.operationsAlertBatches.push({ alerts: [], cursor: "0", hasMore: false });
-  await runtime.pollOperationsAlertsOnce();
-  for (let sequence = 1; sequence <= 6; sequence += 1) {
-    forecaster.operationsAlertBatches.push({
-      alerts: [{
-        alert_id: `traffic:${sequence}`,
-        level: "strained",
-        title: "容量压力",
-        summary: `page ${sequence}`,
-        observed_at: `2026-08-10T04:0${sequence}:00Z`,
-        expires_at: "2026-08-10T05:00:00Z",
-      }],
-      cursor: String(sequence),
-      hasMore: sequence < 6,
-    });
-  }
-  await assert.rejects(
-    runtime.pollOperationsAlertsOnce(),
-    /pagination exceeded the safe page limit/,
-  );
-  let state = await stateStore.read();
-  assert.equal(state.operations_alert_cursor, "5");
-  assert.equal(
-    state.outbox.filter((job) => job.kind === "operations_alert").length,
-    5,
-  );
-  assert.deepEqual(await runtime.pollOperationsAlertsOnce(), {
-    baseline: false,
-    alerts: 1,
-    jobs: 1,
-  });
-  state = await stateStore.read();
-  assert.equal(state.operations_alert_cursor, "6");
-  assert.equal(
-    state.outbox.filter((job) => job.kind === "operations_alert").length,
-    6,
-  );
-});
-
-test("a retention gap warns then replays every still-retained operations page", async (t) => {
-  const config = runtimeConfig({
-    operationsToken: "o".repeat(40),
-    operationsAlertsEnabled: true,
-  });
-  const { runtime, forecaster, stateStore } = await setupRuntime(t, { config });
-  forecaster.operationsAlertBatches.push({ alerts: [], cursor: "9", hasMore: false });
-  await runtime.pollOperationsAlertsOnce();
-  const alert = (sequence, level = "strained") => ({
-    alert_id: `traffic:${sequence}`,
-    level,
-    title: level === "critical" ? "容量严重压力" : "容量压力",
-    summary: `retained alert ${sequence}`,
-    observed_at: `2026-08-10T04:0${sequence}:00Z`,
-    expires_at: "2026-08-10T05:00:00Z",
-  });
-  forecaster.operationsAlertBatches.push(
-    {
-      alerts: [],
-      cursor: "2",
-      hasMore: false,
-      resetRequired: true,
-      resetReason: "retention_gap",
-    },
-    {
-      alerts: [alert(3), alert(4)],
-      cursor: "4",
-      hasMore: true,
-    },
-    {
-      alerts: [alert(5, "critical")],
-      cursor: "5",
-      hasMore: false,
-    },
-  );
-  assert.deepEqual(await runtime.pollOperationsAlertsOnce(), {
-    baseline: true,
-    reset: true,
-    alerts: 3,
-    jobs: 4,
-  });
-  const state = await stateStore.read();
-  assert.equal(state.operations_alert_cursor, "5");
-  assert.equal(state.operations_alert_generation, 1);
-  assert.equal(state.operations_alert_cursor_reset_reason, "retention_gap");
-  for (const sequence of [3, 4, 5]) {
-    assert.ok(state.outbox.some((job) =>
-      job.id === `operations:g1:traffic:${sequence}:10`
-    ));
-  }
-});
-
-test("a reset generation can deliver an alert sequence reused after core rollback", async (t) => {
-  const config = runtimeConfig({
-    operationsToken: "o".repeat(40),
-    operationsAlertsEnabled: true,
-  });
-  const { runtime, forecaster, stateStore } = await setupRuntime(t, { config });
-  forecaster.operationsAlertBatches.push({ alerts: [], cursor: "3", hasMore: false });
-  await runtime.pollOperationsAlertsOnce();
-  const alert = {
-    alert_id: "traffic:4",
-    level: "critical",
-    title: "容量严重压力",
-    summary: "test",
-    observed_at: "2026-08-10T04:00:00Z",
-    expires_at: "2026-08-10T05:00:00Z",
-  };
-  forecaster.operationsAlertBatches.push({
-    alerts: [alert],
-    cursor: "4",
-    hasMore: false,
-  });
-  assert.equal((await runtime.pollOperationsAlertsOnce()).jobs, 1);
-  await runtime.dispatchOnce();
-  await stateStore.commitOperationsAlerts({ cursor: "9", jobs: [] });
-
-  forecaster.operationsAlertBatches.push({
-    alerts: [],
-    cursor: "3",
-    hasMore: false,
-    resetRequired: true,
-    resetReason: "ahead_of_tail",
-  });
-  await runtime.pollOperationsAlertsOnce();
-  forecaster.operationsAlertBatches.push({
-    alerts: [alert],
-    cursor: "4",
-    hasMore: false,
-  });
-  assert.equal((await runtime.pollOperationsAlertsOnce()).jobs, 1);
-  const state = await stateStore.read();
-  assert.equal(state.operations_alert_generation, 1);
-  assert.ok(state.outbox.some((job) =>
-    job.id === "operations:g0:traffic:4:10" && job.status === "delivered"
-  ));
-  assert.ok(state.outbox.some((job) =>
-    job.id === "operations:g1:traffic:4:10" && job.status === "pending"
-  ));
-});
-
-test("ordinary subscriptions cannot receive or authorize operations alerts", async (t) => {
-  const config = runtimeConfig({
-    operationsToken: "o".repeat(40),
-    operationsAlertsEnabled: true,
-  });
-  const { runtime, telegram, stateStore } = await setupRuntime(t, { config });
-  await stateStore.commitUpdateBatch({
-    nextUpdateId: 1,
-    subscriptionChanges: [{ chatId: "20", value: { experimental: true } }],
-  });
-  await stateStore.commitOperationsAlerts({
-    cursor: "1",
-    jobs: [{
-      id: "operations:forged:20",
-      kind: "operations_alert",
-      chatId: "20",
-      text: "must not send",
-      expiresAt: "2026-08-10T05:00:00Z",
-    }],
-  });
-  assert.equal(await runtime.dispatchOnce(), true);
-  const state = await stateStore.read();
-  assert.equal(state.outbox[0].status, "dead");
-  assert.equal(state.outbox[0].last_error, "recipient_not_authorized");
-  assert.equal(telegram.sent.length, 0);
-});
-
 test("Telegram state refuses malformed or backwards event cursors", async (t) => {
   const directory = await temporaryDirectory(t);
   const store = await new TelegramStateStore({ directory }).init();
@@ -2753,11 +1967,6 @@ test("Telegram state refuses malformed or backwards event cursors", async (t) =>
     /cannot move backwards/,
   );
   assert.equal((await store.read()).event_cursor, "10");
-  await store.baselineOperationsAlerts("5");
-  await assert.rejects(
-    store.commitOperationsAlerts({ cursor: "4", jobs: [] }),
-    /operations alert cursor cannot move backwards/,
-  );
 });
 
 test("Telegram state upgrades the pre-operations state schema", async (t) => {
@@ -2777,8 +1986,6 @@ test("Telegram state upgrades the pre-operations state schema", async (t) => {
   const state = await upgraded.read();
   assert.equal(state.schema_version, "telegram-bot-state/5");
   assert.equal(state.bot_locale, null);
-  assert.equal(state.operations_alert_cursor, null);
-  assert.equal(state.operations_alert_baseline_initialized, false);
 });
 
 test("Telegram state backfills a stable subscription start for older v3 files", async (t) => {
@@ -2916,11 +2123,6 @@ test("Telegram state upgrades an older v2 file without cursor reset audit fields
   );
   const upgraded = await new TelegramStateStore({ directory }).init();
   const state = await upgraded.read();
-  assert.equal(state.operations_alert_cursor_reset_at, null);
-  assert.equal(state.operations_alert_cursor_reset_reason, null);
-  assert.equal(state.operations_alert_generation, 0);
-  assert.equal(state.last_operations_delivery_failure_at, null);
-  assert.equal(state.last_operations_delivery_failure_error, null);
   assert.equal(state.schema_version, "telegram-bot-state/5");
   assert.equal(state.bot_locale, null);
   assert.deepEqual(state.dynamic_subscriptions["20"].probability_preferences, {

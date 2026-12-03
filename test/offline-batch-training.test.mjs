@@ -1,12 +1,10 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { promisify } from "node:util";
-import { loadConfig, projectRoot } from "../src/core/config.mjs";
+import { loadConfig } from "../src/core/config.mjs";
 import {
   CALIBRATION_PROFILES_SCHEMA_VERSION,
   UI_NOTIFICATION_HORIZON_HOURS,
@@ -20,7 +18,6 @@ import {
   validateModelBundle,
 } from "../src/model/batch-publish.mjs";
 import {
-  MLP_ARCHITECTURE,
   PORTABLE_MODEL_SCHEMA_VERSION,
   RIDGE_ARCHITECTURE,
   computePortableModelHash,
@@ -32,9 +29,6 @@ import { FixtureProvider } from "../src/providers/fixture-provider.mjs";
 import { SqliteStore } from "../src/store/sqlite-store.mjs";
 import { createPublishedReader } from "../src/store/published-reader.mjs";
 import { createRequestHandler } from "../src/web/app.mjs";
-
-const execFileAsync = promisify(execFile);
-const PYTHON_TRAINER = path.join(projectRoot, "scripts", "train_external.py");
 
 async function seedDemoCanonicalStore(t, days = 42) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "reset-batch-train-"));
@@ -71,7 +65,7 @@ async function seedDemoCanonicalStore(t, days = 42) {
   return { dir, store, config, now };
 }
 
-test("Plane 3 compute-agnostic protocol: Node CPU, Python NumPy linear, Python stdlib linear, and Python MLP ensemble produce cross-validated portable bundles", async (t) => {
+test("Plane 3 pure-Node offline batch training exports read-only dataset, fits portable ridge model, and serves via forecaster-web", async (t) => {
   const { dir, store, config, now } = await seedDemoCanonicalStore(t, 42);
 
   // Snapshot canonical watermark before export to prove strictly read-only export
@@ -91,7 +85,6 @@ test("Plane 3 compute-agnostic protocol: Node CPU, Python NumPy linear, Python s
   assert.deepEqual(await store.recordWatermark("raw_observation"), rawWatermarkBefore);
   assert.deepEqual(await store.all("raw_observation", { latestOnly: false }), rawObsBefore);
 
-  // 1. Node CPU trainer -> validate -> publish -> live inference
   const nodeBundleDir = path.join(dir, "bundle-node");
   const nodeTrained = await trainModelBundleFromDataset({
     datasetDir,
@@ -114,101 +107,15 @@ test("Plane 3 compute-agnostic protocol: Node CPU, Python NumPy linear, Python s
     Object.keys(nodeValidated.calibrationProfiles.horizons).length,
     UI_NOTIFICATION_HORIZON_HOURS.length,
   );
+  const smoke = predictPortableHazard(nodeValidated.model, Array(14).fill(0));
+  assert.ok(smoke.probability > 0 && smoke.probability < 1);
 
-  // 2. Python external trainer (NumPy linear) -> exact SHA-256 hash parity in Node!
-  const pyLinearDir = path.join(dir, "bundle-py-linear");
-  const { stdout: pyLinearOut } = await execFileAsync("python3", [
-    PYTHON_TRAINER,
-    "--dataset",
-    datasetDir,
-    "--output",
-    pyLinearDir,
-    "--arch",
-    "linear",
-    "--epochs",
-    "120",
-  ]);
-  const pyLinearReport = JSON.parse(pyLinearOut);
-  assert.equal(pyLinearReport.architecture, RIDGE_ARCHITECTURE);
-  const pyLinearValidated = await validateModelBundle(pyLinearDir, config);
-  assert.equal(
-    pyLinearValidated.model.artifact_hash,
-    computePortableModelHash(pyLinearValidated.model),
-    "Python js_stable_stringify SHA-256 must match Node stableStringify byte-for-byte",
-  );
-  const pubLinear = await publishModelBundle(store, config, {
-    bundleDir: pyLinearDir,
+  const pubNode = await publishModelBundle(store, config, {
+    bundleDir: nodeBundleDir,
     now,
-    forceProvisional: true,
   });
-  assert.equal(pubLinear.published, true);
+  assert.equal(pubNode.published, true);
 
-  // 3. Python external trainer (--backend stdlib linear) -> zero third-party deps parity
-  const pyStdlibDir = path.join(dir, "bundle-py-stdlib");
-  const { stdout: pyStdlibOut } = await execFileAsync("python3", [
-    PYTHON_TRAINER,
-    "--dataset",
-    datasetDir,
-    "--output",
-    pyStdlibDir,
-    "--arch",
-    "linear",
-    "--backend",
-    "stdlib",
-    "--epochs",
-    "80",
-  ]);
-  const pyStdlibReport = JSON.parse(pyStdlibOut);
-  assert.equal(pyStdlibReport.compute_backend, "python-stdlib-cpu");
-  const pyStdlibValidated = await validateModelBundle(pyStdlibDir, config);
-  assert.equal(
-    pyStdlibValidated.model.artifact_hash,
-    computePortableModelHash(pyStdlibValidated.model),
-  );
-
-  // 4. Python external trainer (MLP + GELU + 3-member ensemble) -> publish -> collector -> web!
-  const pyMlpDir = path.join(dir, "bundle-py-mlp");
-  const { stdout: pyMlpOut } = await execFileAsync("python3", [
-    PYTHON_TRAINER,
-    "--dataset",
-    datasetDir,
-    "--output",
-    pyMlpDir,
-    "--arch",
-    "mlp",
-    "--hidden-dims",
-    "16,8",
-    "--activation",
-    "gelu",
-    "--ensemble",
-    "3",
-    "--epochs",
-    "50",
-  ]);
-  const pyMlpReport = JSON.parse(pyMlpOut);
-  assert.equal(pyMlpReport.architecture, MLP_ARCHITECTURE);
-  const pyMlpValidated = await validateModelBundle(pyMlpDir, config);
-  assert.equal(pyMlpValidated.model.architecture, MLP_ARCHITECTURE);
-  assert.equal(pyMlpValidated.model.parameters.ensemble.length, 3);
-  const mlpSmoke = predictPortableHazard(
-    pyMlpValidated.model,
-    Array(14).fill(0),
-  );
-  assert.ok(mlpSmoke.probability > 0 && mlpSmoke.probability < 1);
-  assert.ok(
-    Array.isArray(mlpSmoke.interval80) &&
-      mlpSmoke.interval80[0] <= mlpSmoke.interval80[1],
-    "3-member MLP ensemble must produce a valid 80% epistemic interval",
-  );
-
-  const pubMlp = await publishModelBundle(store, config, {
-    bundleDir: pyMlpDir,
-    now,
-    forceProvisional: true,
-  });
-  assert.equal(pubMlp.published, true);
-
-  // Collector projects MLP forecast & forecaster-web serves it + all 28 calibration horizons
   const round = await collectAndProject(store, config, {
     now,
     collect: false,
@@ -216,7 +123,7 @@ test("Plane 3 compute-agnostic protocol: Node CPU, Python NumPy linear, Python s
   });
   assert.equal(round.status, "completed");
   const prediction = round.forecast.prediction;
-  assert.equal(prediction.data.model.architecture, MLP_ARCHITECTURE);
+  assert.equal(prediction.data.model.architecture, RIDGE_ARCHITECTURE);
   assert.equal(prediction.data.slots.length, 168);
   for (let i = 1; i < prediction.data.slots.length; i += 1) {
     assert.ok(
@@ -241,7 +148,7 @@ test("Plane 3 compute-agnostic protocol: Node CPU, Python NumPy linear, Python s
     fetch(`${base}/api/notification-preferences/calibration?horizon_hours=24`),
   ]);
   assert.equal(forecastRes.status, 200);
-  assert.equal((await forecastRes.json()).data.model.architecture, MLP_ARCHITECTURE);
+  assert.equal((await forecastRes.json()).data.model.architecture, RIDGE_ARCHITECTURE);
   assert.equal(calRes.status, 200);
   const cal24 = await calRes.json();
   assert.equal(cal24.horizon_hours, 24);
@@ -346,14 +253,12 @@ test("reprocessCanonical --apply --baseline-notifications drains fullHistory (>1
       const pair = pairs.find(({ anchor }) => anchor.record_id === bundle.anchor_ref.record_id);
       return JSON.stringify({
         decision: "confirmed",
-        subject: "Global reset",
+        is_platform_codex_scope: true,
+        is_banked_or_narrow: false,
+        subject: "Codex",
         confidence: 0.95,
         reason: "确认完成。",
-        citations: [
-          { observation_ref: recordRef(pair.anchor), quote: "Reset all propagated.", purpose: "completion" },
-          { observation_ref: recordRef(pair.plan), quote: pair.plan.data.content.text, purpose: "scope" },
-          { observation_ref: recordRef(pair.bgObs), quote: pair.bgObs.data.content.text, purpose: "product" },
-        ],
+        completion_quote: "Reset all propagated.",
       });
     },
   });
@@ -523,13 +428,12 @@ test("processRecords separates evidenceCutoff (now) from processedAt (clock) so 
   const assessor = {
     requestContent: async () => JSON.stringify({
       decision: "confirmed",
+      is_platform_codex_scope: true,
+      is_banked_or_narrow: false,
       subject: "Codex",
       confidence: 0.95,
       reason: "确认完成。",
-      citations: [
-        { observation_ref: recordRef(anchorA), quote: "Reset all propagated.", purpose: "completion" },
-        { observation_ref: recordRef(planA), quote: "Global Codex reset landing today.", purpose: "scope" },
-      ],
+      completion_quote: "Reset all propagated.",
     }),
   };
 

@@ -102,7 +102,6 @@ had already been known.
 configured provider adapters
   -> append-only raw observations
   -> normalized claims
-  -> impact-episode follow-up projection
   -> evidence dependency and event linking
   -> 10-minute refreshes of hourly-slot as-of feature snapshots
   -> hourly hazard model
@@ -208,19 +207,13 @@ not seven local calendar dates. Display-time-zone conversion changes the labels 
 does not reorder the canonical UTC slots.
 
 The page also displays the forecast issue time, knowledge cutoff, display time
-zone, source freshness, current model version, and provisional or validated status.
-A provisional page states explicitly that the 80% event-window-recall threshold has
-not yet been validated; it does not turn an exploratory replay score into a
-performance claim.
+zone, source freshness, and current model version.
 
 The recent-evidence endpoint and page separate `core`, `experience`,
-`competition`, and `other_context`. They also expose an exact-source Tibo
-`timeline`, including posts that did not produce a normalized signal, and ranked
-`impact_episodes` for issue/recovery follow-up. Experience items expose their
-structured `impact`; competition items expose `competitive_context`. The UI must
-state that impact pressure is not reset probability. A `community` array is
-retained for one API compatibility version as a deprecated aggregate of the
-non-core groups, but the UI does not present it as community resonance.
+`competition`, and `other_context`, plus an exact-source Tibo `timeline`
+(including posts that did not produce a normalized signal). Experience items
+expose their simplified `impact.kind` (`incident`, `degradation`, `quota_issue`,
+`recovery`); competition items expose `competitive_context`.
 
 ## Historical results page
 
