@@ -2475,4 +2475,108 @@ test("restoreSnapshotFromS3 rejects legacy JSONL archives, rejects SQLite missin
     /simulated offline projection crash/,
   );
   await assertOriginalsIntact("offline projection failure rollback");
+
+  // 5. Commit cleanup failure on a later target (bot:zh-CN) after /data already committed
+  //    MUST NOT roll back already-committed /data (no double-wipe); surfaces cleanup_warnings.
+  const validStage = path.join(rootTmp, "valid-commit-warn-archive");
+  const validStore = await new SqliteStore(validStage, { logger: silentLogger() }).init();
+  await validStore.writeState("sentinel", { keep: "restored-v2-live" });
+  validStore.close();
+  await fs.mkdir(path.join(validStage, "bots", "zh-CN"), { recursive: true });
+  await fs.writeFile(
+    path.join(validStage, "bots", "zh-CN", "state.json"),
+    '{"keep":"restored-bot-live"}\n',
+    "utf8",
+  );
+  mock.putRaw(
+    "guard-bucket",
+    "crf/snapshots/state-latest.tar.gz",
+    await packDirectoryToTarGz(validStage),
+  );
+  const warnings = [];
+  const commitWarnRes = await restoreSnapshotFromS3(cfg, {
+    targetDir: tgtData,
+    botZhDir: tgtBotZh,
+    force: true,
+    logger: {
+      info() {},
+      warn(msg) {
+        warnings.push(String(msg));
+      },
+      error() {},
+    },
+    beforeCommit(plan) {
+      if (plan.label === "bot:zh-CN") {
+        const err = new Error("simulated EACCES cleaning bot rollback dir");
+        err.code = "EACCES";
+        throw err;
+      }
+    },
+  });
+  assert.equal(commitWarnRes.ok, true);
+  assert.equal(commitWarnRes.cleanup_warnings?.length, 1);
+  assert.ok(warnings.some((w) => w.includes("bot:zh-CN")));
+  assert.equal(
+    await fs.readFile(path.join(tgtData, "state", "sentinel.json"), "utf8"),
+    '{\n  "keep": "restored-v2-live"\n}\n',
+    "/data must remain live and intact when a sibling commit cleanup fails",
+  );
+  assert.equal(
+    await fs.readFile(path.join(tgtBotZh, "state.json"), "utf8"),
+    '{"keep":"restored-bot-live"}\n',
+    "bot:zh-CN must remain live and intact when its rollback dir cleanup fails",
+  );
+
+  // 6. Read-only (0o555) dataDir backup falls back to os.tmpdir() cleanly (manual :ro backup support)
+  const roBackupDir = path.join(rootTmp, "ro-backup-src");
+  const roStore = await new SqliteStore(roBackupDir, { logger: silentLogger() }).init();
+  await roStore.writeState("marker", { mode: "ro-backup" });
+  await roStore.append(
+    rawObservationFromItem(
+      {
+        provider_item_id: "2000000000000000909",
+        canonical_url: "https://x.com/thsottiaux/status/2000000000000000909",
+        published_at: "2026-07-22T17:00:00.000Z",
+        author: { identity_id: "person_tibo_sottiaux", display_handle: "@thsottiaux" },
+        content: { media_type: "text/plain", text: "Read-only backup test." },
+      },
+      {
+        providerName: "rsshub_x_timeline",
+        providerVersion: "0.8.0",
+        config: { test: true },
+        firstSeenAt: "2026-07-22T17:01:00.000Z",
+        fetchedAt: "2026-07-22T17:01:00.000Z",
+      },
+    ),
+  );
+  roStore.close();
+  const roCanonicalDir = path.join(roBackupDir, "canonical");
+  const roDbPath = path.join(roCanonicalDir, "canonical.sqlite");
+  await fs.chmod(roDbPath, 0o444);
+  await fs.chmod(roCanonicalDir, 0o555);
+  await fs.chmod(roBackupDir, 0o555);
+  try {
+    const roRes = await backupSnapshotToS3(roBackupDir, cfg, {
+      now: new Date("2026-07-22T18:00:00.000Z"),
+    });
+    assert.equal(roRes.ok, true);
+    const roRestoredDir = path.join(rootTmp, "ro-backup-restored");
+    await restoreSnapshotFromS3(cfg, {
+      targetDir: roRestoredDir,
+      logger: silentLogger(),
+    });
+    const verifyRo = await new SqliteStore(roRestoredDir, {
+      readOnly: true,
+      logger: silentLogger(),
+    }).init();
+    try {
+      assert.equal((await verifyRo.all("raw_observation")).length, 1);
+    } finally {
+      verifyRo.close();
+    }
+  } finally {
+    await fs.chmod(roBackupDir, 0o755).catch(() => {});
+    await fs.chmod(roCanonicalDir, 0o755).catch(() => {});
+    await fs.chmod(roDbPath, 0o644).catch(() => {});
+  }
 });

@@ -87,7 +87,7 @@ async function snapshotDirHashes(rootDir) {
  * - transitive nested coverage evidence blobs + orphan blobs
  * - active model + published/ + delivery/
  */
-async function buildRealisticLegacyV2Dir(t) {
+async function buildRealisticLegacyV2Dir(t, { enableLiveGuard = false } = {}) {
   const workDir = await fs.mkdtemp(path.join(os.tmpdir(), "reset-v2-seed-"));
   t.after(() => fs.rm(workDir, { recursive: true, force: true }));
 
@@ -101,7 +101,12 @@ async function buildRealisticLegacyV2Dir(t) {
         publication: { enabled: true },
         provisional_bootstrap: { enabled: true, minimum_outcomes: 3 },
       },
-      model: { outcome_coverage_providers: ["demo"] },
+      model: {
+        outcome_coverage_providers: ["demo"],
+        ...(enableLiveGuard
+          ? { live_forecast_promotion_guard: { enabled: true } }
+          : {}),
+      },
     },
   });
 
@@ -920,5 +925,192 @@ test("migrate-v2 preserves nested publication/projection signal refs, semantic-r
         logger: { info() {}, warn() {}, error() {} },
       }),
     /incompatible with target config contract/i,
+  );
+
+  // 6. Compatible model hitting live guard (promotion_blocked) while retaining previousSnapshot.prediction
+  //    MUST succeed and report projection_status: "promotion_blocked"
+  const guardFixture = await buildRealisticLegacyV2Dir(t, { enableLiveGuard: true });
+  const guardBlockedTarget = path.join(guardFixture.workDir, "migrated-promotion-blocked");
+  const guardBlockedConfig = await loadConfig({
+    overrides: {
+      runtime: {
+        data_dir: guardBlockedTarget,
+        publication: { enabled: true },
+        provisional_bootstrap: { enabled: true, minimum_outcomes: 3 },
+      },
+      model: {
+        outcome_coverage_providers: ["demo"],
+        live_forecast_promotion_guard: { enabled: true },
+      },
+    },
+  });
+  const blockedReport = await migrateV2ToSqlite({
+    sourceDir: guardFixture.legacyDir,
+    targetDir: guardBlockedTarget,
+    config: guardBlockedConfig,
+    now: guardFixture.now,
+    logger: { info() {}, warn() {}, error() {} },
+    assessPromotionGuard() {
+      return {
+        passed: false,
+        reason: "simulated_live_guard_block",
+        checks: [],
+      };
+    },
+  });
+  assert.equal(blockedReport.offline_projection.projection_status, "promotion_blocked");
+  assert.equal(blockedReport.offline_projection.status, "promotion_blocked");
+  assert.ok(blockedReport.offline_projection.prediction_id);
+
+  // 7. Missing normalization.json must NOT forge latest-parent (@2) context_signature for a reply
+  //    whose migrated signal was extracted from parent @1; first post-migration pass must re-extract!
+  const parentReplySrc = path.join(fixture.workDir, "legacy-parent-reply");
+  await copyDir(legacyDir, parentReplySrc);
+  await fs.rm(path.join(parentReplySrc, "state", "normalization.json"));
+
+  const parentV1 = rawObservationFromItem(
+    {
+      provider_item_id: "2000000000000077001",
+      canonical_url: "https://x.com/thsottiaux/status/2000000000000077001",
+      published_at: "2026-07-22T12:00:00.000Z",
+      author: { identity_id: "person_tibo_sottiaux", display_handle: "@thsottiaux" },
+      content: { media_type: "text/plain", text: "Looking into a minor Codex latency spike." },
+    },
+    {
+      providerName: "rsshub_x_timeline",
+      providerVersion: "0.8.0",
+      config: { test: true },
+      firstSeenAt: "2026-07-22T12:01:00.000Z",
+      fetchedAt: "2026-07-22T12:01:00.000Z",
+    },
+  );
+  const childReply = rawObservationFromItem(
+    {
+      provider_item_id: "2000000000000077002",
+      canonical_url: "https://x.com/user1/status/2000000000000077002",
+      published_at: "2026-07-22T12:10:00.000Z",
+      author: { identity_id: "person_community_1", display_handle: "@user1" },
+      content: { media_type: "text/plain", text: "Same here, still seeing this." },
+      native_relations: [
+        {
+          type: "reply",
+          provider_item_id: "2000000000000077001",
+          url: "https://x.com/thsottiaux/status/2000000000000077001",
+        },
+      ],
+    },
+    {
+      providerName: "rsshub_x_timeline",
+      providerVersion: "0.8.0",
+      config: { test: true },
+      firstSeenAt: "2026-07-22T12:11:00.000Z",
+      fetchedAt: "2026-07-22T12:11:00.000Z",
+    },
+  );
+  // Extract childReply against parentV1 (@1) in a scratch store to get an authentic @1 signal
+  const scratchDir = path.join(fixture.workDir, "scratch-parent-v1");
+  const scratchStore = await new SqliteStore(scratchDir).init();
+  t.after(() => scratchStore.close());
+  await scratchStore.appendMany([parentV1, childReply]);
+  await processRecords(scratchStore, targetConfig, {
+    now: new Date("2026-07-22T12:15:00.000Z"),
+  });
+  const childSigV1 = (await scratchStore.all("normalized_signal")).find(
+    (s) => s.data.observation_refs[0].record_id === childReply.record_id,
+  );
+  assert.ok(childSigV1, "Child reply should extract a signal against parent @1");
+  assert.equal(childSigV1.data.extraction.relevance.context_refs[0].revision, 1);
+
+  // Now parent @2 arrives with edited text (changing context to a resolved/different claim)
+  const parentV2 = {
+    ...structuredClone(parentV1),
+    revision: 2,
+    supersedes: { record_id: parentV1.record_id, revision: 1 },
+    created_at: "2026-07-22T12:20:00.000Z",
+    data: {
+      ...structuredClone(parentV1.data),
+      fetched_at: "2026-07-22T12:20:00.000Z",
+      content: {
+        ...structuredClone(parentV1.data.content),
+        text: "Codex outage is severe and affecting multiple users across the platform.",
+      },
+    },
+  };
+
+  const prRaw = (
+    await fs.readFile(path.join(parentReplySrc, "canonical", "raw_observation.jsonl"), "utf8")
+  )
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  await writeJsonl(path.join(parentReplySrc, "canonical", "raw_observation.jsonl"), [
+    ...prRaw,
+    parentV1,
+    parentV2,
+    childReply,
+  ]);
+  const prSig = (
+    await fs.readFile(path.join(parentReplySrc, "canonical", "normalized_signal.jsonl"), "utf8")
+  )
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  await writeJsonl(path.join(parentReplySrc, "canonical", "normalized_signal.jsonl"), [
+    ...prSig,
+    childSigV1,
+  ]);
+
+  const prTarget = path.join(fixture.workDir, "migrated-parent-reply");
+  const prConfig = await loadConfig({
+    overrides: {
+      runtime: {
+        data_dir: prTarget,
+        publication: { enabled: true },
+        provisional_bootstrap: { enabled: true, minimum_outcomes: 3 },
+      },
+      model: { outcome_coverage_providers: ["demo"] },
+    },
+  });
+  await migrateV2ToSqlite({
+    sourceDir: parentReplySrc,
+    targetDir: prTarget,
+    config: prConfig,
+    now: fixture.now,
+    logger: { info() {}, warn() {}, error() {} },
+  });
+  const prStore = await new SqliteStore(prTarget).init();
+  t.after(() => prStore.close());
+  const prCursors = await prStore.getNormalizationCursors(
+    normalizationVersionKey(prConfig),
+  );
+  const childCursor = prCursors.get(`${childReply.record_id}@1`);
+  assert.equal(
+    childCursor?.context_signature,
+    `resolved|reply:${parentV1.record_id}:1`,
+    "Migrated cursor must reflect parent @1 from the signal itself, never forged @2",
+  );
+
+  // First post-migration processRecords MUST detect @1 -> @2 mismatch and re-extract childReply against parentV2!
+  const prRun = await processRecords(prStore, prConfig, {
+    now: new Date("2026-07-22T18:10:00.000Z"),
+  });
+  assert.equal(prRun.short_circuited, false);
+  const updatedChildSig = (await prStore.all("normalized_signal")).find(
+    (s) =>
+      s.data.observation_refs[0]?.record_id === childReply.record_id &&
+      s.data.extraction.relevance.context_refs[0]?.revision === 2,
+  );
+  assert.ok(updatedChildSig, "Re-extraction must produce a signal referencing parent @2");
+  assert.equal(
+    updatedChildSig.data.available_at,
+    "2026-07-22T18:10:00.000Z",
+    "Re-extracted child signal must preserve anti-backdating available_at=now",
+  );
+  const prCursorsAfter = await prStore.getNormalizationCursors(
+    normalizationVersionKey(prConfig),
+  );
+  assert.equal(
+    prCursorsAfter.get(`${childReply.record_id}@1`)?.context_signature,
+    `resolved|reply:${parentV1.record_id}:2`,
   );
 });

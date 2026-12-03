@@ -355,3 +355,77 @@ test("new evidence arriving during reset-review cooldown records pending_recheck
   assert.equal(run5.short_circuited, true);
   assert.equal(calls, 2);
 });
+
+test("reset-review clears stale pending_recheck_after when rule extractor directly confirms anchor", async (t) => {
+  const directory = await fs.mkdtemp("/tmp/reset-review-rule-clear-");
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const config = await loadConfig({
+    configPath: "config/tibo-authority-live.json",
+    overrides: {
+      runtime: { data_dir: directory },
+      extractor: {
+        semantic_assistance: { enabled: true, token_file: "/unused-test-token" },
+      },
+    },
+  });
+  const store = await new SqliteStore(directory).init();
+  t.after(() => store.close());
+
+  const anchor = rawObservationFromItem({
+    provider_item_id: "2098685367058619999",
+    canonical_url: "https://x.com/thsottiaux/status/2098685367058619999",
+    published_at: "2026-09-12T08:09:17.852Z",
+    author: { identity_id: "person_tibo_sottiaux", provider_author_id: "thsottiaux", display_handle: "@thsottiaux" },
+    content: { text: "We have reset Codex usage limits for all paid users.", media_type: "text/plain", language: "en" },
+  }, {
+    providerName: "rsshub_x_timeline",
+    providerVersion: "test",
+    config: config.providers.rsshub_x_timeline,
+    firstSeenAt: "2026-09-12T08:10:00.000Z",
+    fetchedAt: "2026-09-12T08:10:00.000Z",
+  });
+  await store.append(anchor);
+
+  // Seed a stale pending_recheck_after entry in state/reset-review.json for this anchor
+  await store.writeState("reset-review", {
+    reviews: {
+      "2098685367058619999": {
+        decision: "pending",
+        policy_hash: "sha256:" + "0".repeat(64),
+        response_hash: "sha256:" + "1".repeat(64),
+        pending_recheck_after: "2026-09-14T13:00:00.000Z",
+        pending_input_hash: "sha256:" + "2".repeat(64),
+      },
+    },
+  });
+
+  const assessor = {
+    requestContent: async () => {
+      throw new Error("should not call LLM when rule extractor already confirmed");
+    },
+  };
+  const run1 = await processRecords(store, config, {
+    now: "2026-09-14T14:00:00.000Z",
+    resetReviewAssessor: assessor,
+  });
+  assert.equal(run1.short_circuited, false);
+  const stateAfter = await store.readState("reset-review", { reviews: {} });
+  assert.equal(stateAfter.reviews["2098685367058619999"].pending_recheck_after, undefined);
+  assert.equal(stateAfter.reviews["2098685367058619999"].pending_input_hash, undefined);
+
+  // Align policy_hash with current policy to verify next idle tick short-circuits cleanly
+  // (stale pending_recheck_after no longer blocks short-circuiting!)
+  const { resetReviewPolicy } = await import("../src/semantic-assistance/reset-review.mjs");
+  const { hashLabel } = await import("../src/core/hash.mjs");
+  stateAfter.reviews["2098685367058619999"].policy_hash = hashLabel(resetReviewPolicy(config));
+  await store.writeState("reset-review", stateAfter);
+  await processRecords(store, config, {
+    now: "2026-09-14T14:05:00.000Z",
+    resetReviewAssessor: assessor,
+  });
+  const idle = await processRecords(store, config, {
+    now: "2026-09-14T14:15:00.000Z",
+    resetReviewAssessor: assessor,
+  });
+  assert.equal(idle.short_circuited, true);
+});

@@ -208,13 +208,22 @@ export async function reviewResetClaims(store, config, { now = new Date(), asses
   let cacheDirty = false;
   const expectedPolicyHash = hashLabel(resetReviewPolicy(config));
   for (const anchor of [...candidates.values()].sort((a, b) => b.data.published_at.localeCompare(a.data.published_at))) {
-    if (current.some((signal) => !signal.data.extraction.reset_review && signal.data.claim.phase === "completed" &&
-        signal.data.claim.scope.product === config.target.product && signal.data.claim.scope.population === "platform" &&
-        signal.data.provenance.canonical_source_url?.endsWith(`/status/${statusId(anchor)}`))) continue;
-    const bundle = buildResetReviewBundle(anchor, observations, config, cutoff);
-    const inputHash = hashLabel({ bundle, policy: resetReviewPolicy(config) });
     const id = statusId(anchor);
     const prior = cache.reviews[id];
+    if (current.some((signal) => !signal.data.extraction.reset_review && signal.data.claim.phase === "completed" &&
+        signal.data.claim.scope.product === config.target.product && signal.data.claim.scope.population === "platform" &&
+        signal.data.provenance.canonical_source_url?.endsWith(`/status/${id}`))) {
+      if (prior?.pending_recheck_after || prior?.pending_input_hash) {
+        const cleaned = { ...prior };
+        delete cleaned.pending_recheck_after;
+        delete cleaned.pending_input_hash;
+        cache.reviews[id] = cleaned;
+        cacheDirty = true;
+      }
+      continue;
+    }
+    const bundle = buildResetReviewBundle(anchor, observations, config, cutoff);
+    const inputHash = hashLabel({ bundle, policy: resetReviewPolicy(config) });
     if (prior?.input_hash === inputHash && prior.decision === "confirmed") {
       if (prior.pending_recheck_after || prior.pending_input_hash) {
         const cleaned = { ...prior };

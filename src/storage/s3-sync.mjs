@@ -632,6 +632,7 @@ export async function backupSnapshotToS3(
     client = null,
     clientOptions = {},
     beforeSqliteBackup = null,
+    tempDir = null,
   } = {},
 ) {
   const backupTime = new Date(now);
@@ -706,9 +707,31 @@ export async function backupSnapshotToS3(
       if (typeof beforeSqliteBackup === "function") {
         await beforeSqliteBackup();
       }
-      sqliteSnapshotDir = await fs.mkdtemp(
-        path.join(absDataDir, ".tmp-s3-sqlite-backup-"),
-      );
+      if (typeof tempDir === "string" && tempDir.trim().length > 0) {
+        const absTempDir = path.resolve(tempDir.trim());
+        await fs.mkdir(absTempDir, { recursive: true });
+        sqliteSnapshotDir = await fs.mkdtemp(
+          path.join(absTempDir, ".tmp-s3-sqlite-backup-"),
+        );
+      } else {
+        try {
+          sqliteSnapshotDir = await fs.mkdtemp(
+            path.join(absDataDir, ".tmp-s3-sqlite-backup-"),
+          );
+        } catch (error) {
+          if (
+            error.code === "EROFS" ||
+            error.code === "EACCES" ||
+            error.code === "EPERM"
+          ) {
+            sqliteSnapshotDir = await fs.mkdtemp(
+              path.join(os.tmpdir(), "reset-s3-sqlite-backup-"),
+            );
+          } else {
+            throw error;
+          }
+        }
+      }
       const snapshotDbPath = path.join(sqliteSnapshotDir, "canonical.sqlite");
       await backupSqliteFile(sourceSqlitePath, snapshotDbPath);
       const sqliteAdded = await packer.addFile(
@@ -973,6 +996,7 @@ export async function restoreSnapshotFromS3(
     clientOptions = {},
     logger = console,
     beforeSwap = null,
+    beforeCommit = null,
     projectFn = null,
   } = {},
 ) {
@@ -1148,7 +1172,7 @@ export async function restoreSnapshotFromS3(
           await beforeSwap(plan);
         }
         const handle = await swapStagedTarget(plan);
-        swapped.push(handle);
+        swapped.push({ plan, handle });
       }
 
       await validatePublishedJsonFiles(path.join(absTarget, "published"));
@@ -1190,15 +1214,29 @@ export async function restoreSnapshotFromS3(
       }
 
       await validatePublishedJsonFiles(path.join(absTarget, "published"));
-
-      for (const handle of swapped) {
-        await handle.commit();
-      }
     } catch (error) {
-      for (const handle of [...swapped].reverse()) {
+      for (const { handle } of [...swapped].reverse()) {
         await handle.rollback().catch(() => {});
       }
       throw error;
+    }
+
+    // All swaps, validations, and optional offline projections have succeeded.
+    // Clean up temporary rollback/staging dirs OUTSIDE the rollback try/catch
+    // so a cleanup error on one target can never roll back already-committed
+    // live targets.
+    const cleanupWarnings = [];
+    for (const { plan, handle } of swapped) {
+      try {
+        if (typeof beforeCommit === "function") {
+          await beforeCommit(plan);
+        }
+        await handle.commit();
+      } catch (commitError) {
+        const warning = `Failed to clean up restore rollback/staging directory for ${plan.label}: ${commitError.message}`;
+        cleanupWarnings.push(warning);
+        logger?.warn?.(`[s3-restore] ${warning}`);
+      }
     }
 
     const [pubMeta, inputMeta, finalSnapshot] = await Promise.all([
@@ -1217,6 +1255,7 @@ export async function restoreSnapshotFromS3(
       restored_directories: [...presentDirs].sort(),
       bots_restored: botsRestored,
       offline_projected: offlineProjected,
+      ...(cleanupWarnings.length > 0 ? { cleanup_warnings: cleanupWarnings } : {}),
       serving_snapshot_present: Boolean(finalSnapshot),
       serving_ready: finalSnapshot?.readiness?.serving_ready ?? false,
       publication_cursor: pubMeta?.cursor ?? 0,

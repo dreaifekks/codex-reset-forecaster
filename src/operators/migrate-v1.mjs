@@ -14,7 +14,7 @@ import { primaryEvidenceAllowed } from "../core/sources.mjs";
 import { immutableModelPayload, SqliteStore } from "../store/sqlite-store.mjs";
 import { DeliveryStore } from "../store/delivery-store.mjs";
 import {
-  computeObservationContextSignatures,
+  inferHistoricalContextSignature,
   normalizationVersionKey,
 } from "../pipeline/extract.mjs";
 import {
@@ -757,9 +757,8 @@ export async function migrateV1ToV2({
   if (migratedObservations.length > 0 && config?.extractor) {
     const versionKey = normalizationVersionKey(config);
     const expectedExtractor = extractorContract(config);
-    const contextSignatures = computeObservationContextSignatures(
-      migratedObservations,
-      config,
+    const observationsByExactRef = new Map(
+      migratedObservations.map((obs) => [`${obs.record_id}@${obs.revision}`, obs]),
     );
     const normState = await readJsonIfExists(
       path.join(absSource, "state", "normalization.json"),
@@ -782,7 +781,7 @@ export async function migrateV1ToV2({
         }
       }
     }
-    const currentSignalObsRefs = new Set();
+    const currentSignalsByObsRef = new Map();
     for (const signal of migratedSignals) {
       const firstRef = signal?.data?.observation_refs?.[0];
       if (!firstRef?.record_id || firstRef?.revision == null) continue;
@@ -793,7 +792,17 @@ export async function migrateV1ToV2({
         (!config?.taxonomy_version ||
           signal?.data?.taxonomy_version === config.taxonomy_version)
       ) {
-        currentSignalObsRefs.add(obsKey);
+        const priorSig = currentSignalsByObsRef.get(obsKey);
+        const createdCmp = priorSig
+          ? String(signal.created_at ?? "").localeCompare(String(priorSig.created_at ?? ""))
+          : 1;
+        if (
+          !priorSig ||
+          createdCmp > 0 ||
+          (createdCmp === 0 && Number(signal.revision) >= Number(priorSig.revision))
+        ) {
+          currentSignalsByObsRef.set(obsKey, signal);
+        }
       }
     }
 
@@ -804,19 +813,33 @@ export async function migrateV1ToV2({
     const priorOnlyEntries = [];
     for (const observation of eligibleObs) {
       const ref = `${observation.record_id}@${observation.revision}`;
+      const hasPriorSig = Object.prototype.hasOwnProperty.call(
+        currentPriorSigs,
+        ref,
+      );
       const alreadyCurrent =
-        currentProcessedMap?.[ref] === true || currentSignalObsRefs.has(ref);
+        currentProcessedMap?.[ref] === true || currentSignalsByObsRef.has(ref);
       if (alreadyCurrent) {
-        cursorEntries.push({
-          record_id: observation.record_id,
-          revision: observation.revision,
-          context_signature: Object.prototype.hasOwnProperty.call(
-            currentPriorSigs,
-            ref,
-          )
-            ? currentPriorSigs[ref]
-            : (contextSignatures.get(ref) ?? null),
-        });
+        const resolvedContextSig = hasPriorSig
+          ? currentPriorSigs[ref]
+          : inferHistoricalContextSignature(
+              observation,
+              currentSignalsByObsRef.get(ref) ?? null,
+              observationsByExactRef,
+            );
+        if (resolvedContextSig !== null) {
+          cursorEntries.push({
+            record_id: observation.record_id,
+            revision: observation.revision,
+            context_signature: resolvedContextSig,
+          });
+        } else {
+          priorOnlyEntries.push({
+            record_id: observation.record_id,
+            revision: observation.revision,
+            context_signature: null,
+          });
+        }
       } else if (allPriorProcessedRefs.has(ref)) {
         priorOnlyEntries.push({
           record_id: observation.record_id,

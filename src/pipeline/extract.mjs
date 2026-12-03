@@ -1332,6 +1332,87 @@ export function computeObservationContextSignatures(observations, config) {
   return signatures;
 }
 
+/**
+ * Infers the historical context_signature used when `latestCurrentSignal` was
+ * extracted for `observation` when `state/normalization.json` is unavailable.
+ * Returns `"resolved"` for observations without reply/quotes relations, the
+ * reconstructed signature string when `extraction.relevance` unambiguously
+ * identifies the context refs used, or `null` when the historical parent
+ * revision cannot be proven.
+ */
+export function inferHistoricalContextSignature(
+  observation,
+  latestCurrentSignal,
+  observationsByExactRef,
+) {
+  const relations = (observation?.data?.native_relations ?? []).filter((rel) =>
+    ["reply", "quotes"].includes(rel?.type),
+  );
+  if (relations.length === 0) return "resolved";
+  const relevance = latestCurrentSignal?.data?.extraction?.relevance;
+  if (!relevance) return null;
+  const contextRefs = Array.isArray(relevance.context_refs)
+    ? relevance.context_refs.filter(
+        (ref) =>
+          ref &&
+          typeof ref.record_id === "string" &&
+          Number.isInteger(ref.revision) &&
+          ref.revision >= 1,
+      )
+    : [];
+  const isUnresolved = relevance.decision === "pending_context";
+  if (contextRefs.length === 0) {
+    return isUnresolved ? "unresolved" : null;
+  }
+  const matchedEntries = [];
+  const usedRelationIndexes = new Set();
+  for (const ref of contextRefs) {
+    const refObs = observationsByExactRef?.get(`${ref.record_id}@${ref.revision}`);
+    const refKeys = new Set(
+      refObs
+        ? [
+            refObs.data?.provider_item_id,
+            xStatusIdentity(refObs.data?.provider_item_id),
+            xStatusIdentity(refObs.data?.canonical_url),
+          ]
+            .filter(Boolean)
+            .map(String)
+        : [],
+    );
+    let matchedIndex = -1;
+    for (let i = 0; i < relations.length; i += 1) {
+      if (usedRelationIndexes.has(i)) continue;
+      const rel = relations[i];
+      const relKeys = [
+        rel.provider_item_id,
+        xStatusIdentity(rel.provider_item_id),
+        xStatusIdentity(rel.url),
+      ]
+        .filter(Boolean)
+        .map(String);
+      if (relKeys.some((k) => refKeys.has(k))) {
+        matchedIndex = i;
+        break;
+      }
+    }
+    if (matchedIndex === -1 && relations.length === 1 && contextRefs.length === 1) {
+      matchedIndex = 0;
+    }
+    if (matchedIndex === -1) return null;
+    usedRelationIndexes.add(matchedIndex);
+    matchedEntries.push(
+      `${relations[matchedIndex].type}:${ref.record_id}:${ref.revision}`,
+    );
+  }
+  if (!isUnresolved && matchedEntries.length < relations.length) {
+    return null;
+  }
+  return [
+    isUnresolved ? "unresolved" : "resolved",
+    ...matchedEntries.sort(),
+  ].join("|");
+}
+
 export async function normalizeNewObservations(store, config, {
   now = new Date(),
   semanticAssessor = createConfiguredSemanticTimingAssessor(config),
@@ -1438,12 +1519,17 @@ export async function normalizeNewObservations(store, config, {
     const key = exactRef(observation);
     const priorCursor = cursorMap.get(key);
     const isProcessed = Boolean(priorCursor);
+    const nextSig = nextContextSignatures.get(key);
     return (
       !currentNormalizedRefs.has(key) &&
       !isProcessed
     ) || (
       isProcessed &&
-      priorCursor.context_signature !== nextContextSignatures.get(key)
+      priorCursor.context_signature !== nextSig
+    ) || (
+      hasSqliteCursors &&
+      !isProcessed &&
+      nextSig !== "resolved"
     );
   });
   const semanticSummary = {

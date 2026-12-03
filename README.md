@@ -51,7 +51,7 @@ qualifying reset announcement is within the next four hours.
 
 ## Quick start
 
-Requires Node.js 22 or newer.
+Requires Node.js 22.16.0 or newer.
 
 ```bash
 npm install

@@ -782,4 +782,105 @@ test("migrate-v1 rejects mid-file corrupt JSON, missing required coverage blobs,
     ),
     "Post-migration processRecords must extract the unextracted v1 raw_observation",
   );
+
+  // G. Without normalization.json, reply observation whose signal has parent @1 while
+  //    parent @2 exists in v1 source must NOT get a forged @2 context_signature
+  const v1Parent1 = rawObservationFromItem(
+    {
+      provider_item_id: "2000000000000088101",
+      canonical_url: "https://x.com/thsottiaux/status/2000000000000088101",
+      published_at: "2026-07-22T12:00:00.000Z",
+      author: { identity_id: "person_tibo_sottiaux", display_handle: "@thsottiaux" },
+      content: { media_type: "text/plain", text: "Looking into a minor Codex latency spike." },
+    },
+    {
+      providerName: "rsshub_x_timeline",
+      providerVersion: "0.8.0",
+      config: { test: true },
+      firstSeenAt: "2026-07-22T12:01:00.000Z",
+      fetchedAt: "2026-07-22T12:01:00.000Z",
+    },
+  );
+  const v1Reply = rawObservationFromItem(
+    {
+      provider_item_id: "2000000000000088102",
+      canonical_url: "https://x.com/user1/status/2000000000000088102",
+      published_at: "2026-07-22T12:10:00.000Z",
+      author: { identity_id: "person_community_1", display_handle: "@user1" },
+      content: { media_type: "text/plain", text: "Same here, still seeing this." },
+      native_relations: [
+        {
+          type: "reply",
+          provider_item_id: "2000000000000088101",
+          url: "https://x.com/thsottiaux/status/2000000000000088101",
+        },
+      ],
+    },
+    {
+      providerName: "rsshub_x_timeline",
+      providerVersion: "0.8.0",
+      config: { test: true },
+      firstSeenAt: "2026-07-22T12:11:00.000Z",
+      fetchedAt: "2026-07-22T12:11:00.000Z",
+    },
+  );
+  const v1Scratch = await new SqliteStore(path.join(workDir, "v1-reply-scratch")).init();
+  t.after(() => v1Scratch.close());
+  await v1Scratch.appendMany([v1Parent1, v1Reply]);
+  await processRecords(v1Scratch, config, { now: new Date("2026-07-22T12:15:00.000Z") });
+  const v1ReplySig1 = (await v1Scratch.all("normalized_signal")).find(
+    (s) => s.data.observation_refs[0].record_id === v1Reply.record_id,
+  );
+  assert.ok(v1ReplySig1);
+  const v1Parent2 = {
+    ...structuredClone(v1Parent1),
+    revision: 2,
+    supersedes: { record_id: v1Parent1.record_id, revision: 1 },
+    created_at: "2026-07-22T12:20:00.000Z",
+    data: {
+      ...structuredClone(v1Parent1.data),
+      fetched_at: "2026-07-22T12:20:00.000Z",
+      content: {
+        ...structuredClone(v1Parent1.data.content),
+        text: "Codex outage is severe and affecting multiple users across the platform.",
+      },
+    },
+  };
+  await fs.appendFile(
+    path.join(legacySrc, "records", "raw_observation.jsonl"),
+    [v1Parent1, v1Parent2, v1Reply].map((r) => `${JSON.stringify(r)}\n`).join(""),
+    "utf8",
+  );
+  await fs.appendFile(
+    path.join(legacySrc, "records", "normalized_signal.jsonl"),
+    `${JSON.stringify(v1ReplySig1)}\n`,
+    "utf8",
+  );
+  const replyCheckDst = path.join(workDir, "v1-reply-cursor-dst");
+  await migrateV1ToV2({ sourceDir: legacySrc, targetDir: replyCheckDst, config, now });
+  const replyStore = await new SqliteStore(replyCheckDst).init();
+  t.after(() => replyStore.close());
+  const replyCursors = await replyStore.getNormalizationCursors(
+    normalizationVersionKey(config),
+  );
+  assert.equal(
+    replyCursors.get(`${v1Reply.record_id}@1`)?.context_signature,
+    `resolved|reply:${v1Parent1.record_id}:1`,
+    "migrate-v1 must infer parent @1 signature from signal rather than forging @2",
+  );
+  await processRecords(replyStore, config, { now: new Date("2026-07-22T18:10:00.000Z") });
+  const updatedV1ReplySig = (await replyStore.all("normalized_signal")).find(
+    (s) =>
+      s.data.observation_refs[0]?.record_id === v1Reply.record_id &&
+      s.data.extraction.relevance.context_refs[0]?.revision === 2,
+  );
+  assert.ok(updatedV1ReplySig, "Post-migration processRecords must re-extract reply against parent @2");
+  assert.equal(updatedV1ReplySig.data.available_at, "2026-07-22T18:10:00.000Z");
+  const replyCursorsAfter = await replyStore.getNormalizationCursors(
+    normalizationVersionKey(config),
+  );
+  assert.equal(
+    replyCursorsAfter.get(`${v1Reply.record_id}@1`)?.context_signature,
+    `resolved|reply:${v1Parent1.record_id}:2`,
+  );
 });

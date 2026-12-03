@@ -7,7 +7,7 @@ import {
 import { producer } from "../core/records.mjs";
 import { primaryEvidenceAllowed } from "../core/sources.mjs";
 import {
-  computeObservationContextSignatures,
+  inferHistoricalContextSignature,
   normalizationVersionKey,
 } from "../pipeline/extract.mjs";
 import { collectAndProject } from "../pipeline/collect-and-project.mjs";
@@ -289,6 +289,7 @@ export async function migrateV2ToSqlite({
   config,
   now = new Date(),
   logger = console,
+  assessPromotionGuard = undefined,
 } = {}) {
   if (!sourceDir || !targetDir) {
     throw new TypeError("migrateV2ToSqlite requires sourceDir and targetDir");
@@ -567,9 +568,8 @@ export async function migrateV2ToSqlite({
     // - Unextracted observations receive NO cursor so the first live tick extracts them.
     if (retainedRaw.length > 0 && config?.extractor) {
       const versionKey = normalizationVersionKey(config);
-      const contextSignatures = computeObservationContextSignatures(
-        retainedRaw,
-        config,
+      const observationsByExactRef = new Map(
+        retainedRaw.map((obs) => [`${obs.record_id}@${obs.revision}`, obs]),
       );
       const normState = await readJsonIfExists(
         path.join(srcStateDir, "normalization.json"),
@@ -591,14 +591,24 @@ export async function migrateV2ToSqlite({
           }
         }
       }
-      const currentSignalObsRefs = new Set();
+      const currentSignalsByObsRef = new Map();
       for (const signal of signalParsed.records) {
         const firstRef = signal?.data?.observation_refs?.[0];
         if (!firstRef?.record_id || firstRef?.revision == null) continue;
         const obsKey = `${firstRef.record_id}@${firstRef.revision}`;
         allPriorProcessedRefs.add(obsKey);
         if (matchesCurrentSignalContract(signal)) {
-          currentSignalObsRefs.add(obsKey);
+          const priorSig = currentSignalsByObsRef.get(obsKey);
+          const createdCmp = priorSig
+            ? String(signal.created_at ?? "").localeCompare(String(priorSig.created_at ?? ""))
+            : 1;
+          if (
+            !priorSig ||
+            createdCmp > 0 ||
+            (createdCmp === 0 && Number(signal.revision) >= Number(priorSig.revision))
+          ) {
+            currentSignalsByObsRef.set(obsKey, signal);
+          }
         }
       }
 
@@ -609,18 +619,37 @@ export async function migrateV2ToSqlite({
       const priorOnlyEntries = [];
       for (const observation of eligibleObs) {
         const ref = `${observation.record_id}@${observation.revision}`;
+        const hasPriorSig = Object.prototype.hasOwnProperty.call(
+          currentPriorSigs,
+          ref,
+        );
         const alreadyCurrent =
           currentProcessedMap?.[ref] === true ||
-          currentSignalObsRefs.has(ref);
+          currentSignalsByObsRef.has(ref);
         if (alreadyCurrent) {
-          cursorEntries.push({
-            record_id: observation.record_id,
-            revision: observation.revision,
-            context_signature:
-              Object.prototype.hasOwnProperty.call(currentPriorSigs, ref)
-                ? currentPriorSigs[ref]
-                : (contextSignatures.get(ref) ?? null),
-          });
+          const resolvedContextSig = hasPriorSig
+            ? currentPriorSigs[ref]
+            : inferHistoricalContextSignature(
+                observation,
+                currentSignalsByObsRef.get(ref) ?? null,
+                observationsByExactRef,
+              );
+          if (resolvedContextSig !== null) {
+            cursorEntries.push({
+              record_id: observation.record_id,
+              revision: observation.revision,
+              context_signature: resolvedContextSig,
+            });
+          } else {
+            // Historical parent context for this reply/quote cannot be proven
+            // without state/normalization.json; keep anti-backdating prior marker
+            // only so the first post-migration pass safely verifies & reconciles.
+            priorOnlyEntries.push({
+              record_id: observation.record_id,
+              revision: observation.revision,
+              context_signature: null,
+            });
+          }
         } else if (allPriorProcessedRefs.has(ref)) {
           priorOnlyEntries.push({
             record_id: observation.record_id,
@@ -796,29 +825,41 @@ export async function migrateV2ToSqlite({
       process: false,
       projectNotifications: true,
       s3Sync: false,
+      ...(typeof assessPromotionGuard === "function"
+        ? { assessPromotionGuard }
+        : {}),
     });
     const notificationsEmitted = Array.isArray(projection.notifications?.events)
       ? projection.notifications.events.length
       : 0;
+    const effectivePrediction =
+      projection.forecast?.prediction ?? projection.snapshot?.prediction ?? null;
     report.offline_projection = {
       status: projection.status,
-      prediction_id: projection.forecast?.prediction?.record_id ?? null,
+      projection_status: projection.status,
+      prediction_id: effectivePrediction?.record_id ?? null,
       serving_ready: projection.snapshot?.readiness?.serving_ready ?? false,
       forecast_status:
         projection.snapshot?.readiness?.current_forecast?.status ?? null,
       notifications_emitted: notificationsEmitted,
     };
-    if (
-      sourceHadActiveModel &&
-      (projection.status === "no_active_model" || !projection.forecast?.prediction)
-    ) {
-      const reason =
-        projection.readiness?.active_model_compatibility?.reason ??
-        projection.reason ??
-        projection.status;
-      throw new Error(
-        `Migration offline projection failed to produce a forecast for migrated active model (status=${projection.status}, reason=${reason})`,
-      );
+    if (sourceHadActiveModel) {
+      const allowedPromotionBlocked =
+        projection.status === "promotion_blocked" &&
+        Boolean(projection.snapshot?.prediction);
+      if (
+        projection.status === "no_active_model" ||
+        (!allowedPromotionBlocked && !effectivePrediction)
+      ) {
+        const reason =
+          projection.readiness?.active_model_compatibility?.reason ??
+          projection.promotion_guard?.reason ??
+          projection.reason ??
+          projection.status;
+        throw new Error(
+          `Migration offline projection failed to produce a forecast for migrated active model (status=${projection.status}, reason=${reason})`,
+        );
+      }
     }
     if (hadNotificationBaseline && notificationsEmitted > 0) {
       throw new Error(
