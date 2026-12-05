@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { normalizeNotificationOutcomeRevisionGate as normalizeOutcomeRevisionGate } from "./subscription-policy.mjs";
@@ -246,7 +247,7 @@ function contiguousSuffixStart(inputs, tail) {
 
 async function writeTextAtomic(filePath, content) {
   await fs.mkdir(path.dirname(filePath), { recursive: true });
-  const tempPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
+  const tempPath = `${filePath}.tmp.${process.pid}.${randomUUID()}`;
   await fs.writeFile(tempPath, content, "utf8");
   await fs.rename(tempPath, filePath);
 }

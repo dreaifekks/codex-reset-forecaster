@@ -45,6 +45,7 @@ import { processRecords } from "../src/pipeline/run.mjs";
 import { FixtureProvider } from "../src/providers/fixture-provider.mjs";
 import { rawObservationFromItem } from "../src/providers/raw.mjs";
 import { DeliveryStore } from "../src/store/delivery-store.mjs";
+import { startScheduler } from "../src/runtime/scheduler.mjs";
 import { repairJsonlTail } from "../src/store/jsonl-repair.mjs";
 import { SqliteStore } from "../src/store/sqlite-store.mjs";
 import { createPublishedReader } from "../src/store/published-reader.mjs";
@@ -1929,4 +1930,76 @@ test("walk-forward fold label_fingerprint matches exported folds and handles sam
   assert.equal(resVsLegacy.reason, "no_shared_walk_forward_folds_for_validated_comparison");
   assert.equal(resVsLegacy.shared_fold_count, 0);
   assert.match(resVsLegacy.message, /--force/);
+});
+
+test("concurrent atomic state writes never collide on temp file names and scheduler recovers from corrupt collector-runtime.json", async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "reset-concurrent-state-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+
+  const store = await new SqliteStore(dir).init();
+  t.after(() => store.close());
+  const delivery = await new DeliveryStore(dir).init();
+
+  // 1) 40 concurrent same-tick writes of varying lengths must never collide or leave trailing bytes
+  await Promise.all(
+    Array.from({ length: 40 }, (_, i) =>
+      store.writeState("collector-runtime", {
+        seq: i,
+        pad: i % 2 === 0 ? "x".repeat(4096) : "y",
+      }),
+    ),
+  );
+  await Promise.all(
+    Array.from({ length: 20 }, (_, i) =>
+      delivery.writeState("web-push", {
+        seq: i,
+        pad: i % 2 === 0 ? "a".repeat(2048) : "b",
+      }),
+    ),
+  );
+  const parsedRuntime = await store.readState("collector-runtime");
+  assert.equal(typeof parsedRuntime.seq, "number");
+  const parsedDelivery = await delivery.readState("web-push");
+  assert.equal(typeof parsedDelivery.seq, "number");
+
+  // 2) Corrupt collector-runtime.json with trailing garbage: both collectAndProject and scheduler error path self-heal
+  const runtimePath = path.join(dir, "state", "collector-runtime.json");
+  await fs.writeFile(runtimePath, '{"ok":true}\n905Z",\n}\n', "utf8");
+
+  const baseConfig = await loadConfig();
+  const config = structuredClone(baseConfig);
+  config.runtime.data_dir = dir;
+  config.runtime.run_on_start = false;
+  config.providers = [];
+
+  let capturedState = null;
+  const scheduler = startScheduler({
+    store,
+    config,
+    keepAlive: false,
+    heartbeatIntervalMs: 0,
+    run: async () => {
+      throw new Error("simulated transient provider failure");
+    },
+    afterState: async (ctx) => {
+      capturedState = ctx;
+    },
+  });
+  t.after(() => scheduler.stop());
+
+  // Error path must not crash with SyntaxError when collector-runtime.json is corrupt
+  await scheduler.runNow();
+  assert.equal(capturedState?.status, "failure");
+
+  // Normal collectAndProject self-heals corrupt collector-runtime.json
+  const round = await collectAndProject(store, config, {
+    collect: false,
+    process: false,
+    projectNotifications: false,
+    s3Sync: false,
+    logger: { info() {}, warn() {}, error() {} },
+  });
+  assert.ok(round.runtime_state);
+  const healed = await store.readState("collector-runtime");
+  assert.equal(healed.last_error, null);
 });

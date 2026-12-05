@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 
@@ -36,7 +37,7 @@ export class DeliveryStore {
   async writeState(name, value) {
     await fs.mkdir(this.deliveryDir, { recursive: true });
     const target = this.#filePath(name);
-    const temporary = `${target}.${process.pid}.${Date.now()}.tmp`;
+    const temporary = `${target}.${process.pid}.${randomUUID()}.tmp`;
     await fs.writeFile(
       temporary,
       `${JSON.stringify(value, null, 2)}\n`,

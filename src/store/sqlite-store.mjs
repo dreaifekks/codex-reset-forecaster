@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -742,7 +743,7 @@ export class SqliteStore {
   async #writeJsonAtomically(target, value, { mode = null } = {}) {
     this.#assertWritable("writeJsonAtomically");
     await fs.mkdir(path.dirname(target), { recursive: true });
-    const temporary = `${target}.${process.pid}.${Date.now()}.tmp`;
+    const temporary = `${target}.${process.pid}.${randomUUID()}.tmp`;
     const content = `${JSON.stringify(value, null, 2)}\n`;
     if (mode !== null) {
       await fs.writeFile(temporary, content, { encoding: "utf8", mode });

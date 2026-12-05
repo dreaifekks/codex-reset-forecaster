@@ -140,9 +140,13 @@ export function startScheduler({
   function writeHeartbeat() {
     if (stopped) return currentHeartbeat;
     currentHeartbeat = currentHeartbeat.then(async () => {
-      if (stopped) return;
+      if (stopped || running) return;
       try {
-        const existing = (await store.readState("collector-runtime", null)) ?? {};
+        const existing =
+          (await store.readState("collector-runtime", null).catch((err) => {
+            if (err instanceof SyntaxError) return null;
+            throw err;
+          })) ?? {};
         await store.writeState("collector-runtime", {
           ...existing,
           pid: process.pid,
@@ -277,7 +281,8 @@ export function startScheduler({
       }
     } catch (error) {
       const failedAt = now();
-      const state = (await store.readState("collector-runtime", null)) ?? {};
+      const state =
+        (await store.readState("collector-runtime", null).catch(() => null)) ?? {};
       await notifyFinalState({
         status: "failure",
         pipeline_status: "error",
@@ -301,16 +306,16 @@ export function startScheduler({
     }
   }
 
+  if (config.runtime.run_on_start) void triggerExecute();
+  else schedule();
+
   if (heartbeatIntervalMs > 0) {
     heartbeatTimer = setInterval(() => {
       void writeHeartbeat();
     }, heartbeatIntervalMs);
     if (!keepAlive) heartbeatTimer.unref?.();
-    void writeHeartbeat();
+    if (!running) void writeHeartbeat();
   }
-
-  if (config.runtime.run_on_start) void triggerExecute();
-  else schedule();
 
   return {
     async runNow() {

@@ -784,7 +784,16 @@ export async function collectAndProject(store, config, {
 } = {}) {
   const currentTime = pipelineClock(now, clock);
   const startedAt = currentTime();
-  const previousRuntime = (await store.readState("collector-runtime", null)) ?? {};
+  const previousRuntime =
+    (await store.readState("collector-runtime", null).catch((err) => {
+      if (err instanceof SyntaxError) {
+        logger.warn?.(
+          `collector-runtime.json is corrupt (${err.message}); resetting runtime state`,
+        );
+        return null;
+      }
+      throw err;
+    })) ?? {};
   const previousSnapshot = await store.readPublishedJson("serving-snapshot", null);
 
   await store.writeState("collector-runtime", {

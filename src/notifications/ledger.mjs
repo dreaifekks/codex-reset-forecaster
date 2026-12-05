@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { hashLabel } from "../core/hash.mjs";
@@ -161,7 +162,7 @@ function assertEvent(event, { allowMissingSequence = false } = {}) {
 
 async function writeJsonAtomic(filePath, value) {
   await fs.mkdir(path.dirname(filePath), { recursive: true });
-  const tempPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
+  const tempPath = `${filePath}.tmp.${process.pid}.${randomUUID()}`;
   await fs.writeFile(tempPath, `${JSON.stringify(value, null, 2)}\n`, "utf8");
   await fs.rename(tempPath, filePath);
 }
