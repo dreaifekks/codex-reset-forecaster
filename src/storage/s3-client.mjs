@@ -1,6 +1,8 @@
 import crypto from "node:crypto";
+import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { Readable } from "node:stream";
 
 const EMPTY_SHA256 =
   "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
@@ -95,6 +97,59 @@ function canonicalQueryString(searchParams) {
 
 function sha256Hex(data) {
   return crypto.createHash("sha256").update(data).digest("hex");
+}
+
+async function closeReadStream(stream) {
+  if (!stream) return;
+  if (!stream.destroyed) {
+    stream.destroy();
+  }
+  if (!stream.closed) {
+    await new Promise((resolve) => {
+      if (stream.closed) return resolve();
+      stream.once("close", resolve);
+    });
+  }
+}
+
+export async function hashFileSha256(filePath) {
+  if (typeof filePath !== "string" || filePath.trim().length === 0) {
+    throw new S3Error("S3 upload filePath must be a non-empty string", {
+      code: "S3_UPLOAD_SOURCE_INVALID",
+    });
+  }
+  const absPath = path.resolve(filePath);
+  const stats = await fs.stat(absPath);
+  if (!stats.isFile()) {
+    throw new S3Error(`S3 upload source is not a regular file: ${absPath}`, {
+      code: "S3_UPLOAD_SOURCE_INVALID",
+    });
+  }
+  const hash = crypto.createHash("sha256");
+  let size = 0;
+  const stream = fsSync.createReadStream(absPath);
+  try {
+    for await (const chunk of stream) {
+      hash.update(chunk);
+      size += chunk.length;
+    }
+  } finally {
+    await closeReadStream(stream);
+  }
+  if (size !== stats.size) {
+    throw new S3Error(
+      `S3 upload source size changed while hashing (${absPath}): expected ${stats.size}, read ${size}`,
+      {
+        code: "S3_UPLOAD_SOURCE_CHANGED",
+        transient: true,
+      },
+    );
+  }
+  return {
+    filePath: absPath,
+    size,
+    sha256Hex: hash.digest("hex"),
+  };
 }
 
 function hmacSha256(key, data) {
@@ -481,7 +536,42 @@ export function createS3Client({
     return loadS3Credentials({ credentialsFile, env });
   }
 
-  async function sendRequest(method, key, { body = null, extraHeaders = {} } = {}) {
+  function buildPutHeaders({
+    contentType = "application/octet-stream",
+    metadata = {},
+    contentLength = null,
+  } = {}) {
+    const extraHeaders = {};
+    if (contentType) {
+      extraHeaders["content-type"] = contentType;
+    }
+    if (contentLength !== null && contentLength !== undefined) {
+      extraHeaders["content-length"] = String(contentLength);
+    }
+    if (metadata && typeof metadata === "object") {
+      for (const [rawKey, rawVal] of Object.entries(metadata)) {
+        if (rawVal === undefined || rawVal === null) continue;
+        const safeMetaKey = String(rawKey)
+          .toLowerCase()
+          .replace(/[^a-z0-9_-]/g, "-");
+        if (!safeMetaKey) continue;
+        extraHeaders[`x-amz-meta-${safeMetaKey}`] = String(rawVal).trim();
+      }
+    }
+    return extraHeaders;
+  }
+
+  async function sendSignedRequest(
+    method,
+    key,
+    {
+      body = undefined,
+      createBody = null,
+      payloadHash = EMPTY_SHA256,
+      duplex = undefined,
+      extraHeaders = {},
+    } = {},
+  ) {
     const creds = await resolveCredentials();
     const url = buildS3ObjectUrl({
       endpoint,
@@ -489,12 +579,6 @@ export function createS3Client({
       key,
       forcePathStyle,
     });
-    const bodyBuffer = body === null || body === undefined
-      ? null
-      : Buffer.isBuffer(body)
-        ? body
-        : Buffer.from(body);
-    const payloadHash = bodyBuffer ? sha256Hex(bodyBuffer) : EMPTY_SHA256;
     const signed = signS3Request({
       method,
       url,
@@ -507,12 +591,14 @@ export function createS3Client({
       now: now(),
     });
 
+    const requestBody = typeof createBody === "function" ? createBody() : body;
     let response;
     try {
       response = await fetchFn(url, {
         method,
         headers: signed.headers,
-        body: bodyBuffer ?? undefined,
+        ...(requestBody !== undefined ? { body: requestBody } : {}),
+        ...(duplex ? { duplex } : {}),
         signal: AbortSignal.timeout(timeoutMs),
       });
     } catch (error) {
@@ -531,9 +617,24 @@ export function createS3Client({
     return response;
   }
 
+  async function sendRequest(method, key, { body = null, extraHeaders = {} } = {}) {
+    const bodyBuffer = body === null || body === undefined
+      ? null
+      : Buffer.isBuffer(body)
+        ? body
+        : Buffer.from(body);
+    const payloadHash = bodyBuffer ? sha256Hex(bodyBuffer) : EMPTY_SHA256;
+    return sendSignedRequest(method, key, {
+      body: bodyBuffer ?? undefined,
+      payloadHash,
+      extraHeaders,
+    });
+  }
+
   async function headObject(key) {
     const response = await sendRequest("HEAD", key);
     if (response.status === 404) {
+      await response.body?.cancel?.().catch(() => {});
       return {
         exists: false,
         key,
@@ -546,6 +647,7 @@ export function createS3Client({
       };
     }
     if (!response.ok) {
+      await response.body?.cancel?.().catch(() => {});
       throw new S3Error(`S3 HEAD ${key} failed with HTTP ${response.status}`, {
         status: response.status,
         code: `S3_HTTP_${response.status}`,
@@ -557,6 +659,7 @@ export function createS3Client({
     const contentLength = rawLength !== null && /^\d+$/.test(rawLength.trim())
       ? Number(rawLength.trim())
       : null;
+    await response.body?.cancel?.().catch(() => {});
     return {
       exists: true,
       key,
@@ -629,30 +732,7 @@ export function createS3Client({
     };
   }
 
-  async function putObject(
-    key,
-    buffer,
-    { contentType = "application/octet-stream", metadata = {} } = {},
-  ) {
-    const payload = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer);
-    const extraHeaders = {};
-    if (contentType) {
-      extraHeaders["content-type"] = contentType;
-    }
-    if (metadata && typeof metadata === "object") {
-      for (const [rawKey, rawVal] of Object.entries(metadata)) {
-        if (rawVal === undefined || rawVal === null) continue;
-        const safeMetaKey = String(rawKey)
-          .toLowerCase()
-          .replace(/[^a-z0-9_-]/g, "-");
-        if (!safeMetaKey) continue;
-        extraHeaders[`x-amz-meta-${safeMetaKey}`] = String(rawVal).trim();
-      }
-    }
-    const response = await sendRequest("PUT", key, {
-      body: payload,
-      extraHeaders,
-    });
+  async function handlePutResponse(key, size, response) {
     if (!response.ok) {
       const snippet = await response.text().catch(() => "");
       const detail = snippet ? `: ${snippet.slice(0, 200).replace(/\s+/g, " ").trim()}` : "";
@@ -663,12 +743,71 @@ export function createS3Client({
         transient: isTransientStatus(response.status),
       });
     }
+    await response.body?.cancel?.().catch(() => {});
     return {
       key,
       etag: normalizeEtag(response.headers.get("etag")),
-      size: payload.length,
+      size,
       status: response.status,
     };
+  }
+
+  async function putObjectFromFile(
+    key,
+    filePath,
+    { contentType = "application/octet-stream", metadata = {} } = {},
+  ) {
+    const { filePath: absPath, size, sha256Hex: payloadHash } =
+      await hashFileSha256(filePath);
+    const extraHeaders = buildPutHeaders({
+      contentType,
+      metadata,
+      contentLength: size,
+    });
+    let fileStream = null;
+    const createBody = size === 0
+      ? () => Buffer.alloc(0)
+      : () => {
+          fileStream = fsSync.createReadStream(absPath);
+          return Readable.toWeb(fileStream);
+        };
+    const duplex = size === 0 ? undefined : "half";
+    try {
+      const response = await sendSignedRequest("PUT", key, {
+        createBody,
+        payloadHash,
+        duplex,
+        extraHeaders,
+      });
+      return await handlePutResponse(key, size, response);
+    } finally {
+      await closeReadStream(fileStream);
+    }
+  }
+
+  async function putObject(
+    key,
+    buffer,
+    { contentType = "application/octet-stream", metadata = {} } = {},
+  ) {
+    if (
+      buffer &&
+      typeof buffer === "object" &&
+      !Buffer.isBuffer(buffer) &&
+      !ArrayBuffer.isView(buffer) &&
+      !(buffer instanceof ArrayBuffer) &&
+      typeof buffer.filePath === "string"
+    ) {
+      return putObjectFromFile(key, buffer.filePath, { contentType, metadata });
+    }
+    const payload = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer);
+    const extraHeaders = buildPutHeaders({ contentType, metadata });
+    const response = await sendSignedRequest("PUT", key, {
+      body: payload,
+      payloadHash: sha256Hex(payload),
+      extraHeaders,
+    });
+    return handlePutResponse(key, payload.length, response);
   }
 
   return {
@@ -679,5 +818,6 @@ export function createS3Client({
     headObject,
     getObject,
     putObject,
+    putObjectFromFile,
   };
 }

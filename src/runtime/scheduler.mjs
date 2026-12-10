@@ -295,13 +295,11 @@ export function startScheduler({
       logger.error?.(`collector round failed: ${error.stack ?? error.message}`);
     } finally {
       running = false;
+      store.clearRecordCaches?.();
       schedule(preferredNextRunAt);
       await writeHeartbeat();
       if (localSucceeded) {
         triggerBackgroundS3Sync();
-      }
-      if (!currentS3Sync) {
-        store.clearRecordCaches?.();
       }
     }
   }

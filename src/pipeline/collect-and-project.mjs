@@ -52,6 +52,7 @@ import {
   syncS3AfterCollectorRound,
   syncS3ModelPull,
 } from "../storage/s3-sync.mjs";
+import { cleanupStaleTempEntries } from "../storage/temp-cleanup.mjs";
 
 const CORE_SIGNAL_ROLES = new Set([
   "official",
@@ -1189,6 +1190,10 @@ export async function runCollectorS3Sync(store, config, {
   }
   const currentTime = pipelineClock(now, clock);
 
+  if (store?.root && !store.readOnly) {
+    await cleanupStaleTempEntries(store.root, { logger });
+  }
+
   let s3ModelPull = null;
   let reprojected = null;
   if (config.runtime?.s3_sync?.model_pull_enabled === true) {
@@ -1209,6 +1214,14 @@ export async function runCollectorS3Sync(store, config, {
           `[s3-sync] post-activation re-projection failed: ${error.message}`,
         );
       }
+    }
+    if (
+      s3ModelPull?.status &&
+      !["unchanged", "not_found", "transient_error", "download_error", "error"].includes(
+        s3ModelPull.status,
+      )
+    ) {
+      store.clearRecordCaches?.();
     }
   }
 

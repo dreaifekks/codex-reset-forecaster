@@ -394,8 +394,9 @@ test("scripts/ci-ssh.sh writes restricted SSH config and mode-0600 private key",
 });
 
 test("compose.yaml and GitHub Actions workflows uphold CI/CD and image parameterization contracts", async () => {
-  const [composeText, ciYaml, releaseYaml, dockerfile] = await Promise.all([
+  const [composeText, envExampleText, ciYaml, releaseYaml, dockerfile] = await Promise.all([
     fs.readFile(path.join(projectRoot, "compose.yaml"), "utf8"),
+    fs.readFile(path.join(projectRoot, ".env.example"), "utf8"),
     fs.readFile(path.join(projectRoot, ".github", "workflows", "ci.yml"), "utf8"),
     fs.readFile(path.join(projectRoot, ".github", "workflows", "release.yml"), "utf8"),
     fs.readFile(path.join(projectRoot, "Dockerfile"), "utf8"),
@@ -414,6 +415,10 @@ test("compose.yaml and GitHub Actions workflows uphold CI/CD and image parameter
   ]) {
     assert.ok(composeText.includes(svc), `compose.yaml missing service ${svc}`);
   }
+  assert.match(composeText, /mem_limit:\s*"\$\{RESET_COLLECTOR_MEMORY_LIMIT:-1024m\}"/);
+  assert.match(composeText, /COLLECTOR_NODE_OPTIONS:---max-old-space-size=768/);
+  assert.match(envExampleText, /^RESET_COLLECTOR_MEMORY_LIMIT=1024m$/m);
+  assert.match(envExampleText, /^COLLECTOR_NODE_OPTIONS="--max-old-space-size=768 --disable-warning=ExperimentalWarning"$/m);
 
   assert.match(dockerfile, /org\.opencontainers\.image\.source="https:\/\/github\.com\/dreaifekks\/codex-reset-forecaster"/);
   assert.match(dockerfile, /org\.opencontainers\.image\.licenses="Apache-2\.0"/);

@@ -7,6 +7,7 @@ import { DatabaseSync, backup } from "./node-sqlite.mjs";
 import { assertCanonicalRecord } from "../core/validate-record.mjs";
 import { sha256, stableStringify } from "../core/hash.mjs";
 import { repairJsonlDirectory } from "./jsonl-repair.mjs";
+import { cleanupStaleTempEntries } from "../storage/temp-cleanup.mjs";
 
 export const CANONICAL_RECORD_TYPES = Object.freeze([
   "raw_observation",
@@ -698,6 +699,7 @@ export class SqliteStore {
       backupDir: this.corruptTailsDir,
       logger: this.logger,
     });
+    await cleanupStaleTempEntries(this.root, { logger: this.logger });
     this.#openWritableDb();
     return this;
   }

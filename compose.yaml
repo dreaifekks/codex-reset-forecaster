@@ -58,7 +58,7 @@ services:
     restart: unless-stopped
     user: "${RESET_UID:-1000}:${RESET_GID:-1000}"
     read_only: true
-    mem_limit: "${RESET_COLLECTOR_MEMORY_LIMIT:-512m}"
+    mem_limit: "${RESET_COLLECTOR_MEMORY_LIMIT:-1024m}"
     cap_drop:
       - ALL
     security_opt:
@@ -67,7 +67,7 @@ services:
       - /tmp:size=64m,mode=1777
     command: ["node", "src/collector.mjs"]
     environment:
-      NODE_OPTIONS: "${COLLECTOR_NODE_OPTIONS:---max-old-space-size=384 --disable-warning=ExperimentalWarning}"
+      NODE_OPTIONS: "${COLLECTOR_NODE_OPTIONS:---max-old-space-size=768 --disable-warning=ExperimentalWarning}"
       RESET_SEMANTIC_ASSISTANCE_ENABLED: "${RESET_SEMANTIC_ASSISTANCE_ENABLED:-false}"
       RESET_SEMANTIC_ASSISTANCE_BASE_URL: "${RESET_SEMANTIC_ASSISTANCE_BASE_URL:-https://tokenflux.dev/v1}"
       RESET_SEMANTIC_ASSISTANCE_MODEL: "${RESET_SEMANTIC_ASSISTANCE_MODEL:-deepseek-flash}"

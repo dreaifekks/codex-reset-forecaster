@@ -34,12 +34,15 @@ import {
   canonicalUriPath,
   createS3Client,
   encodeRfc3986,
+  hashFileSha256,
   loadS3Credentials,
   normalizeAndValidateS3Prefix,
 } from "../src/storage/s3-client.mjs";
 import {
+  createTarGzPacker,
   extractTarGzToDirectory,
   packDirectoryToTarGz,
+  packDirectoryToTarGzFile,
 } from "../src/storage/tar-archive.mjs";
 import {
   backupSnapshotToS3,
@@ -47,8 +50,13 @@ import {
   pullAndPublishModelFromS3,
   pushDatasetToS3,
   restoreSnapshotFromS3,
+  syncS3AfterCollectorRound,
   syncS3ModelPull,
 } from "../src/storage/s3-sync.mjs";
+import {
+  cleanupStaleTempEntries,
+  DEFAULT_STALE_TEMP_MAX_AGE_MS,
+} from "../src/storage/temp-cleanup.mjs";
 import {
   createPublicationLedger,
   publicationDeliveryKey,
@@ -2676,4 +2684,491 @@ test("tar-archive supports extract tempParentDir (with read-only fallback) and s
   } finally {
     await fs.chmod(roParent, 0o755).catch(() => {});
   }
+});
+
+test("self-healing temp GC sweeps stale owned temp dirs on writable startup and backup while protecting active dirs, symlinks, business dirs, and read-only mounts", async (t) => {
+  const rootTmp = await fs.mkdtemp(path.join(os.tmpdir(), "reset-temp-gc-"));
+  t.after(() => fs.rm(rootTmp, { recursive: true, force: true }));
+
+  const dataDir = path.join(rootTmp, "data");
+  const businessDirs = ["canonical", "state", "published", "models", "delivery", "blobs"];
+  for (const dir of businessDirs) {
+    await fs.mkdir(path.join(dataDir, dir), { recursive: true });
+    await fs.writeFile(path.join(dataDir, dir, "keep.txt"), `${dir}\n`, "utf8");
+  }
+  await fs.writeFile(path.join(dataDir, ".keep"), "keep\n", "utf8");
+  await fs.mkdir(path.join(dataDir, ".tmp-unrelated-custom"), { recursive: true });
+
+  const nowMs = Date.now();
+  const staleTime = new Date(nowMs - DEFAULT_STALE_TEMP_MAX_AGE_MS - 3_600_000);
+  const freshTime = new Date(nowMs - 60_000);
+
+  async function makeTimedDir(name, dirTime, childFile = null, childTime = dirTime) {
+    const full = path.join(dataDir, name);
+    await fs.mkdir(full, { recursive: true });
+    if (childFile) {
+      const childPath = path.join(full, childFile);
+      await fs.writeFile(childPath, "payload\n", "utf8");
+      await fs.utimes(childPath, childTime, childTime);
+    }
+    await fs.utimes(full, dirTime, dirTime);
+    return full;
+  }
+
+  const staleNames = [
+    ".tmp-tar-stale01",
+    ".tmp-s3-sqlite-backup-stale02",
+    ".tmp-s3-model-pull-stale03",
+    ".s3-restore-staging-stale04",
+  ];
+  await makeTimedDir(staleNames[0], staleTime, "archive.tar.gz", staleTime);
+  await makeTimedDir(staleNames[1], staleTime, "canonical.sqlite", staleTime);
+  await makeTimedDir(staleNames[2], staleTime, "manifest.json", staleTime);
+  await makeTimedDir(staleNames[3], staleTime);
+
+  // Pre-restore rollback dirs must NEVER be auto-deleted even when old
+  await makeTimedDir(".s3-restore-rollback-keep05", staleTime);
+
+  // Active / fresh temp directories MUST be protected (including old parent with fresh child)
+  await makeTimedDir(".tmp-tar-fresh01", freshTime, "archive.tar.gz", freshTime);
+  await makeTimedDir(".tmp-tar-active-child", staleTime, "archive.tar.gz", freshTime);
+  await makeTimedDir(".tmp-s3-sqlite-backup-fresh02", freshTime, "canonical.sqlite", freshTime);
+
+  // Symlink using an owned prefix MUST be skipped without touching its target
+  const symlinkTarget = path.join(rootTmp, "external-target.txt");
+  await fs.writeFile(symlinkTarget, "do-not-delete\n", "utf8");
+  await fs.symlink(symlinkTarget, path.join(dataDir, ".tmp-tar-symlink"));
+
+  // 1. Read-only SqliteStore.init() on a 0o555 dataDir must not throw or remove anything
+  await fs.chmod(dataDir, 0o555);
+  try {
+    const roStore = await new SqliteStore(dataDir, {
+      readOnly: true,
+      logger: silentLogger(),
+    }).init();
+    roStore.close();
+
+    const roGc = await cleanupStaleTempEntries(dataDir, { logger: silentLogger() });
+    assert.deepEqual(roGc.removed, []);
+    assert.deepEqual(roGc.errors, []);
+  } finally {
+    await fs.chmod(dataDir, 0o755);
+  }
+  for (const name of staleNames) {
+    assert.ok((await fs.lstat(path.join(dataDir, name))).isDirectory());
+  }
+
+  // 2. Writable SqliteStore.init() sweeps all stale owned temp dirs and preserves active/business/symlink
+  const infoLogs = [];
+  const rwStore = await new SqliteStore(dataDir, {
+    logger: {
+      info(msg) {
+        infoLogs.push(String(msg));
+      },
+      warn() {},
+      error() {},
+    },
+  }).init();
+  t.after(() => rwStore.close());
+
+  const remaining = new Set(await fs.readdir(dataDir));
+  for (const name of staleNames) {
+    assert.equal(remaining.has(name), false, `stale temp dir ${name} must be removed on writable init`);
+  }
+  for (const protectedName of [
+    ...businessDirs,
+    ".keep",
+    ".tmp-unrelated-custom",
+    ".s3-restore-rollback-keep05",
+    ".tmp-tar-fresh01",
+    ".tmp-tar-active-child",
+    ".tmp-s3-sqlite-backup-fresh02",
+    ".tmp-tar-symlink",
+  ]) {
+    assert.equal(remaining.has(protectedName), true, `${protectedName} must be preserved`);
+  }
+  assert.equal(await fs.readFile(symlinkTarget, "utf8"), "do-not-delete\n");
+  assert.ok(infoLogs.some((line) => line.includes("[temp-gc] removed 4 stale temp entries")));
+
+  // 3. backupSnapshotToS3 also sweeps stale orphans before packing and leaves zero new temp leftovers
+  const staleBeforeBackup = ".tmp-tar-stale-pre-backup";
+  await makeTimedDir(staleBeforeBackup, staleTime, "archive.tar.gz", staleTime);
+  await rwStore.writeState("collector-runtime", { last_status: "completed" });
+  const mock = await startMockS3Server();
+  t.after(() => mock.close());
+  const cfg = await loadConfig({
+    overrides: {
+      runtime: {
+        data_dir: dataDir,
+        s3_sync: {
+          enabled: true,
+          endpoint: mock.endpoint,
+          bucket: "gc-bucket",
+          prefix: "crf/",
+          force_path_style: true,
+        },
+      },
+    },
+  });
+  const s3Client = createS3Client({
+    endpoint: mock.endpoint,
+    region: "auto",
+    bucket: "gc-bucket",
+    forcePathStyle: true,
+    credentials: {
+      accessKeyId: "AKIA_TEST_KEY",
+      secretAccessKey: "SECRET_TEST_KEY_0123456789",
+    },
+  });
+  const backupRes = await backupSnapshotToS3(dataDir, cfg, {
+    now: new Date("2026-07-22T18:00:00.000Z"),
+    client: s3Client,
+    logger: silentLogger(),
+  });
+  assert.equal(backupRes.ok, true);
+  const afterBackup = new Set(await fs.readdir(dataDir));
+  assert.equal(afterBackup.has(staleBeforeBackup), false, "backupSnapshotToS3 must sweep stale temp dirs");
+  assert.equal(afterBackup.has(".tmp-tar-fresh01"), true, "fresh temp dir must stay protected during backup");
+});
+
+test("streaming S3 putObjectFromFile / putObject({filePath}) signs SigV4 SHA-256 + Content-Length, streams with duplex=half, and cleans up temp archives on error", async (t) => {
+  const rootTmp = await fs.mkdtemp(path.join(os.tmpdir(), "reset-s3-stream-put-"));
+  t.after(() => fs.rm(rootTmp, { recursive: true, force: true }));
+
+  const mock = await startMockS3Server();
+  t.after(() => mock.close());
+
+  const observedFetches = [];
+  const client = createS3Client({
+    endpoint: mock.endpoint,
+    region: "auto",
+    bucket: "stream-bucket",
+    forcePathStyle: true,
+    credentials: {
+      accessKeyId: "AKIA_TEST_KEY",
+      secretAccessKey: "SECRET_TEST_KEY_0123456789",
+    },
+    fetchFn: async (url, init) => {
+      observedFetches.push({
+        method: init.method,
+        duplex: init.duplex,
+        headers: { ...init.headers },
+        isBuffer: Buffer.isBuffer(init.body),
+        isReadableStream: init.body instanceof ReadableStream,
+      });
+      return fetch(url, init);
+    },
+  });
+
+  // 1. packDirectoryToTarGzFile drops staging dir immediately and double-finish does not wipe archive
+  const srcDir = path.join(rootTmp, "src");
+  await fs.mkdir(path.join(srcDir, "state"), { recursive: true });
+  await fs.writeFile(path.join(srcDir, "state", "data.bin"), Buffer.alloc(128 * 1024, 0x5a));
+
+  const packer = createTarGzPacker({ tempParentDir: rootTmp });
+  await packer.addDirectory(srcDir);
+  const packed = await packer.finishToFile();
+  try {
+    const workDirEntries = await fs.readdir(path.dirname(packed.archivePath));
+    assert.deepEqual(workDirEntries, ["archive.tar.gz"], "stage/ must be removed before upload starts");
+    await assert.rejects(() => packer.finishToFile(), /already called/);
+    assert.ok((await fs.stat(packed.archivePath)).isFile(), "second finish() error must not delete live archive");
+
+    const expectedHash = await hashFileSha256(packed.archivePath);
+    assert.equal(expectedHash.size, packed.size);
+
+    const putRes = await client.putObjectFromFile("crf/snapshots/streamed.tar.gz", packed.archivePath, {
+      contentType: "application/gzip",
+      metadata: { source: "stream-test" },
+    });
+    assert.equal(putRes.size, packed.size);
+    assert.ok(putRes.etag);
+
+    const lastFetch = observedFetches.at(-1);
+    assert.equal(lastFetch.method, "PUT");
+    assert.equal(lastFetch.duplex, "half");
+    assert.equal(lastFetch.isBuffer, false);
+    assert.equal(lastFetch.isReadableStream, true);
+    assert.equal(lastFetch.headers["content-length"], String(packed.size));
+    assert.equal(lastFetch.headers["x-amz-content-sha256"], expectedHash.sha256Hex);
+
+    const stored = mock.objects.get("stream-bucket/crf/snapshots/streamed.tar.gz");
+    assert.deepEqual(stored.body, await fs.readFile(packed.archivePath));
+    assert.equal(stored.metadata["x-amz-meta-source"], "stream-test");
+
+    // Also verify putObject(key, { filePath }) delegates cleanly to streaming upload
+    const putAlias = await client.putObject(
+      "crf/snapshots/streamed-alias.tar.gz",
+      { filePath: packed.archivePath },
+      { contentType: "application/gzip" },
+    );
+    assert.equal(putAlias.size, packed.size);
+    assert.equal(observedFetches.at(-1).isReadableStream, true);
+  } finally {
+    await packed.cleanup();
+  }
+  const tarLeftovers = (await fs.readdir(rootTmp)).filter((name) => name.startsWith(".tmp-tar-"));
+  assert.deepEqual(tarLeftovers, [], "packed.cleanup() must remove .tmp-tar-* workdir");
+
+  // 2. Zero-byte file upload via putObjectFromFile
+  const emptyFile = path.join(rootTmp, "empty.bin");
+  await fs.writeFile(emptyFile, "");
+  const emptyPut = await client.putObjectFromFile("crf/empty.bin", emptyFile);
+  assert.equal(emptyPut.size, 0);
+  assert.equal(observedFetches.at(-1).headers["content-length"], "0");
+  assert.equal(
+    observedFetches.at(-1).headers["x-amz-content-sha256"],
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  );
+
+  // 3. Invalid non-file source rejected before network call
+  await assert.rejects(
+    () => client.putObjectFromFile("crf/dir.bin", srcDir),
+    (err) => err.code === "S3_UPLOAD_SOURCE_INVALID",
+  );
+
+  // 4. Backup failure on HTTP 503 cleans up temporary tar archive + closes handles, and retry succeeds
+  const liveDir = path.join(rootTmp, "live-503");
+  const liveStore = await new SqliteStore(liveDir, { logger: silentLogger() }).init();
+  t.after(() => liveStore.close());
+  await liveStore.writeState("collector-runtime", { last_status: "completed" });
+
+  const backupCfg = await loadConfig({
+    overrides: {
+      runtime: {
+        data_dir: liveDir,
+        s3_sync: {
+          enabled: true,
+          endpoint: mock.endpoint,
+          bucket: "stream-bucket",
+          prefix: "crf/",
+          force_path_style: true,
+        },
+      },
+    },
+  });
+
+  mock.setFailMode("503");
+  await assert.rejects(
+    () =>
+      backupSnapshotToS3(liveDir, backupCfg, {
+        now: new Date("2026-07-22T18:00:00.000Z"),
+        client,
+        logger: silentLogger(),
+      }),
+    (err) => err.status === 503 && err.transient === true,
+  );
+  const leftoversAfter503 = (await fs.readdir(liveDir)).filter(
+    (name) => name.startsWith(".tmp-tar-") || name.startsWith(".tmp-s3-sqlite-backup-"),
+  );
+  assert.deepEqual(leftoversAfter503, [], "failed streaming upload must leave zero temp dirs behind");
+
+  // Server recovers -> retry succeeds cleanly
+  mock.setFailMode(null);
+  const retryRes = await backupSnapshotToS3(liveDir, backupCfg, {
+    now: new Date("2026-07-22T18:10:00.000Z"),
+    client,
+    logger: silentLogger(),
+  });
+  assert.equal(retryRes.ok, true);
+  const leftoversAfterRetry = (await fs.readdir(liveDir)).filter(
+    (name) => name.startsWith(".tmp-tar-") || name.startsWith(".tmp-s3-sqlite-backup-"),
+  );
+  assert.deepEqual(leftoversAfterRetry, []);
+
+  // 5. Large file early-403 response preserves S3/R2 XML error detail before closing stream
+  const bigFile = path.join(rootTmp, "big-early-403.bin");
+  await fs.writeFile(bigFile, Buffer.alloc(8 * 1024 * 1024, 0x37));
+  const early403Server = http.createServer((_req, res) => {
+    res.writeHead(403, { "content-type": "application/xml" });
+    res.end("<Error><Code>SignatureDoesNotMatch</Code><Message>bad sig</Message></Error>");
+  });
+  await new Promise((resolve) => early403Server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => early403Server.close(resolve)));
+  const early403Client = createS3Client({
+    endpoint: `http://127.0.0.1:${early403Server.address().port}`,
+    region: "auto",
+    bucket: "stream-bucket",
+    forcePathStyle: true,
+    credentials: {
+      accessKeyId: "AKIA_TEST_KEY",
+      secretAccessKey: "SECRET_TEST_KEY_0123456789",
+    },
+  });
+  await assert.rejects(
+    () => early403Client.putObjectFromFile("crf/big.bin", bigFile),
+    (err) => err.status === 403 && /SignatureDoesNotMatch/.test(err.message),
+    "early 403 on large streaming upload must retain server XML error detail",
+  );
+
+  // 6. packDirectoryToTarGzFile helper cleans up when cleaned explicitly
+  const helperPacked = await packDirectoryToTarGzFile(srcDir, { tempParentDir: rootTmp });
+  assert.ok(helperPacked.size > 0);
+  await helperPacked.cleanup();
+  assert.deepEqual(
+    (await fs.readdir(rootTmp)).filter((name) => name.startsWith(".tmp-tar-")),
+    [],
+  );
+});
+
+test("scheduler and syncS3AfterCollectorRound release SqliteStore record caches before background S3 sync and snapshot backup", async (t) => {
+  const rootTmp = await fs.mkdtemp(path.join(os.tmpdir(), "reset-cache-release-"));
+  t.after(() => fs.rm(rootTmp, { recursive: true, force: true }));
+
+  const mock = await startMockS3Server();
+  t.after(() => mock.close());
+
+  // Part A: scheduler clears record caches AFTER local round and BEFORE launching background S3 sync,
+  // and clears again after background S3 sync finishes.
+  const schedDir = path.join(rootTmp, "sched");
+  const schedStore = await new SqliteStore(schedDir, { logger: silentLogger() }).init();
+  t.after(() => schedStore.close());
+  const events = [];
+  const origClear = schedStore.clearRecordCaches.bind(schedStore);
+  schedStore.clearRecordCaches = () => {
+    events.push("clearRecordCaches");
+    return origClear();
+  };
+
+  const schedConfig = await loadConfig({
+    overrides: {
+      runtime: {
+        data_dir: schedDir,
+        run_on_start: false,
+        scheduler_interval_minutes: 10,
+        s3_sync: {
+          enabled: true,
+          endpoint: mock.endpoint,
+          bucket: "cache-bucket",
+        },
+      },
+    },
+  });
+
+  let releaseS3;
+  const s3Gate = new Promise((resolve) => {
+    releaseS3 = resolve;
+  });
+
+  const scheduler = startScheduler({
+    store: schedStore,
+    config: schedConfig,
+    now: () => new Date("2026-07-22T18:30:00.000Z"),
+    logger: silentLogger(),
+    heartbeatIntervalMs: 0,
+    keepAlive: false,
+    run: async () => {
+      events.push("localRun");
+      return {
+        status: "completed",
+        forecast: { prediction: { record_id: "pred_cache_test" } },
+        runtime_state: { last_run_duration_ms: 5 },
+      };
+    },
+    runS3Sync: async () => {
+      events.push("s3SyncStart");
+      await s3Gate;
+      events.push("s3SyncEnd");
+      return {
+        model_pull: { status: "unchanged" },
+        dataset: { status: "skipped" },
+        snapshot: { status: "skipped" },
+      };
+    },
+  });
+
+  await scheduler.runNow();
+  assert.equal(scheduler.s3SyncRunning, true);
+  assert.deepEqual(
+    events,
+    ["localRun", "clearRecordCaches", "s3SyncStart"],
+    "clearRecordCaches MUST run before triggerBackgroundS3Sync starts",
+  );
+
+  releaseS3();
+  scheduler.stop();
+  await scheduler.waitForIdle();
+  assert.deepEqual(
+    events,
+    ["localRun", "clearRecordCaches", "s3SyncStart", "s3SyncEnd", "clearRecordCaches"],
+    "clearRecordCaches MUST also run after background S3 sync completes",
+  );
+
+  // Part B: syncS3AfterCollectorRound clears record caches after dataset_push and right before snapshot backup
+  const syncDir = path.join(rootTmp, "sync-round");
+  const syncStore = await new SqliteStore(syncDir, { logger: silentLogger() }).init();
+  t.after(() => syncStore.close());
+  const now = new Date("2026-07-22T18:00:00.000Z");
+  const syncConfig = await loadConfig({
+    overrides: {
+      runtime: {
+        data_dir: syncDir,
+        s3_sync: {
+          enabled: true,
+          endpoint: mock.endpoint,
+          bucket: "cache-bucket",
+          prefix: "crf/",
+          force_path_style: true,
+          dataset_push_interval_minutes: 60,
+          snapshot_push_interval_minutes: 60,
+        },
+      },
+      model: {
+        outcome_coverage_providers: ["demo"],
+      },
+    },
+  });
+
+  await new FixtureProvider({
+    items: generateDemoHistory({ now, days: 28 }),
+    name: "demo",
+    now: () => now,
+  }).collect(syncStore);
+  await processRecords(syncStore, syncConfig, { now });
+  await syncStore.writeState("collector-runtime", { last_status: "completed" });
+
+  const syncEvents = [];
+  const origSyncClear = syncStore.clearRecordCaches.bind(syncStore);
+  syncStore.clearRecordCaches = () => {
+    syncEvents.push("clearRecordCaches");
+    return origSyncClear();
+  };
+
+  const baseClient = createS3Client({
+    endpoint: mock.endpoint,
+    region: "auto",
+    bucket: "cache-bucket",
+    forcePathStyle: true,
+    credentials: {
+      accessKeyId: "AKIA_TEST_KEY",
+      secretAccessKey: "SECRET_TEST_KEY_0123456789",
+    },
+  });
+  const spyClient = {
+    ...baseClient,
+    async putObjectFromFile(key, filePath, opts) {
+      syncEvents.push(`put:${key}`);
+      return baseClient.putObjectFromFile(key, filePath, opts);
+    },
+  };
+
+  const syncSummary = await syncS3AfterCollectorRound(syncStore, syncConfig, {
+    now,
+    client: spyClient,
+    logger: silentLogger(),
+  });
+  assert.equal(syncSummary.dataset.status, "pushed");
+  assert.equal(syncSummary.snapshot.status, "pushed");
+
+  const idxDatasetPut = syncEvents.indexOf("put:crf/datasets/latest.tar.gz");
+  const idxSnapshotPut = syncEvents.indexOf("put:crf/snapshots/state-latest.tar.gz");
+  assert.ok(idxDatasetPut > 0, "dataset upload must occur after cache clear");
+  assert.ok(
+    syncEvents.slice(0, idxDatasetPut).includes("clearRecordCaches"),
+    "record caches must be cleared before dataset tar/upload",
+  );
+  assert.ok(
+    syncEvents.slice(idxDatasetPut + 1, idxSnapshotPut).includes("clearRecordCaches"),
+    "record caches must be cleared between dataset_push and snapshot backup",
+  );
 });

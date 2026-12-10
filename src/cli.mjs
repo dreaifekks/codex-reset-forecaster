@@ -42,7 +42,7 @@ function output(value) {
 }
 
 function printHelp() {
-  process.stdout.write(`Codex Reset Forecaster CLI (v0.9.1 — Three-Plane Architecture)
+  process.stdout.write(`Codex Reset Forecaster CLI (v0.9.2 — Three-Plane Architecture)
 
 Commands:
   demo-seed [--now ISO]

@@ -87,6 +87,7 @@ export function createTarGzPacker({
   tempParentDir = null,
 } = {}) {
   let workDirPromise = null;
+  let cleanupPromise = null;
   let workDirPath = null;
   let stagingDirPath = null;
   let finished = false;
@@ -127,12 +128,20 @@ export function createTarGzPacker({
   }
 
   async function cleanup() {
-    const dir = workDirPath;
-    workDirPath = null;
-    stagingDirPath = null;
-    if (dir) {
-      await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+    if (!cleanupPromise) {
+      cleanupPromise = (async () => {
+        if (workDirPromise) {
+          await workDirPromise.catch(() => {});
+        }
+        const dir = workDirPath;
+        workDirPath = null;
+        stagingDirPath = null;
+        if (dir) {
+          await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+        }
+      })();
     }
+    return cleanupPromise;
   }
 
   async function ensureDir(archiveDirPath) {
@@ -269,22 +278,52 @@ export function createTarGzPacker({
     };
   }
 
+  async function buildArchiveFile() {
+    const staging = await ensureStagingDir();
+    const archivePath = path.join(workDirPath, "archive.tar.gz");
+    let tarMembers;
+    if (orderedDepth2.length > 0 && orderedDepth2.length <= 500) {
+      tarMembers = orderedDepth2;
+    } else if (orderedDepth1.length > 0) {
+      tarMembers = orderedDepth1;
+    } else {
+      const topEntries = (await fs.readdir(staging)).sort();
+      tarMembers = topEntries.length > 0 ? topEntries : ["."];
+    }
+    await runTar(["-czf", archivePath, "-C", staging, ...tarMembers]);
+    if (stagingDirPath) {
+      const toRemove = stagingDirPath;
+      stagingDirPath = null;
+      await fs.rm(toRemove, { recursive: true, force: true }).catch(() => {});
+    }
+    const stat = await fs.stat(archivePath);
+    return { archivePath, size: stat.size };
+  }
+
+  async function finishToFile() {
+    if (finished) throw new Error("Tar packer finish() already called");
+    finished = true;
+    try {
+      const { archivePath, size } = await buildArchiveFile();
+      return {
+        archivePath,
+        size,
+        files,
+        directories,
+        uncompressedBytes,
+        cleanup,
+      };
+    } catch (error) {
+      await cleanup();
+      throw error;
+    }
+  }
+
   async function finish() {
     if (finished) throw new Error("Tar packer finish() already called");
     finished = true;
     try {
-      const staging = await ensureStagingDir();
-      const archivePath = path.join(workDirPath, "archive.tar.gz");
-      let tarMembers;
-      if (orderedDepth2.length > 0 && orderedDepth2.length <= 500) {
-        tarMembers = orderedDepth2;
-      } else if (orderedDepth1.length > 0) {
-        tarMembers = orderedDepth1;
-      } else {
-        const topEntries = (await fs.readdir(staging)).sort();
-        tarMembers = topEntries.length > 0 ? topEntries : ["."];
-      }
-      await runTar(["-czf", archivePath, "-C", staging, ...tarMembers]);
+      const { archivePath } = await buildArchiveFile();
       const buffer = await fs.readFile(archivePath);
       return {
         buffer,
@@ -298,21 +337,40 @@ export function createTarGzPacker({
   }
 
   function abort() {
-    if (!finished) {
-      finished = true;
-      void cleanup();
-    }
+    finished = true;
+    return cleanup();
   }
 
   return {
     addDirectory,
     addFile,
     finish,
+    finishToFile,
     abort,
     get stats() {
       return { files, directories, uncompressedBytes };
     },
   };
+}
+
+export async function packDirectoryToTarGzFile(
+  sourceDir,
+  {
+    filter = null,
+    topLevelOrder = null,
+    maxFiles = DEFAULT_MAX_FILES,
+    maxTotalBytes = DEFAULT_MAX_TOTAL_BYTES,
+    tempParentDir = null,
+  } = {},
+) {
+  const packer = createTarGzPacker({ maxFiles, maxTotalBytes, tempParentDir });
+  try {
+    await packer.addDirectory(sourceDir, { filter, topLevelOrder });
+    return await packer.finishToFile();
+  } catch (error) {
+    await packer.abort();
+    throw error;
+  }
 }
 
 export async function packDirectoryToTarGz(
@@ -331,7 +389,7 @@ export async function packDirectoryToTarGz(
     const result = await packer.finish();
     return result.buffer;
   } catch (error) {
-    packer.abort();
+    await packer.abort();
     throw error;
   }
 }

@@ -24,9 +24,10 @@ import {
   DEFAULT_MAX_FILES,
   DEFAULT_MAX_TOTAL_BYTES,
   extractTarGzToDirectory,
-  packDirectoryToTarGz,
+  packDirectoryToTarGzFile,
   sanitizeArchiveEntryPath,
 } from "./tar-archive.mjs";
+import { cleanupStaleTempEntries } from "./temp-cleanup.mjs";
 
 export const S3_SYNC_STATE_NAME = "s3-sync";
 export const S3_SYNC_STATE_SCHEMA_VERSION = "s3-sync-state/1";
@@ -109,6 +110,14 @@ function isLocalTransientFsError(error) {
     typeof error.code === "string" &&
     LOCAL_TRANSIENT_FS_ERROR_CODES.has(error.code),
   );
+}
+
+async function uploadArchiveFile(s3, key, archivePath, options) {
+  if (typeof s3.putObjectFromFile === "function") {
+    return s3.putObjectFromFile(key, archivePath, options);
+  }
+  const buffer = await fs.readFile(archivePath);
+  return s3.putObject(key, buffer, options);
 }
 
 export function createS3ClientFromConfig(
@@ -362,25 +371,27 @@ export async function pushDatasetToS3(
   const s3 = client ?? createS3ClientFromConfig(config, clientOptions);
   const keys = s3ObjectKeys(config?.runtime?.s3_sync?.prefix ?? "");
   const workDir = await fs.mkdtemp(path.join(os.tmpdir(), "reset-s3-dataset-push-"));
+  let packed = null;
   try {
     const exported = await exportTrainingBundle(store, config, {
       outputDir: workDir,
       now: pushTime,
       ...(minimumTrainingDays !== undefined ? { minimumTrainingDays } : {}),
     });
-    const archive = await packDirectoryToTarGz(workDir, {
+    const outcomes = await store.all("reset_outcome");
+    const outcomeFingerprint = computeConfirmedOutcomeFingerprint(outcomes);
+    store.clearRecordCaches?.();
+    packed = await packDirectoryToTarGzFile(workDir, {
       filter: nonTempFilter,
       tempParentDir: store?.root ? path.resolve(store.root) : null,
     });
-    const putResult = await s3.putObject(keys.dataset, archive, {
+    const putResult = await uploadArchiveFile(s3, keys.dataset, packed.archivePath, {
       contentType: "application/gzip",
       metadata: {
         "schema-version": exported.manifest.schema_version,
         "knowledge-cutoff": exported.manifest.knowledge_cutoff,
       },
     });
-    const outcomes = await store.all("reset_outcome");
-    const outcomeFingerprint = computeConfirmedOutcomeFingerprint(outcomes);
     return {
       ok: true,
       key: keys.dataset,
@@ -392,7 +403,10 @@ export async function pushDatasetToS3(
       outcome_fingerprint: outcomeFingerprint,
     };
   } finally {
-    await fs.rm(workDir, { recursive: true, force: true });
+    if (packed) {
+      await packed.cleanup();
+    }
+    await fs.rm(workDir, { recursive: true, force: true }).catch(() => {});
   }
 }
 
@@ -463,29 +477,33 @@ export async function pushModelBundleToS3(
   const validated = await validateLocalModelBundleBasic(bundleDir);
   const s3 = client ?? createS3ClientFromConfig(config, clientOptions);
   const keys = s3ObjectKeys(config?.runtime?.s3_sync?.prefix ?? "");
-  const archive = await packDirectoryToTarGz(validated.bundleDir, {
+  const packed = await packDirectoryToTarGzFile(validated.bundleDir, {
     filter: nonTempFilter,
   });
-  const putResult = await s3.putObject(keys.model, archive, {
-    contentType: "application/gzip",
-    metadata: {
-      "schema-version": validated.manifest.schema_version,
-      "model-version": validated.model.model_version,
-      "artifact-hash": validated.model.artifact_hash,
+  try {
+    const putResult = await uploadArchiveFile(s3, keys.model, packed.archivePath, {
+      contentType: "application/gzip",
+      metadata: {
+        "schema-version": validated.manifest.schema_version,
+        "model-version": validated.model.model_version,
+        "artifact-hash": validated.model.artifact_hash,
+        architecture: validated.model.architecture,
+      },
+    });
+    return {
+      ok: true,
+      key: keys.model,
+      etag: putResult.etag,
+      size: putResult.size,
+      model_version: validated.model.model_version,
+      artifact_hash: validated.model.artifact_hash,
       architecture: validated.model.architecture,
-    },
-  });
-  return {
-    ok: true,
-    key: keys.model,
-    etag: putResult.etag,
-    size: putResult.size,
-    model_version: validated.model.model_version,
-    artifact_hash: validated.model.artifact_hash,
-    architecture: validated.model.architecture,
-    compute_backend: validated.model.compute_backend,
-    validation_status: validated.model.validation_status,
-  };
+      compute_backend: validated.model.compute_backend,
+      validation_status: validated.model.validation_status,
+    };
+  } finally {
+    await packed.cleanup();
+  }
 }
 
 export async function pullAndPublishModelFromS3(
@@ -646,6 +664,7 @@ export async function backupSnapshotToS3(
     maxTotalBytes = DEFAULT_MAX_TOTAL_BYTES,
     client = null,
     clientOptions = {},
+    logger = console,
     beforeSqliteBackup = null,
     tempDir = null,
   } = {},
@@ -686,6 +705,13 @@ export async function backupSnapshotToS3(
 
   const s3 = client ?? createS3ClientFromConfig(config, clientOptions);
   const keys = s3ObjectKeys(config?.runtime?.s3_sync?.prefix ?? "");
+
+  await cleanupStaleTempEntries(
+    typeof tempDir === "string" && tempDir.trim().length > 0
+      ? path.resolve(tempDir.trim())
+      : absDataDir,
+    { logger },
+  );
 
   // Stream into gzip in fixed hot-backup order:
   //   1. state/, delivery/, models/
@@ -786,9 +812,16 @@ export async function backupSnapshotToS3(
     });
     coreFiles += publishedAdded.files;
 
-    packed = await packer.finish();
+    if (coreFiles === 0) {
+      throw new Error(
+        `Refusing to upload empty snapshot from ${absDataDir}: zero packable core runtime files found` +
+        (botFiles > 0 ? ` (found ${botFiles} bot file(s), which cannot replace core /data state)` : ""),
+      );
+    }
+
+    packed = await packer.finishToFile();
   } catch (error) {
-    packer.abort();
+    await packer.abort();
     throw error;
   } finally {
     if (sqliteSnapshotDir) {
@@ -796,34 +829,31 @@ export async function backupSnapshotToS3(
     }
   }
 
-  if (coreFiles === 0) {
-    throw new Error(
-      `Refusing to upload empty snapshot from ${absDataDir}: zero packable core runtime files found` +
-      (botFiles > 0 ? ` (found ${botFiles} bot file(s), which cannot replace core /data state)` : ""),
-    );
+  try {
+    const putResult = await uploadArchiveFile(s3, keys.snapshot, packed.archivePath, {
+      contentType: "application/gzip",
+      metadata: {
+        "backed-up-at": backupTime.toISOString(),
+        "file-count": String(packed.files),
+        "core-file-count": String(coreFiles),
+      },
+    });
+    return {
+      ok: true,
+      key: keys.snapshot,
+      etag: putResult.etag,
+      size: putResult.size,
+      files: packed.files,
+      core_files: coreFiles,
+      bot_files: botFiles,
+      uncompressed_bytes: packed.uncompressedBytes,
+      bots_backed_up: botsBackedUp,
+      data_dir: absDataDir,
+      backed_up_at: backupTime.toISOString(),
+    };
+  } finally {
+    await packed.cleanup();
   }
-
-  const putResult = await s3.putObject(keys.snapshot, packed.buffer, {
-    contentType: "application/gzip",
-    metadata: {
-      "backed-up-at": backupTime.toISOString(),
-      "file-count": String(packed.files),
-      "core-file-count": String(coreFiles),
-    },
-  });
-  return {
-    ok: true,
-    key: keys.snapshot,
-    etag: putResult.etag,
-    size: putResult.size,
-    files: packed.files,
-    core_files: coreFiles,
-    bot_files: botFiles,
-    uncompressed_bytes: packed.uncompressedBytes,
-    bots_backed_up: botsBackedUp,
-    data_dir: absDataDir,
-    backed_up_at: backupTime.toISOString(),
-  };
 }
 
 async function copyDirectoryContents(srcDir, dstDir) {
@@ -1051,6 +1081,15 @@ export async function restoreSnapshotFromS3(
   const s3 = client ?? createS3ClientFromConfig(config, clientOptions);
   const keys = s3ObjectKeys(config?.runtime?.s3_sync?.prefix ?? "");
   const downloaded = await s3.getObject(keys.snapshot);
+
+  if (targetExisted) {
+    await cleanupStaleTempEntries(absTarget, { logger });
+  }
+  for (const botTarget of resolvedBotTargets) {
+    if (botTarget.existed) {
+      await cleanupStaleTempEntries(botTarget.absBotDir, { logger });
+    }
+  }
 
   const swapPlans = [];
   try {
@@ -1519,6 +1558,7 @@ export async function syncS3AfterCollectorRound(
 
   // 1. Dataset push check
   if (datasetInterval > 0) {
+    let attemptedDatasetPush = false;
     try {
       const currentOutcomes = outcomes ?? (await store.all("reset_outcome"));
       const currentFingerprint = computeConfirmedOutcomeFingerprint(currentOutcomes);
@@ -1532,6 +1572,7 @@ export async function syncS3AfterCollectorRound(
         currentFingerprint !== state.last_dataset_outcome_fingerprint;
 
       if (dueByInterval || dueByOutcomes) {
+        attemptedDatasetPush = true;
         const pushed = await pushDatasetToS3(store, config, {
           now: at,
           client: getClient(),
@@ -1556,6 +1597,10 @@ export async function syncS3AfterCollectorRound(
       state.last_error = errorSummary("dataset_push", error, nowIso);
       await writeSyncState(store, state, nowIso).catch(() => {});
       summary.dataset = { status: "error", error: error.message };
+    } finally {
+      if (attemptedDatasetPush) {
+        store.clearRecordCaches?.();
+      }
     }
   }
 
@@ -1563,9 +1608,12 @@ export async function syncS3AfterCollectorRound(
   if (snapshotInterval > 0) {
     try {
       if (intervalElapsed(state.last_snapshot_push_at, snapshotInterval, nowMs)) {
+        // backupSnapshotToS3 is pure disk I/O; drop cached records from V8 heap first.
+        store.clearRecordCaches?.();
         const pushed = await backupSnapshotToS3(store.root, config, {
           now: at,
           client: getClient(),
+          logger,
         });
         state.last_snapshot_push_at = nowIso;
         state.last_snapshot_etag = pushed.etag;
