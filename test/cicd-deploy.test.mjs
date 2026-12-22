@@ -425,6 +425,7 @@ test("compose.yaml and GitHub Actions workflows uphold CI/CD and image parameter
 
   // CI workflow checks.
   assert.match(ciYaml, /branches:\s*\n\s*-\s*master/);
+  assert.match(ciYaml, /workflow_dispatch:/);
   assert.match(ciYaml, /contents:\s*read/);
   assert.match(ciYaml, /npm run validate/);
   assert.match(ciYaml, /npm test/);
@@ -442,4 +443,27 @@ test("compose.yaml and GitHub Actions workflows uphold CI/CD and image parameter
   assert.match(releaseYaml, /packages:\s*write/);
   assert.match(releaseYaml, /scripts\/ci-ssh\.sh/);
   assert.match(releaseYaml, /scripts\/deploy\.sh ci/);
+
+  // Release CI reuse & parallel check-environment contracts.
+  const verifyJobSection = releaseYaml.slice(
+    releaseYaml.indexOf("  verify-and-publish:"),
+    releaseYaml.indexOf("  check-environment:"),
+  );
+  assert.match(verifyJobSection, /actions:\s*read/);
+  assert.match(verifyJobSection, /id:\s*ci-reuse/);
+  assert.match(verifyJobSection, /if:\s*steps\.ci-reuse\.outputs\.reuse\s*!=\s*'true'/);
+  const ciReuseIdx = releaseYaml.indexOf("id: ci-reuse");
+  const fallbackValidateIdx = releaseYaml.indexOf("npm run validate && npm test");
+  const loginIdx = releaseYaml.indexOf("docker/login-action@v3");
+  const pushIdx = releaseYaml.indexOf("docker push");
+  assert.ok(ciReuseIdx > 0 && fallbackValidateIdx > ciReuseIdx);
+  assert.ok(loginIdx > fallbackValidateIdx && pushIdx > loginIdx);
+
+  const checkEnvSection = releaseYaml.slice(
+    releaseYaml.indexOf("  check-environment:"),
+    releaseYaml.indexOf("  deploy:"),
+  );
+  assert.doesNotMatch(checkEnvSection, /needs:\s*verify-and-publish/);
+  const deploySection = releaseYaml.slice(releaseYaml.indexOf("  deploy:"));
+  assert.match(deploySection, /needs:\s*\n\s*-\s*verify-and-publish\s*\n\s*-\s*check-environment/);
 });

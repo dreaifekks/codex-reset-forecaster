@@ -4,7 +4,7 @@ import fs from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import test from "node:test";
+import test, { after } from "node:test";
 import { promisify } from "node:util";
 import { loadConfig, projectRoot } from "../src/core/config.mjs";
 import { hashLabel } from "../src/core/hash.mjs";
@@ -67,11 +67,16 @@ async function writeJson(filePath, value, mode = null) {
   if (mode !== null) await fs.chmod(filePath, mode);
 }
 
-async function seedTrainedStore(t, { days = 42, extraOverrides = {} } = {}) {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "reset-rev-seed-"));
-  t.after(() => fs.rm(dir, { recursive: true, force: true }));
-  const now = new Date("2026-07-22T18:00:00.000Z");
-  const config = await loadConfig({
+const seedTemplateCache = new Map();
+const seedTemplateDirs = [];
+after(async () => {
+  await Promise.all(
+    seedTemplateDirs.map((d) => fs.rm(d, { recursive: true, force: true })),
+  );
+});
+
+function buildSeedConfig(dir, extraOverrides = {}) {
+  return loadConfig({
     overrides: {
       runtime: {
         data_dir: dir,
@@ -97,23 +102,66 @@ async function seedTrainedStore(t, { days = 42, extraOverrides = {} } = {}) {
       ...(extraOverrides.providers ? { providers: extraOverrides.providers } : {}),
     },
   });
-  const store = await new SqliteStore(dir).init();
-  await new FixtureProvider({
-    items: generateDemoHistory({ now, days }),
-    name: "demo",
-    now: () => now,
-  }).collect(store);
-  await processRecords(store, config, { now });
+}
 
+async function seedTrainedStore(t, { days = 42, extraOverrides = {} } = {}) {
+  const now = new Date("2026-07-22T18:00:00.000Z");
+  const cacheKey = JSON.stringify({ days, extraOverrides });
+  let templatePromise = seedTemplateCache.get(cacheKey);
+  if (!templatePromise) {
+    templatePromise = (async () => {
+      const tplDir = await fs.mkdtemp(path.join(os.tmpdir(), "reset-rev-seed-tpl-"));
+      seedTemplateDirs.push(tplDir);
+      const tplConfig = await buildSeedConfig(tplDir, extraOverrides);
+      const tplStore = await new SqliteStore(tplDir).init();
+      try {
+        await new FixtureProvider({
+          items: generateDemoHistory({ now, days }),
+          name: "demo",
+          now: () => now,
+        }).collect(tplStore);
+        await processRecords(tplStore, tplConfig, { now });
+
+        const tplDatasetDir = path.join(tplDir, "tmp-dataset");
+        const tplBundleDir = path.join(tplDir, "tmp-bundle");
+        await exportTrainingBundle(tplStore, tplConfig, { outputDir: tplDatasetDir, now });
+        const tplTrained = await trainModelBundleFromDataset({
+          datasetDir: tplDatasetDir,
+          outputDir: tplBundleDir,
+          now,
+        });
+        return { tplDir, tplTrained };
+      } finally {
+        tplStore.close();
+      }
+    })();
+    seedTemplateCache.set(cacheKey, templatePromise);
+  }
+
+  const { tplDir, tplTrained } = await templatePromise;
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "reset-rev-seed-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  await fs.cp(tplDir, dir, { recursive: true });
+  const config = await buildSeedConfig(dir, extraOverrides);
+  const store = await new SqliteStore(dir).init();
+  t.after(() => store.close?.());
   const datasetDir = path.join(dir, "tmp-dataset");
   const bundleDir = path.join(dir, "tmp-bundle");
-  await exportTrainingBundle(store, config, { outputDir: datasetDir, now });
-  const trained = await trainModelBundleFromDataset({
-    datasetDir,
-    outputDir: bundleDir,
+  const trained = structuredClone(tplTrained);
+  if (trained && typeof trained === "object") {
+    if ("output_dir" in trained) trained.output_dir = bundleDir;
+    if ("bundle_dir" in trained) trained.bundle_dir = bundleDir;
+    if ("dataset_dir" in trained) trained.dataset_dir = datasetDir;
+  }
+  return {
+    dir,
+    store,
+    config,
     now,
-  });
-  return { dir, store, config, now, datasetDir, bundleDir, trained };
+    datasetDir,
+    bundleDir,
+    trained,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -267,8 +315,28 @@ test("Item 2: forecaster-collector keeps event loop alive without immediate exit
   child.stdout.on("data", (chunk) => { stdout += chunk.toString(); });
   child.stderr.on("data", (chunk) => { stderr += chunk.toString(); });
 
-  // Wait 900ms — previously collector exited immediately in ~60ms because timers were unref()'d!
-  await new Promise((resolve) => setTimeout(resolve, 900));
+  // Wait for startup log (up to 2s) plus 250ms alive check (>4x the ~60ms premature-exit regression).
+  await new Promise((resolve) => {
+    if (/forecaster-collector started/.test(stdout)) {
+      resolve();
+      return;
+    }
+    const timer = setTimeout(resolve, 2000);
+    const onData = () => {
+      if (/forecaster-collector started/.test(stdout)) {
+        clearTimeout(timer);
+        child.stdout.off("data", onData);
+        resolve();
+      }
+    };
+    child.stdout.on("data", onData);
+    child.once("exit", () => {
+      clearTimeout(timer);
+      child.stdout.off("data", onData);
+      resolve();
+    });
+  });
+  await new Promise((resolve) => setTimeout(resolve, 250));
   assert.equal(
     child.exitCode,
     null,

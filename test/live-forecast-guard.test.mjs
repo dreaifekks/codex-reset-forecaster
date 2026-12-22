@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import test from "node:test";
+import test, { after } from "node:test";
 import { loadConfig } from "../src/core/config.mjs";
 import { addHours } from "../src/core/time.mjs";
 import { generateDemoHistory } from "../src/demo/history.mjs";
@@ -105,14 +105,18 @@ test("guard policy rejects invalid configuration thresholds and non-finite snaps
   );
 });
 
-test("publishModelBundle preserves the active model and collector preserves last-good snapshot when the live guard blocks", async (t) => {
-  const directory = await fs.mkdtemp(path.join(
-    os.tmpdir(),
-    "reset-forecaster-live-guard-",
-  ));
-  t.after(() => fs.rm(directory, { recursive: true, force: true }));
-  const config = await loadConfig({ overrides: {
-    runtime: { data_dir: directory },
+const LIVE_GUARD_NOW = new Date("2026-07-29T04:00:00.000Z");
+let baseSeedTemplatePromise = null;
+const baseSeedTemplateDirs = [];
+after(async () => {
+  await Promise.all(
+    baseSeedTemplateDirs.map((d) => fs.rm(d, { recursive: true, force: true })),
+  );
+});
+
+function buildLiveGuardConfig(dataDir) {
+  return loadConfig({ overrides: {
+    runtime: { data_dir: dataDir },
     model: {
       max_iterations: 450,
       minimum_outcomes: 3,
@@ -120,19 +124,58 @@ test("publishModelBundle preserves the active model and collector preserves last
       live_forecast_promotion_guard: { enabled: true },
     },
   } });
-  const store = await new SqliteStore(directory).init();
-  const now = new Date("2026-07-29T04:00:00.000Z");
-  await new FixtureProvider({
-    items: generateDemoHistory({ now, days: 84 }),
-    name: "demo",
-    now: () => now,
-  }).collect(store);
-  await processRecords(store, config, { now });
+}
 
-  const datasetA = path.join(directory, "tmp-dataset-a");
-  const bundleA = path.join(directory, "tmp-bundle-a");
-  await exportTrainingBundle(store, config, { outputDir: datasetA, now });
-  await trainModelBundleFromDataset({ datasetDir: datasetA, outputDir: bundleA, now });
+async function cloneLiveGuardSeed(t, prefix) {
+  if (!baseSeedTemplatePromise) {
+    baseSeedTemplatePromise = (async () => {
+      const tplDir = await fs.mkdtemp(path.join(
+        os.tmpdir(),
+        "reset-forecaster-live-guard-tpl-",
+      ));
+      baseSeedTemplateDirs.push(tplDir);
+      const tplConfig = await buildLiveGuardConfig(tplDir);
+      const tplStore = await new SqliteStore(tplDir).init();
+      try {
+        await new FixtureProvider({
+          items: generateDemoHistory({ now: LIVE_GUARD_NOW, days: 84 }),
+          name: "demo",
+          now: () => LIVE_GUARD_NOW,
+        }).collect(tplStore);
+        await processRecords(tplStore, tplConfig, { now: LIVE_GUARD_NOW });
+
+        const tplDatasetA = path.join(tplDir, "tmp-dataset-a");
+        const tplBundleA = path.join(tplDir, "tmp-bundle-a");
+        await exportTrainingBundle(tplStore, tplConfig, { outputDir: tplDatasetA, now: LIVE_GUARD_NOW });
+        await trainModelBundleFromDataset({ datasetDir: tplDatasetA, outputDir: tplBundleA, now: LIVE_GUARD_NOW });
+        return tplDir;
+      } finally {
+        tplStore.close();
+      }
+    })();
+  }
+  const tplDir = await baseSeedTemplatePromise;
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  await fs.cp(tplDir, directory, { recursive: true });
+  const config = await buildLiveGuardConfig(directory);
+  const store = await new SqliteStore(directory).init();
+  t.after(() => store.close?.());
+  return {
+    directory,
+    config,
+    store,
+    now: LIVE_GUARD_NOW,
+    datasetA: path.join(directory, "tmp-dataset-a"),
+    bundleA: path.join(directory, "tmp-bundle-a"),
+  };
+}
+
+test("publishModelBundle preserves the active model and collector preserves last-good snapshot when the live guard blocks", async (t) => {
+  const { directory, config, store, now, bundleA } = await cloneLiveGuardSeed(
+    t,
+    "reset-forecaster-live-guard-",
+  );
   const firstPublish = await publishModelBundle(store, config, {
     bundleDir: bundleA,
     now,
@@ -210,33 +253,10 @@ test("publishModelBundle preserves the active model and collector preserves last
 });
 
 test("cold bootstrap rejection never persists active-model.json or calibration-profiles.json", async (t) => {
-  const directory = await fs.mkdtemp(path.join(
-    os.tmpdir(),
+  const { config, store, now, bundleA: bundleDir } = await cloneLiveGuardSeed(
+    t,
     "reset-forecaster-cold-guard-",
-  ));
-  t.after(() => fs.rm(directory, { recursive: true, force: true }));
-  const config = await loadConfig({ overrides: {
-    runtime: { data_dir: directory },
-    model: {
-      max_iterations: 450,
-      minimum_outcomes: 3,
-      outcome_coverage_providers: ["demo"],
-      live_forecast_promotion_guard: { enabled: true },
-    },
-  } });
-  const store = await new SqliteStore(directory).init();
-  const now = new Date("2026-07-29T04:00:00.000Z");
-  await new FixtureProvider({
-    items: generateDemoHistory({ now, days: 84 }),
-    name: "demo",
-    now: () => now,
-  }).collect(store);
-  await processRecords(store, config, { now });
-
-  const datasetDir = path.join(directory, "tmp-dataset");
-  const bundleDir = path.join(directory, "tmp-bundle");
-  await exportTrainingBundle(store, config, { outputDir: datasetDir, now });
-  await trainModelBundleFromDataset({ datasetDir, outputDir: bundleDir, now });
+  );
 
   const publish = await publishModelBundle(store, config, {
     bundleDir,
