@@ -25,6 +25,7 @@ jobs:
     permissions:
       contents: read
       packages: write
+      actions: read
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
       sha: ${{ steps.commit.outputs.sha }}
@@ -85,20 +86,9 @@ jobs:
             echo "short_sha=${SHA:0:7}"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Setup Node.js 22
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: npm
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Validate code, tests, scripts, and Compose configuration
+      - name: Check whitespace, shell scripts, and Compose configuration
         run: |
           set -euo pipefail
-          npm run validate
-          npm test
           git diff --check
           bash -n scripts/*.sh
           docker compose --profile telegram --profile telegram-en config -q
@@ -120,6 +110,122 @@ jobs:
         env:
           IMAGE: ${{ steps.meta.outputs.image }}
         run: ./scripts/container-smoke-test.sh "$IMAGE"
+
+      - name: Check verified CI run for this SHA
+        id: ci-reuse
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_SHA: ${{ steps.commit.outputs.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          node - <<'JS'
+          const fs = require("node:fs");
+
+          const apiBase = (process.env.GITHUB_API_URL || "https://api.github.com").replace(/\/+$/, "");
+          const repo = process.env.REPO;
+          const targetSha = process.env.TARGET_SHA;
+          const token = process.env.GH_TOKEN;
+          const outputPath = process.env.GITHUB_OUTPUT;
+          const initialDelayMs = Number(process.env.CI_REUSE_INITIAL_DELAY_MS ?? 5000);
+          const pollIntervalMs = Number(process.env.CI_REUSE_POLL_INTERVAL_MS ?? 10000);
+          const maxWaitMs = Number(process.env.CI_REUSE_MAX_WAIT_MS ?? 120000);
+          const activeStatuses = new Set(["queued", "in_progress", "waiting", "requested", "pending"]);
+          const allowedEvents = new Set(["push", "workflow_dispatch"]);
+
+          const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+          function writeReuse(value) {
+            if (outputPath) {
+              fs.appendFileSync(outputPath, `reuse=${value}\n`);
+            } else {
+              console.log(`reuse=${value}`);
+            }
+          }
+
+          async function ghGet(url) {
+            const res = await fetch(url, {
+              headers: {
+                Authorization: `Bearer ${token}`,
+                Accept: "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+              },
+            });
+            if (!res.ok) {
+              throw new Error(`GitHub API ${res.status} for ${url}`);
+            }
+            return res.json();
+          }
+
+          async function fetchRuns() {
+            const data = await ghGet(
+              `${apiBase}/repos/${repo}/actions/workflows/ci.yml/runs?head_sha=${encodeURIComponent(targetSha)}&per_page=20`,
+            );
+            return (data.workflow_runs || []).filter((run) => allowedEvents.has(run.event));
+          }
+
+          async function runHasPassedFastVerify(runId) {
+            const data = await ghGet(
+              `${apiBase}/repos/${repo}/actions/runs/${runId}/jobs?filter=latest&per_page=50`,
+            );
+            return (data.jobs || []).some(
+              (job) =>
+                job.name === "fast-verify" &&
+                job.status === "completed" &&
+                job.conclusion === "success",
+            );
+          }
+
+          (async () => {
+            try {
+              if (!repo || !targetSha || !token) {
+                writeReuse("false");
+                return;
+              }
+              let runs = await fetchRuns();
+              if (runs.length === 0) {
+                await sleep(initialDelayMs);
+                runs = await fetchRuns();
+              }
+
+              const deadline = Date.now() + maxWaitMs;
+              while (true) {
+                for (const run of runs) {
+                  if (run.status === "completed" && run.conclusion === "success") {
+                    if (await runHasPassedFastVerify(run.id)) {
+                      writeReuse("true");
+                      return;
+                    }
+                  }
+                }
+                const hasActive = runs.some((run) => activeStatuses.has(run.status));
+                if (!hasActive || Date.now() >= deadline) {
+                  writeReuse("false");
+                  return;
+                }
+                await sleep(Math.min(pollIntervalMs, Math.max(0, deadline - Date.now())));
+                runs = await fetchRuns();
+              }
+            } catch (err) {
+              console.log(`::notice::CI reuse check failed (${err.message}); falling back to local validation.`);
+              writeReuse("false");
+            }
+          })();
+          JS
+
+      - name: Setup Node.js 22
+        if: steps.ci-reuse.outputs.reuse != 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies
+        if: steps.ci-reuse.outputs.reuse != 'true'
+        run: npm ci
+
+      - name: Validate code and unit tests (fallback when SHA lacks verified CI)
+        if: steps.ci-reuse.outputs.reuse != 'true'
+        run: npm run validate && npm test
 
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v3
@@ -145,7 +251,6 @@ jobs:
           fi
 
   check-environment:
-    needs: verify-and-publish
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

@@ -10,7 +10,7 @@
   },
   "scripts": {
     "validate": "node --disable-warning=ExperimentalWarning scripts/validate.mjs",
-    "test": "node --disable-warning=ExperimentalWarning --test --test-reporter=spec",
+    "test": "node --disable-warning=ExperimentalWarning scripts/run-tests.mjs",
     "test:coverage": "node --disable-warning=ExperimentalWarning --test --experimental-test-coverage",
     "start": "node src/web-server.mjs",
     "start:web": "node src/web-server.mjs",
