@@ -35,8 +35,7 @@ function latestByAvailability(records, cutoff, availableAt, { requireCreatedAt =
   const cutoffMs = timestampMillis(cutoff);
   if (!Object.isFrozen(records)) {
     const selected = new Map();
-    for (let index = 0; index < records.length; index += 1) {
-      const record = records[index];
+    for (const record of records) {
       const available = availableAt(record);
       if (
         !available ||
