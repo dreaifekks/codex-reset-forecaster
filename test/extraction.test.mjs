@@ -2461,6 +2461,7 @@ test("review-gate extraction regressions: narrow completed scope, enjoy next hou
   assert.ok(primarySig && companionSig);
   assert.equal(companionSig.data.claim.asserted_time_range.start, "2026-12-25T19:00:00.000Z");
   const primaryOutcome = {
+    status: "confirmed",
     data: {
       occurred_time_range: {
         start: "2026-12-25T18:00:00.000Z",
@@ -2478,4 +2479,74 @@ test("review-gate extraction regressions: narrow completed scope, enjoy next hou
     }),
     true,
   );
+
+  // 6. Round 2 standalone narrow-scope clause must NOT classify as platform.
+  const standaloneProObs = observationForConfig(
+    "Codex limits have been reset. For Pro users only.",
+    "standalone-pro-only",
+    authorityConfig,
+    {
+      publishedAt: "2026-12-25T18:17:00.000Z",
+      firstSeenAt: "2026-12-25T18:17:00.000Z",
+    },
+  );
+  const standaloneProSigs = extractSignals(standaloneProObs, authorityConfig);
+  assert.equal(standaloneProSigs.length, 1);
+  assert.equal(standaloneProSigs[0].data.claim.phase, "completed");
+  assert.notEqual(standaloneProSigs[0].data.claim.scope.population, "platform");
+
+  // 7. Round 2 compound post: narrow scope only in future clause must NOT poison completed primary.
+  const compoundFutureNarrowObs = observationForConfig(
+    "Codex limits have been reset for all paid users. Another reset for Pro users only in an hour.",
+    "compound-future-narrow",
+    authorityConfig,
+    {
+      publishedAt: "2026-12-25T18:17:00.000Z",
+      firstSeenAt: "2026-12-25T18:17:00.000Z",
+    },
+  );
+  const compoundFutureNarrowSigs = extractSignals(compoundFutureNarrowObs, authorityConfig);
+  const primaryPaidSig = compoundFutureNarrowSigs.find((s) => s.data.claim.phase === "completed");
+  assert.ok(primaryPaidSig);
+  assert.equal(primaryPaidSig.data.claim.scope.population, "platform");
+
+  // 8. Round 2 future gift announcements must classify as scheduled, never completed.
+  for (const [slug, text] of [
+    ["enjoy-next-few-minutes", "Enjoy another Codex reset in the next few minutes."],
+    ["enjoy-couple-hours", "Enjoy another Codex reset in a couple of hours."],
+  ]) {
+    const giftObs = observationForConfig(text, slug, authorityConfig, {
+      publishedAt: "2026-12-25T18:17:00.000Z",
+      firstSeenAt: "2026-12-25T18:17:00.000Z",
+    });
+    const giftSigs = extractSignals(giftObs, authorityConfig);
+    assert.equal(giftSigs.length, 1, `${slug} should extract one signal`);
+    assert.equal(giftSigs[0].data.claim.phase, "scheduled", `${slug} must be scheduled`);
+  }
+
+  // 9. Round 2 conditional future reset must NOT classify as scheduled or completed.
+  const conditionalObs = observationForConfig(
+    "If demand stays high, the Codex reset will land by 4pm PST.",
+    "conditional-future-reset",
+    authorityConfig,
+    {
+      publishedAt: "2026-12-25T18:17:00.000Z",
+      firstSeenAt: "2026-12-25T18:17:00.000Z",
+    },
+  );
+  const conditionalFutureSigs = extractSignals(conditionalObs, authorityConfig);
+  assert.equal(conditionalFutureSigs.length, 1);
+  assert.equal(conditionalFutureSigs[0].data.claim.phase, "rumor");
+
+  // 10. Round 2 non-quota password reset with tomorrow must yield zero quota_reset signals.
+  const passwordTomorrowObs = observationForConfig(
+    "Codex users, reset your password tomorrow.",
+    "password-reset-tomorrow",
+    authorityConfig,
+    {
+      publishedAt: "2026-12-25T18:17:00.000Z",
+      firstSeenAt: "2026-12-25T18:17:00.000Z",
+    },
+  );
+  assert.equal(extractSignals(passwordTomorrowObs, authorityConfig).length, 0);
 });

@@ -172,31 +172,28 @@ function evaluate(prepared, weights, lambda, priors, needHessian) {
         if (hess) addRank1(hess, h * (1 - h), x);
         continue;
       }
+      if (exposures.every((a) => a <= 0)) continue;
       let cumH = 0;
       const hs = new Float64Array(xs.length);
       const ws = new Float64Array(xs.length);
-      let s1 = 0;
-      let diffH = 0;
+      const etas = new Float64Array(xs.length);
       for (let k = 0; k < xs.length; k += 1) {
         const eta = dot(weights, xs[k]);
         const a = exposures[k];
         const h = sigmoid(eta);
         const sp = softplus(eta);
+        etas[k] = eta;
         hs[k] = h;
         ws[k] = a * h;
-        s1 += ws[k];
         cumH += a * sp;
-        // For eta < -10, softplus(eta) - sigmoid(eta) ≈ 0.5 * exp(2*eta) without cancellation.
-        diffH += a * (eta < -10 ? 0.5 * h * h : sp - h);
-      }
-      if (cumH <= 0) continue;
-      const v = new Float64Array(d);
-      for (let k = 0; k < xs.length; k += 1) {
-        const w = ws[k];
-        const xk = xs[k];
-        for (let r = 0; r < d; r += 1) v[r] += w * xk[r];
       }
       if (cumH > 1e-5) {
+        const v = new Float64Array(d);
+        for (let k = 0; k < xs.length; k += 1) {
+          const w = ws[k];
+          const xk = xs[k];
+          for (let r = 0; r < d; r += 1) v[r] += w * xk[r];
+        }
         const S = Math.exp(-cumH);
         const P = -Math.expm1(-cumH);
         const cRatio = S / P;
@@ -209,24 +206,63 @@ function evaluate(prepared, weights, lambda, priors, needHessian) {
           }
         }
       } else {
-        // Exact small-cumH Taylor series with Cauchy-Schwarz pair form to avoid 1 - 1 cancellation.
-        const cRatio = 1 / cumH - 0.5 + cumH / 12;
-        nll -= Math.log(cumH) - 0.5 * cumH + (cumH * cumH) / 24;
-        for (let r = 0; r < d; r += 1) grad[r] -= cRatio * v[r];
-        if (hess && s1 > 0) {
-          const pairScale = -1 / (s1 * cumH);
+        // Log-space exact small-cumH Taylor expansion: finite & non-dropping for ALL eta in (-Inf, +Inf).
+        const logAsp = new Float64Array(xs.length);
+        const logAh = new Float64Array(xs.length);
+        let maxLogAsp = -Infinity;
+        for (let k = 0; k < xs.length; k += 1) {
+          const a = exposures[k];
+          if (a <= 0) {
+            logAsp[k] = -Infinity;
+            logAh[k] = -Infinity;
+            continue;
+          }
+          const eta = etas[k];
+          const logA = Math.log(a);
+          const logSpVal = eta > -20 ? Math.log(softplus(eta)) : eta - 0.5 * Math.exp(eta);
+          const logSigVal = eta >= 0 ? -softplus(-eta) : eta - softplus(eta);
+          logAsp[k] = logA + logSpVal;
+          logAh[k] = logA + logSigVal;
+          if (logAsp[k] > maxLogAsp) maxLogAsp = logAsp[k];
+        }
+        let expSum = 0;
+        for (let k = 0; k < xs.length; k += 1) {
+          if (exposures[k] > 0) expSum += Math.exp(logAsp[k] - maxLogAsp);
+        }
+        const logCumH = maxLogAsp + Math.log(expSum);
+        const safeCumH = Math.exp(logCumH);
+        const qs = new Float64Array(xs.length);
+        const qBar = new Float64Array(d);
+        let qSum = 0;
+        for (let k = 0; k < xs.length; k += 1) {
+          if (exposures[k] <= 0) continue;
+          const q = Math.exp(logAh[k] - logCumH);
+          qs[k] = q;
+          qSum += q;
+          const xk = xs[k];
+          for (let r = 0; r < d; r += 1) qBar[r] += q * xk[r];
+        }
+        nll -= logCumH - 0.5 * safeCumH + (safeCumH * safeCumH) / 24;
+        const gScale = 1 - 0.5 * safeCumH + (safeCumH * safeCumH) / 12;
+        for (let r = 0; r < d; r += 1) grad[r] -= gScale * qBar[r];
+        if (hess && qSum > 0) {
           const diffVec = new Float64Array(d);
+          const pairScale = -1 / qSum;
           for (let j = 0; j < xs.length; j += 1) {
-            if (ws[j] === 0) continue;
+            if (qs[j] === 0) continue;
             for (let k = j + 1; k < xs.length; k += 1) {
-              if (ws[k] === 0) continue;
+              if (qs[k] === 0) continue;
               for (let r = 0; r < d; r += 1) diffVec[r] = xs[j][r] - xs[k][r];
-              addRank1(hess, pairScale * ws[j] * ws[k], diffVec);
+              addRank1(hess, pairScale * qs[j] * qs[k], diffVec);
             }
           }
-          addRank1(hess, -diffH / (s1 * cumH * cumH) - 1 / 12 + (cumH * cumH) / 240, v);
+          const qDelta = -Math.max(0, 1 - qSum);
+          addRank1(hess, qDelta / qSum - (safeCumH * safeCumH) / 12, qBar);
           for (let k = 0; k < xs.length; k += 1) {
-            addRank1(hess, (ws[k] * hs[k]) / cumH + 0.5 * ws[k] * (1 - hs[k]), xs[k]);
+            if (qs[k] === 0) continue;
+            const hk = hs[k];
+            const wDiag = qs[k] * (hk + 0.5 * safeCumH * (1 - hk) - (safeCumH * safeCumH) / 12 * (1 - hk));
+            addRank1(hess, wDiag, xs[k]);
           }
         }
       }

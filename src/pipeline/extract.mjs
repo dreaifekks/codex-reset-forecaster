@@ -144,6 +144,10 @@ const FUTURE_LANDING_DEADLINE = new RegExp([
   String.raw`\b(?:tomorrow|tonight|this\s+evening|later\s+today)\b`,
   String.raw`\b(?:by|before|until|around|about|at)\s+(?:by\s+)?(?:\d{1,2}(?::\d{2})?\s*(?:am|pm)|\d{1,2}:\d{2}|eod|end\s+of\s+(?:the\s+)?day|midnight)\b`,
 ].join("|"), "i");
+const RELATIVE_FUTURE_DURATION_TERMS =
+  /\b(?:in|within|over)\s+(?:the\s+)?(?:next\s+)?(?:\d{1,3}(?:\s*(?:[-\u2010-\u2015]|to)\s*\d{1,3})?\s*|an?\s+|(?:a\s+)?few\s+|(?:a\s+)?couple(?:\s+of)?\s+)?(?:mins?|minutes?|hrs?|hours?)\b/i;
+const CONDITIONAL_FUTURE_RESET_VETO =
+  /\b(?:if|unless|whether|in\s+case|assuming|provided\s+that|depending\s+on|wish|hope|maybe|might|perhaps|possibly|consider(?:ing)?)\b/i;
 const AUTHORITY_UPCOMING_ROLES = new Set(["official", "product_lead", "product_team_member"]);
 const CHATGPT_WORK_TERMS = /\bchatgpt\s+work\b/i;
 const SIGNAL_MEDIA_TYPES = new Set([
@@ -291,6 +295,7 @@ function classifyEvent(text, {
   if (
     !isCompetitorAuthor &&
     RESET_TERMS.test(text) &&
+    !NON_QUOTA_RESET_META.test(text) &&
     (
       QUOTA_TERMS.test(text) ||
       TARGET_RESET_TERMS.test(text) ||
@@ -458,6 +463,7 @@ function classifyPhase(text, eventType) {
   if (/\bwe(?:\s+are|'re)\s+(?:now\s+)?(?:giving|applying)\b[^.!?\n]{0,64}\b(?:usage\s+)?reset\b/i.test(text)) return "started";
   if (RESET_TERMS.test(text) && /\b(?:propagating|land(?:s|ing)?|should\s+land|should\s+be\s+showing|should\s+have\b[^.!?\n]{0,48}\bback)\b/i.test(text)) {
     if (/\bland(?:s|ing)?\b/i.test(text) && FUTURE_LANDING_DEADLINE.test(text)) {
+      if (CONDITIONAL_FUTURE_RESET_VETO.test(text)) return "rumor";
       return /\b(?:expect|likely|probably|should|might|may|could)\b/i.test(text)
         ? "expected"
         : "scheduled";
@@ -471,18 +477,20 @@ function classifyPhase(text, eventType) {
       !FUTURE_LANDING_DEADLINE.test(clause) &&
       !/\b(?:tomorrow|tonight|this\s+evening|next\s+(?:hour|few\s+hours?|couple\s+of\s+hours?|day|week)|will|going\s+to|land(?:s|ing)?|coming|incoming|arriv(?:e|es|ing)|soon|later|in\s+a\s+bit)\b/i.test(clause) &&
       !/\bgive\s+us\s+\d{1,3}\s+hours?\b/i.test(clause) &&
-      !/\b(?:in|within|over)\s+(?:the\s+)?(?:next\s+)?(?:\d{1,3}(?:\s*(?:[-\u2010-\u2015]|to)\s*\d{1,3})?\s*|an?\s+|a\s+few\s+|couple(?:\s+of)?\s+)?(?:mins?|minutes?|hrs?|hours?)\b/i.test(clause)
+      !RELATIVE_FUTURE_DURATION_TERMS.test(clause)
     )
   ) return "completed";
   if (
     /\bfeeling\s+like\s+(?:a\s+)?(?:(?:usage|rate|limit)\s+)?reset\b/i.test(text) &&
     /\bsee\s+you\s+in\s+(?:a\s+)?few\s+hours?\b/i.test(text)
-  ) return "scheduled";
+  ) {
+    return CONDITIONAL_FUTURE_RESET_VETO.test(text) ? "rumor" : "scheduled";
+  }
   if (/\b(land(?:s|ing)?|coming|incoming|arriv(?:e|es|ing)|will|going to|later|tomorrow|this evening|next hour|tonight|soon|in a bit)\b/i.test(text) ||
       /\bgive\s+us\s+\d{1,3}\s+hours?\b/i.test(text) ||
-      /\b(?:in|within|over)\s+(?:the\s+)?(?:next\s+)?(?:\d{1,3}(?:\s*(?:[-\u2010-\u2015]|to)\s*\d{1,3})?\s*|an?\s+|a\s+few\s+|couple(?:\s+of)?\s+)?(?:mins?|minutes?|hrs?|hours?)\b/i.test(text) ||
+      RELATIVE_FUTURE_DURATION_TERMS.test(text) ||
       FUTURE_LANDING_DEADLINE.test(text)) {
-    if (/\b(?:if|unless|whether|in\s+case|assuming|provided\s+that|depending\s+on|wish|hope|maybe|might|perhaps|possibly|consider(?:ing)?)\b/i.test(text)) {
+    if (CONDITIONAL_FUTURE_RESET_VETO.test(text)) {
       return "rumor";
     }
     return "scheduled";
@@ -1264,7 +1272,7 @@ function splitAuthorityClauses(text) {
 
 const UPCOMING_CLAUSE_CUE = new RegExp([
   FUTURE_LANDING_DEADLINE.source,
-  String.raw`\b(?:in|within|over)\s+(?:the\s+)?(?:next\s+)?(?:\d{1,3}|a\s+few)\s+(?:minutes?|hours?)\b`,
+  RELATIVE_FUTURE_DURATION_TERMS.source,
   String.raw`\b(?:next\s+(?:hour|few\s+hours?|couple\s+of\s+hours?)|reset\s+incoming|in\s+a\s+bit)\b`,
 ].join("|"), "i");
 
@@ -1626,8 +1634,15 @@ export function extractSignal(observation, config, {
         )
         .join(" ") || claimText
     : claimText;
-  const narrowScope = hasNarrowScopeQualifier(completedScopeText);
-  const bankedResetOnly = isBankedResetOnly(claimText);
+  const narrowScope = hasNarrowScopeQualifier(completedScopeText) || (
+    phase === "completed" &&
+    splitAuthorityClauses(completedScopeText).some((clause) =>
+      !BANKED_RESET_TERMS.test(clause) &&
+      NARROW_SCOPE_TERMS.test(clause) &&
+      !PLATFORM_SCOPE_TERMS.test(clause)
+    )
+  );
+  const bankedResetOnly = isBankedResetOnly(completedScopeText);
   const impactPlatformWide = Boolean(
     impact && (
       PLATFORM_SCOPE_TERMS.test(claimText) ||
@@ -1636,7 +1651,7 @@ export function extractSignal(observation, config, {
   );
   const platform = impactPlatformWide ||
     (!bankedResetOnly && !narrowScope && (
-      hasExplicitPlatformScope(claimText) ||
+      hasExplicitPlatformScope(completedScopeText) ||
       policyAllowsAuthorityGenericScope({
         observation,
         config,

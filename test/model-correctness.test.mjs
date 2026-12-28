@@ -1725,3 +1725,51 @@ test("analytical Newton solver stays accurate and positive definite under extrem
   assert.ok(model.covariance.every((row) => row.every(Number.isFinite)));
   assert.ok(model.covariance[0][0] > 0 && model.covariance[1][1] > 0);
 });
+
+test("log-space interval-censored likelihood avoids underflow dropping and overflow at extreme negative eta", async () => {
+  const { DEFAULT_FEATURE_SUPPORT_POLICY } = await import("../src/core/model-policies.mjs");
+  const underflowExamples = [
+    ...Array.from({ length: 12 }, () => ({
+      type: "event_interval",
+      rows: [[1], [1]],
+      exposures: [0.5, 0.5],
+    })),
+    ...Array.from({ length: 24 }, () => ({
+      type: "negative",
+      row: [37],
+    })),
+  ];
+  const underflowModel = trainLogisticHazard(underflowExamples, ["asserted_time_overlap"], {
+    lambda: 0.5,
+    priors: [0, 0.5],
+    maxIterations: 200,
+    featureSupportPolicy: {
+      ...DEFAULT_FEATURE_SUPPORT_POLICY,
+      enabled: false,
+    },
+  });
+  assert.equal(underflowModel.converged, true);
+  assert.ok(Number.isFinite(underflowModel.objective));
+  assert.ok(underflowModel.objective > 0.05 && underflowModel.objective < 1, `expected mean objective in (0.05, 1), got ${underflowModel.objective}`);
+  assert.equal(underflowModel.uncertainty.status, "available");
+  assert.ok(underflowModel.covariance.every((row) => row.every(Number.isFinite)));
+  assert.ok(underflowModel.covariance[0][0] > 0 && underflowModel.covariance[1][1] > 0);
+
+  // Two identical half-exposure slots at eta = -250 and -1000 must stay finite with positive Hessian/covariance.
+  for (const intercept of [-250, -1000]) {
+    const extreme = [
+      { type: "event_interval", rows: [[1], [1]], exposures: [0.5, 0.5] },
+    ];
+    const m = trainLogisticHazard(extreme, ["x"], {
+      lambda: 1,
+      priors: [intercept, 0],
+      maxIterations: 0,
+      featureSupportPolicy: {
+        ...DEFAULT_FEATURE_SUPPORT_POLICY,
+        enabled: false,
+      },
+    });
+    assert.ok(Number.isFinite(m.objective), `objective must be finite for intercept=${intercept}`);
+    assert.ok(Number.isFinite(m.gradient_norm), `gradient_norm must be finite for intercept=${intercept}`);
+  }
+});
