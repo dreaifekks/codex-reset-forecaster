@@ -31,30 +31,28 @@ import { rawObservationFromItem } from "../src/providers/raw.mjs";
 import { loadConfirmedHistoryResults } from "../src/query/history-results.mjs";
 import {
   buildResetReviewBundle,
+  DETERMINISTIC_POST_TAGGER_MODEL,
   LEGACY_RESET_REVIEW_POLICY_V2,
+  LEGACY_RESET_REVIEW_POLICY_V3,
   ownResetCompletion,
   pendingResetReviewRanges,
   RESET_REVIEW_POLICY,
   resetReviewEvidenceValid,
   reviewResetClaims,
+  tagAuthorityResetPost,
 } from "../src/semantic-assistance/reset-review.mjs";
 import { SqliteStore } from "../src/store/sqlite-store.mjs";
 
 const NOW = "2026-09-14T14:00:00.000Z";
 
 async function setup(t, extraOverrides = {}) {
-  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "reset-semantic-review-test-"));
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "reset-tagger-test-"));
   t.after(() => fs.rm(directory, { recursive: true, force: true }));
   const config = await loadConfig({
     configPath: "config/tibo-authority-live.json",
     overrides: {
       runtime: { data_dir: directory, ...(extraOverrides.runtime ?? {}) },
       extractor: {
-        semantic_assistance: {
-          enabled: true,
-          token_file: "/unused-test-token",
-          ...(extraOverrides.extractor?.semantic_assistance ?? {}),
-        },
         ...(extraOverrides.extractor?.reset_review
           ? { reset_review: extraOverrides.extractor.reset_review }
           : {}),
@@ -110,18 +108,7 @@ async function setup(t, extraOverrides = {}) {
   );
   await store.appendMany([product, parent, anchor]);
 
-  const assessmentV3 = (overrides = {}) => ({
-    decision: "confirmed",
-    is_platform_codex_scope: true,
-    is_banked_or_narrow: false,
-    confidence: 0.95,
-    reason: "主贴确认全局 Codex 用量重置已生效，上下文指向平台级重置。",
-    completion_quote: "Reset all propagated.",
-    subject: "Codex",
-    ...overrides,
-  });
-
-  return { config, store, anchor, parent, product, assessmentV3, obs };
+  return { config, store, anchor, parent, product, obs };
 }
 
 test("primary-source cutover preserves old evidence but refuses new reference judgments", async () => {
@@ -175,31 +162,25 @@ test("primary-source cutover preserves old evidence but refuses new reference ju
   assert.equal(primaryEvidenceAllowed(observation, config, policy.effective_at), false);
 });
 
-test("authority-reset-review/3 confirms a source-backed completion, preserves live knowledge time, and caches unchanged bundles", async (t) => {
-  const { config, store, anchor, assessmentV3 } = await setup(t);
-  let calls = 0;
-  const assessor = {
-    requestContent: async () => {
-      calls += 1;
-      return JSON.stringify(assessmentV3());
-    },
-  };
+test("authority-reset-review/4 deterministically confirms a source-backed completion, preserves live knowledge time, and avoids duplicate appends", async (t) => {
+  const { config, store, anchor } = await setup(t);
 
   const result = await reviewResetClaims(store, config, {
     now: NOW,
     clock: () => NOW,
-    assessor,
   });
   assert.equal(result.confirmed, 1);
-  assert.equal(calls, 1);
+  assert.equal(result.reviewed, 1);
 
   const [signal] = await store.all("normalized_signal");
   assert.equal(signal.data.available_at, NOW);
   assert.equal(signal.data.extraction.reset_review.policy_version, RESET_REVIEW_POLICY);
+  assert.equal(signal.data.extraction.reset_review.model, DETERMINISTIC_POST_TAGGER_MODEL);
+  assert.equal(signal.data.extraction.reset_review.tag, "completed_explicit");
   assert.equal(signal.data.extraction.reset_review.is_platform_codex_scope, true);
   assert.equal(signal.data.extraction.reset_review.is_banked_or_narrow, false);
   assert.equal(signal.data.extraction.reset_review.completion_quote, "Reset all propagated.");
-  assert.equal(signal.data.extraction.reset_review.citations.length, 1);
+  assert.ok(signal.data.extraction.reset_review.citations.length >= 1);
   assert.deepEqual(latestSignalsAsOf([signal], "2026-09-13T00:00:00Z"), []);
 
   await linkEventCandidates(store, config, { asOf: new Date(NOW) });
@@ -227,13 +208,14 @@ test("authority-reset-review/3 confirms a source-backed completion, preserves li
   forged.completion_quote = "Invented completion statement";
   assert.equal(resetReviewEvidenceValid(forged, anchor, observations, config), false);
 
-  // Unchanged evidence does not re-call LLM
-  await reviewResetClaims(store, config, {
+  // Unchanged evidence does not re-review or append duplicate signal
+  const second = await reviewResetClaims(store, config, {
     now: "2026-09-14T21:00:00Z",
-    clock: () => NOW,
-    assessor,
+    clock: () => "2026-09-14T21:00:00Z",
   });
-  assert.equal(calls, 1, "unchanged evidence must not repeatedly call AI");
+  assert.equal(second.reviewed, 0);
+  assert.equal((await store.all("normalized_signal")).length, 1);
+  assert.equal(earliestPendingResetReviewRecheckMs(await store.readState("reset-review", { reviews: {} }), config), null);
 });
 
 test("bundle deduplicates cross-provider copies, excludes future observations, and flags missing native parent", async (t) => {
@@ -274,27 +256,67 @@ test("bundle deduplicates cross-provider copies, excludes future observations, a
   assert.equal(incompleteBundle.incomplete, true);
 });
 
-test("pending or narrow/non-Codex LLM verdict stays pending and censors negative training labels", async (t) => {
-  const { config, store, assessmentV3 } = await setup(t);
-  const assessor = {
-    requestContent: async () =>
-      JSON.stringify(
-        assessmentV3({
-          decision: "confirmed",
-          is_platform_codex_scope: false,
-          reason: "无法确认是否覆盖 Codex 平台全体用户。",
-        }),
-      ),
-  };
+test("ambiguous short post without reset context stays pending_context and censors negative training labels", async (t) => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "reset-tagger-pending-"));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const config = await loadConfig({
+    configPath: "config/tibo-authority-live.json",
+    overrides: { runtime: { data_dir: directory } },
+  });
+  const store = await new SqliteStore(directory).init();
+  t.after(() => store.close());
+
+  const makeObs = (id, content, at, relations = []) =>
+    rawObservationFromItem(
+      {
+        provider_item_id: id,
+        canonical_url: `https://x.com/thsottiaux/status/${id}`,
+        published_at: at,
+        author: {
+          identity_id: "person_tibo_sottiaux",
+          provider_author_id: "thsottiaux",
+          display_handle: "@thsottiaux",
+        },
+        content: { text: content, media_type: "text/plain", language: "en" },
+        native_relations: relations,
+      },
+      {
+        providerName: "rsshub_x_timeline",
+        providerVersion: "test",
+        config: config.providers.rsshub_x_timeline,
+        firstSeenAt: at,
+        fetchedAt: at,
+      },
+    );
+
+  // Earlier unlinked reset context in the 36h window makes the orphan reply a review candidate,
+  // while its missing immediate native parent forces pending_context.
+  const earlierPlan = makeObs(
+    "2098612714704891959",
+    "Hi Astra users. A reset is landing by midnight today.",
+    "2026-09-12T03:20:36.181Z",
+  );
+  const orphanReply = makeObs(
+    "2098685367058612998",
+    "All done.",
+    "2026-09-12T08:09:17.852Z",
+    [{ type: "in_reply_to", provider_item_id: "2098600000000000000" }],
+  );
+  await store.appendMany([earlierPlan, orphanReply]);
+
+  const tagged = tagAuthorityResetPost(orphanReply, [earlierPlan, orphanReply], config, NOW);
+  assert.equal(tagged.eligible, true);
+  assert.equal(tagged.tag, "pending_context");
+
   const result = await reviewResetClaims(store, config, {
     now: NOW,
     clock: () => NOW,
-    assessor,
   });
   assert.equal(result.pending, 1);
   assert.equal(result.confirmed, 0);
 
   const signals = await store.all("normalized_signal");
+  assert.equal(signals[0].data.extraction.reset_review.tag, "pending_context");
   const ranges = pendingResetReviewRanges(signals);
   assert.equal(ranges.length, 1);
   assert.equal(
@@ -343,12 +365,8 @@ test("ownResetCompletion and resetReviewEvidenceValid enforce hard-fact guards (
   }
 
   // Hard-fact evidence verification checks
-  const { config, store, anchor, assessmentV3, obs } = await setup(t);
-  await reviewResetClaims(store, config, {
-    now: NOW,
-    clock: () => NOW,
-    assessor: { requestContent: async () => JSON.stringify(assessmentV3()) },
-  });
+  const { config, store, anchor, obs } = await setup(t);
+  await reviewResetClaims(store, config, { now: NOW, clock: () => NOW });
   const [signal] = await store.all("normalized_signal");
   const review = signal.data.extraction.reset_review;
   const records = await store.all("raw_observation");
@@ -403,121 +421,9 @@ test("ownResetCompletion and resetReviewEvidenceValid enforce hard-fact guards (
   );
 });
 
-test("cooldowns, transient retry, budget limit, malformed JSON, and pending_recheck_after behave cleanly", async (t) => {
-  const { config, store, anchor, parent, assessmentV3, obs } = await setup(t, {
-    extractor: {
-      reset_review: {
-        maximum_reviews_per_run: 1,
-        transient_retry_minutes: 10,
-        refresh_interval_hours: 6,
-      },
-    },
-  });
-
-  // 1. Malformed JSON fails closed without crashing
-  const malformed = await reviewResetClaims(store, config, {
-    now: NOW,
-    clock: () => NOW,
-    assessor: { requestContent: async () => "not-json{{" },
-  });
-  assert.equal(malformed.reviewed, 1);
-  assert.equal(malformed.pending, 1);
-
-  // 2. Transient failure retries after 10 minutes
-  const tPlus5m = new Date(Date.parse(NOW) + 5 * 60_000).toISOString();
-  let calls = 0;
-  const okAssessor = {
-    requestContent: async () => {
-      calls += 1;
-      return JSON.stringify(assessmentV3());
-    },
-  };
-  await reviewResetClaims(store, config, { now: tPlus5m, clock: () => tPlus5m, assessor: okAssessor });
-  assert.equal(calls, 0, "must respect transient_retry_minutes cooldown");
-
-  const tPlus11m = new Date(Date.parse(NOW) + 11 * 60_000).toISOString();
-  const retried = await reviewResetClaims(store, config, {
-    now: tPlus11m,
-    clock: () => tPlus11m,
-    assessor: okAssessor,
-  });
-  assert.equal(calls, 1);
-  assert.equal(retried.confirmed, 1);
-
-  // 3. Budget overflow: add two new candidate anchors, only 1 is reviewed per run
-  const a1 = obs(
-    "2098700000000000001",
-    "All reset propagated now.",
-    "2026-09-13T10:00:00.000Z",
-    [{ type: "quotes", provider_item_id: parent.data.provider_item_id }],
-  );
-  const a2 = obs(
-    "2098700000000000002",
-    "All reset propagated again.",
-    "2026-09-13T12:00:00.000Z",
-    [{ type: "quotes", provider_item_id: parent.data.provider_item_id }],
-  );
-  await store.appendMany([a1, a2]);
-  const tBudget = "2026-09-14T15:00:00.000Z";
-  let budgetCalls = 0;
-  const budgetRes = await reviewResetClaims(store, config, {
-    now: tBudget,
-    clock: () => tBudget,
-    assessor: {
-      requestContent: async () => {
-        budgetCalls += 1;
-        return JSON.stringify(
-          assessmentV3({
-            decision: "pending",
-            confidence: 0.4,
-            completion_quote: "",
-            reason: "待补充上下文。",
-          }),
-        );
-      },
-    },
-  });
-  assert.equal(budgetCalls, 1);
-  assert.equal(budgetRes.reviewed, 1);
-  assert.equal(budgetRes.pending, 2);
-
-  // 4. New evidence arriving during refresh cooldown records pending_recheck_after
-  const followUp = obs(
-    "2098700000000000003",
-    "Codex reset update for everyone.",
-    "2026-09-13T12:15:00.000Z",
-  );
-  await store.append(followUp);
-  const tDuringCooldown = "2026-09-14T16:00:00.000Z";
-  await reviewResetClaims(store, config, {
-    now: tDuringCooldown,
-    clock: () => tDuringCooldown,
-    assessor: {
-      requestContent: async () =>
-        JSON.stringify(
-          assessmentV3({
-            decision: "pending",
-            confidence: 0.4,
-            completion_quote: "",
-            reason: "待补充。",
-          }),
-        ),
-    },
-  });
-  const cache = await store.readState("reset-review", { reviews: {} });
-  const pendingRecheckMs = earliestPendingResetReviewRecheckMs(cache, config);
-  assert.ok(Number.isFinite(pendingRecheckMs));
-  assert.ok(cache.reviews[a2.data.provider_item_id]?.pending_recheck_after);
-  assert.ok(anchor.data.provider_item_id in cache.reviews);
-});
-
 test("late-arriving clarifying future self-reply withdraws prior confirmation while >14d eligible confirmation stays intact", async (t) => {
-  const { config, store, anchor, assessmentV3, obs } = await setup(t);
-  await reviewResetClaims(store, config, {
-    now: NOW,
-    clock: () => NOW,
-    assessor: { requestContent: async () => JSON.stringify(assessmentV3()) },
-  });
+  const { config, store, anchor, obs } = await setup(t);
+  await reviewResetClaims(store, config, { now: NOW, clock: () => NOW });
 
   // Clearing cache after >14 days must NOT withdraw an eligible confirmed signal
   await store.writeState("reset-review", { reviews: {} });
@@ -525,17 +431,12 @@ test("late-arriving clarifying future self-reply withdraws prior confirmation wh
   const noopRes = await reviewResetClaims(store, config, {
     now: laterNow,
     clock: () => laterNow,
-    assessor: {
-      requestContent: async () => {
-        throw new Error("should_not_call_llm");
-      },
-    },
   });
   assert.equal(noopRes.pending, 0);
   const latestBeforeReply = (await store.all("normalized_signal"))[0];
   assert.equal(latestBeforeReply.data.claim.phase, "completed");
 
-  // Late-arriving clarifying self-reply ("landing by midnight") disqualifies and withdraws confirmation
+  // Late-arriving clarifying self-reply disqualifies and withdraws confirmation
   const clarifyingReply = obs(
     "2098685367058612999",
     "Clarifying: the reset is rolling out within the next 3 hours.",
@@ -553,18 +454,13 @@ test("late-arriving clarifying future self-reply withdraws prior confirmation wh
   const withdrawRes = await reviewResetClaims(store, config, {
     now: withdrawNow,
     clock: () => withdrawNow,
-    assessor: {
-      requestContent: async () => {
-        throw new Error("should_not_call_llm");
-      },
-    },
   });
   assert.equal(withdrawRes.pending, 1);
   const afterSignals = await store.all("normalized_signal");
   assert.ok(afterSignals.some((s) => s.data.extraction.reset_review?.decision === "pending"));
 });
 
-test("deterministic rule-extractor confirmation skips LLM call and handles multi-product scope", async (t) => {
+test("deterministic rule-extractor confirmation skips reset review and handles multi-product scope", async (t) => {
   const { config, store, obs } = await setup(t);
   const directAnchor = obs(
     "2098800000000000001",
@@ -572,179 +468,157 @@ test("deterministic rule-extractor confirmation skips LLM call and handles multi
     "2026-09-13T18:00:00.000Z",
   );
   await store.append(directAnchor);
-  let llmCalls = 0;
-  await processRecords(store, config, {
-    now: new Date(NOW),
-    resetReviewAssessor: {
-      requestContent: async () => {
-        llmCalls += 1;
-        return JSON.stringify({
-          decision: "confirmed",
-          is_platform_codex_scope: true,
-          is_banked_or_narrow: false,
-          confidence: 0.95,
-          reason: "确认。",
-          completion_quote: "Reset all propagated.",
-        });
-      },
-    },
-  });
-  // Only the setup's ambiguous anchor calls LLM; directAnchor is confirmed deterministically.
-  assert.equal(llmCalls, 1);
+  const res = await processRecords(store, config, { now: new Date(NOW) });
+  // Only the setup's contextual anchor goes through reset_review; directAnchor is confirmed by extract.mjs.
+  assert.equal(res.resetReview.reviewed, 1);
   const outcomes = await store.all("reset_outcome");
   assert.equal(outcomes.filter((o) => o.data.status === "confirmed").length, 2);
 });
 
-test("authority-reset-review/2 confirmed records stay read-only valid before reprocess and carry forward to v3 with zero LLM calls", async (t) => {
-  const { config, store, anchor, parent, product } = await setup(t);
-  const anchorPublished = anchor.data.published_at;
-  const legacyCompletedAt = "2026-09-12T08:15:00.000Z";
-  const legacyPolicyHash = hashLabel({ legacy: "authority-reset-review/2-prod-policy" });
-  const legacyExtractorHash = hashLabel({ legacy: "0.3.7-extractor-contract" });
-  const occurred = halfOpenRange(
-    floorHour(anchorPublished),
-    addHours(floorHour(anchorPublished), 1),
-    "interval_observed",
-    "authority completion notification hour",
-  );
-
-  // Seed an authentic pre-refactor authority-reset-review/2 confirmed signal + candidate + outcome
-  const legacyReviewV2 = {
-    policy_version: LEGACY_RESET_REVIEW_POLICY_V2,
-    policy_hash: legacyPolicyHash,
-    model: "deepseek-flash",
-    decision: "confirmed",
-    subject: "Astra",
-    confidence: 0.95,
-    reason: "历史 v2 已确认：完成声明引用同次预告并确认 Codex 范围。",
-    knowledge_cutoff: legacyCompletedAt,
-    completed_at: legacyCompletedAt,
-    input_hash: hashLabel({ legacy_input: anchor.record_id }),
-    response_hash: hashLabel({ legacy_response: "confirmed-v2" }),
-    citations: [
-      {
-        observation_ref: recordRef(anchor),
-        quote: "Reset all propagated.",
-        purpose: "completion",
-      },
-      {
-        observation_ref: recordRef(parent),
-        quote: parent.data.content.text,
-        purpose: "scope",
-      },
-      {
-        observation_ref: recordRef(product),
-        quote: product.data.content.text,
-        purpose: "product",
-      },
-    ],
-    window: halfOpenRange(
-      addHours(floorHour(anchorPublished), -12),
+test("authority-reset-review/2 and /3 confirmed records stay read-only valid and carry forward to v4 with zero recomputation", async (t) => {
+  for (const legacyPolicy of [LEGACY_RESET_REVIEW_POLICY_V2, LEGACY_RESET_REVIEW_POLICY_V3]) {
+    const { config, store, anchor, parent, product } = await setup(t);
+    const anchorPublished = anchor.data.published_at;
+    const legacyCompletedAt = "2026-09-12T08:15:00.000Z";
+    const legacyPolicyHash = hashLabel({ legacy: `${legacyPolicy}-prod-policy` });
+    const legacyExtractorHash = hashLabel({ legacy: "0.3.9-extractor-contract" });
+    const occurred = halfOpenRange(
+      floorHour(anchorPublished),
       addHours(floorHour(anchorPublished), 1),
-      "unknown",
-      "unresolved authority reset window",
-    ),
-  };
+      "interval_observed",
+      "authority completion notification hour",
+    );
 
-  const legacySignalV2 = createRecord({
-    recordType: "normalized_signal",
-    naturalKey: `authority-reset-review:${anchor.data.provider_item_id}:${legacyPolicyHash}`,
-    createdAt: legacyCompletedAt,
-    producer: producer("rule-claim-extractor", "0.3.7", {
-      semantic_policy_hash: legacyExtractorHash,
-    }),
-    data: {
-      observation_refs: [recordRef(anchor), recordRef(parent), recordRef(product)],
-      available_at: legacyCompletedAt,
-      taxonomy_version: config.taxonomy_version,
-      claim: {
-        event_type: "quota_reset",
-        phase: "completed",
-        stance: "supports",
-        scope: config.target,
-        asserted_time_range: occurred,
-        author_certainty: "explicit",
-      },
-      provenance: {
-        source_identity_id: "person_tibo_sottiaux",
-        source_role: "product_lead",
-        root_evidence_id: `x_post:${anchor.data.provider_item_id}`,
-        derivation: "primary_statement",
-        independence_group_id: makeRecordId("ind", `x_post:${anchor.data.provider_item_id}`),
-        feature_eligible: true,
-        selection_bias: null,
-        source_published_at: anchorPublished,
-        first_seen_at: anchor.data.first_seen_at,
-        recency_basis: "source_publication",
-        canonical_source_url: anchor.data.canonical_url,
-      },
-      extraction: {
-        model: config.extractor.model,
-        model_version: "0.3.7",
-        prompt_version: config.extractor.prompt_version,
+    const legacyReview = {
+      policy_version: legacyPolicy,
+      policy_hash: legacyPolicyHash,
+      model: "deepseek-flash",
+      decision: "confirmed",
+      subject: "Astra",
+      confidence: 0.95,
+      reason: `历史 ${legacyPolicy} 已确认：完成声明引用同次预告并确认 Codex 范围。`,
+      knowledge_cutoff: legacyCompletedAt,
+      completed_at: legacyCompletedAt,
+      input_hash: hashLabel({ legacy_input: anchor.record_id }),
+      response_hash: hashLabel({ legacy_response: `confirmed-${legacyPolicy}` }),
+      ...(legacyPolicy === LEGACY_RESET_REVIEW_POLICY_V3
+        ? {
+            is_platform_codex_scope: true,
+            is_banked_or_narrow: false,
+            completion_quote: "Reset all propagated.",
+          }
+        : {}),
+      citations: [
+        {
+          observation_ref: recordRef(anchor),
+          quote: "Reset all propagated.",
+          purpose: "completion",
+        },
+        {
+          observation_ref: recordRef(parent),
+          quote: parent.data.content.text,
+          purpose: "scope",
+        },
+        {
+          observation_ref: recordRef(product),
+          quote: product.data.content.text,
+          purpose: "product",
+        },
+      ],
+      window: halfOpenRange(
+        addHours(floorHour(anchorPublished), -12),
+        addHours(floorHour(anchorPublished), 1),
+        "unknown",
+        "unresolved authority reset window",
+      ),
+    };
+
+    const legacySignal = createRecord({
+      recordType: "normalized_signal",
+      naturalKey: `authority-reset-review:${anchor.data.provider_item_id}:${legacyPolicyHash}`,
+      createdAt: legacyCompletedAt,
+      producer: producer("rule-claim-extractor", "0.3.9", {
         semantic_policy_hash: legacyExtractorHash,
-        confidence: 0.95,
-        reset_review: legacyReviewV2,
+      }),
+      data: {
+        observation_refs: [recordRef(anchor), recordRef(parent), recordRef(product)],
+        available_at: legacyCompletedAt,
+        taxonomy_version: config.taxonomy_version,
+        claim: {
+          event_type: "quota_reset",
+          phase: "completed",
+          stance: "supports",
+          scope: config.target,
+          asserted_time_range: occurred,
+          author_certainty: "explicit",
+        },
+        provenance: {
+          source_identity_id: "person_tibo_sottiaux",
+          source_role: "product_lead",
+          root_evidence_id: `x_post:${anchor.data.provider_item_id}`,
+          derivation: "primary_statement",
+          independence_group_id: makeRecordId("ind", `x_post:${anchor.data.provider_item_id}`),
+          feature_eligible: true,
+          selection_bias: null,
+          source_published_at: anchorPublished,
+          first_seen_at: anchor.data.first_seen_at,
+          recency_basis: "source_publication",
+          canonical_source_url: anchor.data.canonical_url,
+        },
+        extraction: {
+          model: config.extractor.model,
+          model_version: "0.3.9",
+          prompt_version: config.extractor.prompt_version,
+          semantic_policy_hash: legacyExtractorHash,
+          confidence: 0.95,
+          reset_review: legacyReview,
+        },
       },
-    },
-  });
+    });
 
-  await store.append(legacySignalV2);
-  await linkEventCandidates(store, config, { asOf: new Date(legacyCompletedAt) });
-  await adjudicateOutcomes(store, config, { now: new Date(legacyCompletedAt) });
-  const [legacyOutcome] = await store.all("reset_outcome");
-  assert.ok(legacyOutcome, "v2 signal must link and adjudicate to a confirmed reset_outcome");
-  assert.equal(legacyOutcome.data.status, "confirmed");
+    await store.append(legacySignal);
+    await linkEventCandidates(store, config, { asOf: new Date(legacyCompletedAt) });
+    await adjudicateOutcomes(store, config, { now: new Date(legacyCompletedAt) });
+    const [legacyOutcome] = await store.all("reset_outcome");
+    assert.ok(legacyOutcome, `${legacyPolicy} signal must adjudicate to confirmed outcome`);
 
-  // 1. Read-only compatibility BEFORE any reprocess: v2 review & outcome stay valid and visible
-  const observations = await store.all("raw_observation");
-  assert.equal(resetReviewEvidenceValid(legacyReviewV2, anchor, observations, config), true);
-  const eligibilityCtx = buildOutcomeEligibilityContext({
-    observations,
-    signals: [legacySignalV2],
-    config,
-  });
-  assert.equal(isEligibleConfirmedOutcome(legacyOutcome, eligibilityCtx), true);
+    const observations = await store.all("raw_observation");
+    assert.equal(resetReviewEvidenceValid(legacyReview, anchor, observations, config), true);
+    const eligibilityCtx = buildOutcomeEligibilityContext({
+      observations,
+      signals: [legacySignal],
+      config,
+    });
+    assert.equal(isEligibleConfirmedOutcome(legacyOutcome, eligibilityCtx), true);
 
-  const historyBefore = await loadConfirmedHistoryResults(store, config);
-  assert.equal(historyBefore.length, 1);
-  assert.equal(historyBefore[0].source.canonical_url, anchor.data.canonical_url);
+    const historyBefore = await loadConfirmedHistoryResults(store, config);
+    assert.equal(historyBefore.length, 1);
 
-  // 2. Carry-forward under v3 reviewResetClaims requires ZERO LLM calls (even when API returns 503!)
-  let llmCalls = 0;
-  const failingAssessor = {
-    requestContent: async () => {
-      llmCalls += 1;
-      throw new Error("HTTP 503 upstream unavailable");
-    },
-  };
-  const carryRes = await reviewResetClaims(store, config, {
-    now: NOW,
-    clock: () => NOW,
-    assessor: failingAssessor,
-  });
-  assert.equal(llmCalls, 0, "v2 confirmed review must carry forward with ZERO LLM calls");
-  assert.equal(carryRes.confirmed, 1);
-  assert.equal(carryRes.reviewed, 0);
+    const carryRes = await reviewResetClaims(store, config, {
+      now: NOW,
+      clock: () => NOW,
+    });
+    assert.equal(carryRes.confirmed, 1);
+    assert.equal(carryRes.reviewed, 0, `${legacyPolicy} must carry forward with zero recomputation`);
 
-  const allSignals = await store.all("normalized_signal");
-  const carriedV3 = allSignals.find(
-    (s) => s.data.extraction?.reset_review?.policy_version === RESET_REVIEW_POLICY,
-  );
-  assert.ok(carriedV3, "must append carried-forward authority-reset-review/3 signal");
-  assert.equal(carriedV3.data.claim.phase, "completed");
-  assert.equal(carriedV3.data.extraction.reset_review.completion_quote, "Reset all propagated.");
-  assert.equal(carriedV3.data.extraction.reset_review.is_platform_codex_scope, true);
-  assert.equal(carriedV3.data.extraction.reset_review.is_banked_or_narrow, false);
+    const carriedV4 = (await store.all("normalized_signal")).find(
+      (s) => s.data.extraction?.reset_review?.policy_version === RESET_REVIEW_POLICY,
+    );
+    assert.ok(carriedV4, `must append carried-forward ${RESET_REVIEW_POLICY} signal`);
+    assert.equal(carriedV4.data.claim.phase, "completed");
+    assert.equal(carriedV4.data.extraction.reset_review.completion_quote, "Reset all propagated.");
+    assert.equal(carriedV4.data.extraction.reset_review.is_platform_codex_scope, true);
+    assert.equal(carriedV4.data.extraction.reset_review.is_banked_or_narrow, false);
 
-  await linkEventCandidates(store, config, { asOf: new Date(NOW) });
-  await adjudicateOutcomes(store, config, { now: new Date(NOW) });
-  const historyAfter = await loadConfirmedHistoryResults(store, config);
-  assert.equal(historyAfter.length, 1);
-  assert.equal(historyAfter[0].source.canonical_url, anchor.data.canonical_url);
+    await linkEventCandidates(store, config, { asOf: new Date(NOW) });
+    await adjudicateOutcomes(store, config, { now: new Date(NOW) });
+    const historyAfter = await loadConfirmedHistoryResults(store, config);
+    assert.equal(historyAfter.length, 1);
+    assert.equal(historyAfter[0].source.canonical_url, anchor.data.canonical_url);
+  }
 });
 
-test("legacy extractor + authority-reset-review/2 outcome (>30d old) stays valid across extractor upgrade with LLM disabled in features, training, and processRecords", async (t) => {
+test("legacy extractor + authority-reset-review/2 outcome (>30d old) stays valid across extractor upgrade in features, training, and processRecords", async (t) => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "reset-v2-upgrade-compat-"));
   t.after(() => fs.rm(directory, { recursive: true, force: true }));
   const store = await new SqliteStore(directory).init();
@@ -757,7 +631,6 @@ test("legacy extractor + authority-reset-review/2 outcome (>30d old) stays valid
       extractor: {
         model_version: "0.3.7",
         prompt_version: "reset-extract/rules-0.3.7",
-        semantic_assistance: { enabled: false },
       },
       model: { outcome_coverage_providers: ["demo"] },
     },
@@ -767,9 +640,8 @@ test("legacy extractor + authority-reset-review/2 outcome (>30d old) stays valid
     overrides: {
       runtime: { data_dir: directory },
       extractor: {
-        model_version: "0.3.8",
-        prompt_version: "reset-extract/rules-0.3.8",
-        semantic_assistance: { enabled: false },
+        model_version: "0.3.10",
+        prompt_version: "reset-extract/rules-0.3.10",
       },
       model: { outcome_coverage_providers: ["demo"] },
     },
@@ -798,7 +670,6 @@ test("legacy extractor + authority-reset-review/2 outcome (>30d old) stays valid
       },
     );
 
-  // Anchor is 40 days before UPGRADE_NOW (> 30 days, well beyond 14-day lookback_days).
   const upgradeNow = "2026-09-14T14:00:00.000Z";
   const midHistoryCutoff = "2026-08-25T12:00:00.000Z";
   const anchorPublished = "2026-08-05T08:09:17.852Z";
@@ -857,7 +728,6 @@ test("legacy extractor + authority-reset-review/2 outcome (>30d old) stays valid
     });
   }
 
-  // Seed legacy 0.3.7 + authority-reset-review/2 confirmed signal and adjudicate under oldConfig.
   const legacyPolicyHash = hashLabel({ legacy: "authority-reset-review/2-prod-policy" });
   const oldExtractor = extractorContract(oldConfig);
   const occurred = halfOpenRange(
@@ -984,43 +854,30 @@ test("legacy extractor + authority-reset-review/2 outcome (>30d old) stays valid
     }
   };
 
-  // 1. Read-only BEFORE any re-extraction under upgraded 0.3.8 config
   await assertFeatureAndBundleValid(upgradeNow, "read-only before re-extraction");
-
-  // 2. After deterministic re-extraction alone (creates newer 0.3.8 signal that would shadow v2)
   await normalizeNewObservations(store, upgradedConfig, { now: new Date(upgradeNow) });
   await assertFeatureAndBundleValid(upgradeNow, "after deterministic re-extraction shadowing v2");
 
-  // 3. Full processRecords with LLM disabled and >30d anchor carries forward v2 -> v3 with zero LLM calls
-  let llmCalls = 0;
   const processed = await processRecords(store, upgradedConfig, {
     now: new Date(upgradeNow),
     fullHistory: false,
-    resetReviewAssessor: {
-      requestContent: async () => {
-        llmCalls += 1;
-        throw new Error("must_not_call_llm_when_disabled");
-      },
-    },
   });
-  assert.equal(llmCalls, 0, "external LLM must never be invoked");
   assert.equal(processed.resetReview.confirmed, 1);
   assert.equal(processed.resetReview.reviewed, 0);
 
-  const carriedV3 = (await store.all("normalized_signal")).find(
+  const carriedV4 = (await store.all("normalized_signal")).find(
     (s) =>
       s.data.extraction?.reset_review?.policy_version === RESET_REVIEW_POLICY &&
-      s.data.extraction?.model_version === "0.3.8",
+      s.data.extraction?.model_version === "0.3.10",
   );
-  assert.ok(carriedV3, "must carry forward >30d v2 confirmed review to v3 under 0.3.8");
-  assert.equal(carriedV3.data.claim.phase, "completed");
+  assert.ok(carriedV4, "must carry forward >30d v2 confirmed review to v4 under 0.3.10");
+  assert.equal(carriedV4.data.claim.phase, "completed");
 
-  // Both post-reprocess live cutoff AND pre-reprocess mid-history cutoff preserve the outcome
   await assertFeatureAndBundleValid(upgradeNow, "after processRecords at upgradeNow");
   await assertFeatureAndBundleValid(midHistoryCutoff, "after processRecords at historical cutoff");
 });
 
-test("ownResetCompletion recognizes colloquial post-Dec-3 authority completions and rejects false candidates", () => {
+test("ownResetCompletion and tagAuthorityResetPost cover post-Dec-3 patterns, exclude external Re @handle, and reject decoys", async () => {
   const cases = [
     {
       text: "Happy GPT-6.3 Astra day. Reset landed.",
@@ -1097,4 +954,102 @@ test("ownResetCompletion recognizes colloquial post-Dec-3 authority completions 
     assert.equal(ownResetCompletion(entry.text, false), entry.withoutContext, `${entry.text} (no context)`);
     assert.equal(ownResetCompletion(entry.text, true), entry.withContext, `${entry.text} (with context)`);
   }
+
+  // External-user reply prefixed with "Re @YvonneL_YL" must NOT receive reset context from unrelated posts
+  const config = await loadConfig({ configPath: "config/tibo-authority-live.json" });
+  const mkObs = (id, text, at, relations = []) =>
+    rawObservationFromItem(
+      {
+        provider_item_id: id,
+        canonical_url: `https://x.com/thsottiaux/status/${id}`,
+        published_at: at,
+        author: {
+          identity_id: "person_tibo_sottiaux",
+          provider_author_id: "thsottiaux",
+          display_handle: "@thsottiaux",
+        },
+        content: { text, media_type: "text/plain", language: "en" },
+        native_relations: relations,
+      },
+      {
+        providerName: "rsshub_x_timeline",
+        providerVersion: "test",
+        config: config.providers.rsshub_x_timeline,
+        firstSeenAt: at,
+        fetchedAt: at,
+      },
+    );
+
+  const unrelatedPlan = mkObs(
+    "2125000000000000001",
+    "Global Codex reset landing today.",
+    "2026-12-20T01:00:00.000Z",
+  );
+  const externalReply = mkObs(
+    "2125000000000000002",
+    "Re @YvonneL_YL Was stuck, got through",
+    "2026-12-20T02:00:00.000Z",
+  );
+  const externalTag = tagAuthorityResetPost(
+    externalReply,
+    [unrelatedPlan, externalReply],
+    config,
+    "2026-12-20T03:00:00.000Z",
+  );
+  assert.equal(externalTag.eligible, false);
+  assert.equal(externalTag.tag, "disqualified");
+
+  // Direct reply to authority plan confirms with completed_explicit / completed_contextual
+  const selfQuoted = mkObs(
+    "2125000000000000003",
+    "Reset landed.",
+    "2026-12-20T02:30:00.000Z",
+    [{ type: "quotes", provider_item_id: unrelatedPlan.data.provider_item_id }],
+  );
+  const explicitTag = tagAuthorityResetPost(
+    selfQuoted,
+    [unrelatedPlan, selfQuoted],
+    config,
+    "2026-12-20T03:00:00.000Z",
+  );
+  assert.equal(explicitTag.eligible, true);
+  assert.equal(explicitTag.tag, "completed_explicit");
+});
+
+test("buildTrainingExamples sharedRowCache produces bit-for-bit identical examples to uncached runs", async (t) => {
+  const { config, store, obs } = await setup(t);
+  const anchor2 = obs(
+    "2098900000000000001",
+    "We have reset Codex usage limits for all paid users.",
+    "2026-09-13T10:00:00.000Z",
+  );
+  await store.append(anchor2);
+  await processRecords(store, config, { now: new Date(NOW) });
+
+  const cutoff = new Date(NOW);
+  const coverageIntervals = [{ start: "2026-09-11T00:00:00Z", end: NOW }];
+  const uncached = await buildTrainingExamples(store, config, {
+    trainingCutoff: cutoff,
+    coverageIntervals,
+    coverageAssertionRecords: null,
+  });
+  const sharedRowCache = { baseRowsBySlot: new Map(), eventRowsByKey: new Map() };
+  const cachedFirst = await buildTrainingExamples(store, config, {
+    trainingCutoff: cutoff,
+    coverageIntervals,
+    coverageAssertionRecords: null,
+    sharedRowCache,
+  });
+  const cachedSecond = await buildTrainingExamples(store, config, {
+    trainingCutoff: cutoff,
+    coverageIntervals,
+    coverageAssertionRecords: null,
+    sharedRowCache,
+  });
+
+  assert.deepEqual(cachedFirst.examples, uncached.examples);
+  assert.deepEqual(cachedSecond.examples, uncached.examples);
+  assert.equal(cachedFirst.positiveCount, uncached.positiveCount);
+  assert.equal(cachedFirst.negativeCount, uncached.negativeCount);
+  assert.equal(cachedFirst.censoredSlotCount, uncached.censoredSlotCount);
 });

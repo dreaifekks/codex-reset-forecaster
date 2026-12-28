@@ -1,7 +1,6 @@
 import { HistoricalMonitorProvider } from "../providers/historical-monitor-provider.mjs";
 import { RsshubXProvider } from "../providers/rsshub-x-provider.mjs";
 import {
-  isTransientResetReviewFailure,
   resetReviewPolicy,
   reviewResetClaims,
 } from "../semantic-assistance/reset-review.mjs";
@@ -61,20 +60,11 @@ export async function configuredCoverageWaiting(store, config, collection, now) 
 
 export function processContractSignature(config, now) {
   const nowMs = new Date(now).getTime();
-  const semantic = config.extractor?.semantic_assistance ?? {};
-  const resetReviewEnabled =
-    config.extractor?.reset_review?.enabled === true &&
-    semantic.enabled === true;
+  const resetReviewEnabled = config.extractor?.reset_review?.enabled === true;
   return hashLabel({
     taxonomy_version: config.taxonomy_version ?? null,
     deduplication_version: config.deduplication_version ?? null,
     extractor: extractorContract(config),
-    semantic_assistance: {
-      enabled: semantic.enabled === true,
-      policy_version: semantic.policy_version ?? null,
-      model: semantic.model ?? null,
-      thinking: semantic.thinking ?? null,
-    },
     reset_review: resetReviewEnabled ? resetReviewPolicy(config) : null,
     outcome_adjudication: outcomeAdjudicationContract(config),
     sources: config.sources ?? null,
@@ -87,53 +77,12 @@ export function processContractSignature(config, now) {
   });
 }
 
-export function earliestPendingResetReviewRecheckMs(resetReviewState, config) {
-  const policy = config.extractor?.reset_review;
-  if (!policy?.enabled || !config.extractor?.semantic_assistance?.enabled) {
-    return null;
-  }
-  const reviews = resetReviewState?.reviews ?? {};
-  const expectedPolicyHash = hashLabel(resetReviewPolicy(config));
-  const refreshMs = Number(policy.refresh_interval_hours ?? 6) * HOUR_MS;
-  const transientRetryMs = Number(policy.transient_retry_minutes ?? 10) * MINUTE_MS;
-  let earliest = null;
-  const consider = (ms) => {
-    if (earliest === null || ms < earliest) earliest = ms;
-  };
-  for (const entry of Object.values(reviews)) {
-    if (!entry || entry.disqualified_at) continue;
-    if (entry.pending_recheck_after) {
-      const recheckMs = Date.parse(entry.pending_recheck_after);
-      consider(Number.isFinite(recheckMs) ? recheckMs : 0);
-    }
-    if (entry.decision === "confirmed") continue;
-    if (entry.policy_hash !== expectedPolicyHash) {
-      consider(0);
-      continue;
-    }
-    if (entry.response_hash) continue;
-    if (entry.attempted_at === null) {
-      consider(0);
-      continue;
-    }
-    const previousAttempt =
-      entry.attempted_at === undefined ? entry.completed_at : entry.attempted_at;
-    const previousMs = Date.parse(previousAttempt);
-    if (!Number.isFinite(previousMs)) {
-      consider(0);
-      continue;
-    }
-    const cooldownMs = isTransientResetReviewFailure(entry)
-      ? transientRetryMs
-      : refreshMs;
-    consider(previousMs + cooldownMs);
-  }
-  return earliest;
+export function earliestPendingResetReviewRecheckMs() {
+  return null;
 }
 
-function hasDueResetReviewRetries(resetReviewState, config, nowMs) {
-  const earliest = earliestPendingResetReviewRecheckMs(resetReviewState, config);
-  return earliest !== null && nowMs >= earliest;
+function hasDueResetReviewRetries() {
+  return false;
 }
 
 async function readCanonicalWatermarks(store) {
@@ -204,8 +153,7 @@ export async function processRecords(
       await Promise.all([
         store.getMeta(PROCESS_WATERMARK_META_KEY, null),
         readCanonicalWatermarks(store),
-        config.extractor?.reset_review?.enabled &&
-        config.extractor?.semantic_assistance?.enabled
+        config.extractor?.reset_review?.enabled
           ? store.readState("reset-review", { reviews: {} })
           : Promise.resolve(null),
       ]);
@@ -214,11 +162,7 @@ export async function processRecords(
       ? hashLabel(resetReviewState)
       : null;
     const previousProcessedMs = Date.parse(previousWatermark?.processed_at);
-    const hasDueRetries = hasDueResetReviewRetries(
-      resetReviewState,
-      config,
-      nowMs,
-    );
+    const hasDueRetries = hasDueResetReviewRetries();
     const hasFutureObservations =
       previousWatermark?.processed_at &&
       typeof store.hasRawObservationAfter === "function"
@@ -240,13 +184,6 @@ export async function processRecords(
         normalized: {
           normalized: 0,
           records: [],
-          semantic_assistance: {
-            enabled: config.extractor?.semantic_assistance?.enabled === true,
-            attempted: 0,
-            applied: 0,
-            rejected: 0,
-            failed: 0,
-          },
         },
         resetReview: { reviewed: 0, confirmed: 0, pending: 0 },
         linked: { linked: 0, records: [] },
@@ -277,8 +214,7 @@ export async function processRecords(
   if (supportsWatermark) {
     const [postWatermarks, postResetReviewState] = await Promise.all([
       readCanonicalWatermarks(store),
-      config.extractor?.reset_review?.enabled &&
-      config.extractor?.semantic_assistance?.enabled
+      config.extractor?.reset_review?.enabled
         ? store.readState("reset-review", { reviews: {} })
         : Promise.resolve(null),
     ]);

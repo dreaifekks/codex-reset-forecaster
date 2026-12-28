@@ -179,10 +179,6 @@ test("Item 1: compose.yaml split environments for collector and web produce iden
     RESET_RUN_ON_START: "true",
     RESET_PUBLIC_BASE_URL: "https://codexreset.dreaife.tokyo",
     RESET_PUBLICATION_ENABLED: "true",
-    RESET_SEMANTIC_ASSISTANCE_ENABLED: "true",
-    RESET_SEMANTIC_ASSISTANCE_BASE_URL: "https://tokenflux.dev/v1",
-    RESET_SEMANTIC_ASSISTANCE_MODEL: "deepseek-flash",
-    RESET_SEMANTIC_ASSISTANCE_TOKEN_FILE: "/run/secrets/semantic-assistance-token",
     RSSHUB_BASE_URL: "https://rss.dreaife.tokyo",
     HISTORICAL_MONITOR_ENABLED: "true",
     HISTORICAL_MONITOR_URL: "https://codex-resets.com/",
@@ -194,16 +190,12 @@ test("Item 1: compose.yaml split environments for collector and web produce iden
     RESET_DATA_DIR: dir,
     RESET_PUBLIC_BASE_URL: "https://codexreset.dreaife.tokyo",
     RESET_PUBLICATION_ENABLED: "true",
-    RESET_SEMANTIC_ASSISTANCE_ENABLED: "true",
-    RESET_SEMANTIC_ASSISTANCE_MODEL: "deepseek-flash",
     HISTORICAL_MONITOR_ENABLED: "true",
     HISTORICAL_MONITOR_URL: "https://codex-resets.com/",
     RSSHUB_BASE_URL: "https://rss.dreaife.tokyo",
     WEB_PUSH_ENABLED: "false",
     WEB_PUSH_VAPID_KEYS_FILE: "/run/secrets/web-push-vapid.json",
   };
-  delete webEnv.RESET_SEMANTIC_ASSISTANCE_BASE_URL;
-  delete webEnv.RESET_SEMANTIC_ASSISTANCE_TOKEN_FILE;
 
   const inspectScript = `
     import { loadConfig } from "./src/core/config.mjs";
@@ -230,29 +222,13 @@ test("Item 1: compose.yaml split environments for collector and web produce iden
   );
 
   // Verify collector writes serving-snapshot with collector config and web serves 200 OK with web config
-  const { store, config: baseConfig, now, bundleDir } = await seedTrainedStore(t, {
-    extraOverrides: {
-      extractor: {
-        semantic_assistance: {
-          enabled: true,
-          token_file: null,
-        },
-      },
-    },
-  });
+  const { store, config: baseConfig, now, bundleDir } = await seedTrainedStore(t);
   await publishModelBundle(store, baseConfig, { bundleDir, now, forceProvisional: true });
 
   const collectorConfig = await loadConfig({
     overrides: {
       runtime: baseConfig.runtime,
       model: baseConfig.model,
-      extractor: {
-        semantic_assistance: {
-          enabled: true,
-          base_url: "https://proxy.internal.example/v1",
-          token_file: "/run/secrets/semantic-token",
-        },
-      },
     },
   });
   const webConfig = await loadConfig({
@@ -264,12 +240,6 @@ test("Item 1: compose.yaml split environments for collector and web produce iden
         web_push: { vapid_keys_file: "/run/secrets/vapid.json" },
       },
       model: baseConfig.model,
-      extractor: {
-        semantic_assistance: {
-          enabled: true,
-          token_file: null,
-        },
-      },
     },
   });
   assert.equal(collectorConfig.config_hash, webConfig.config_hash);
@@ -536,9 +506,7 @@ test("Item 4: SqliteStore readOnly mode and read-only CLI commands never mutate 
       ...process.env,
       RESET_CONFIG: roConfigFile,
       RESET_DATA_DIR: dir,
-      RESET_SEMANTIC_ASSISTANCE_ENABLED: "true",
     };
-    delete roEnv.RESET_SEMANTIC_ASSISTANCE_TOKEN_FILE;
 
     const { stdout: statusOut } = await execFileAsync("node", [CLI_PATH, "status"], {
       cwd: projectRoot,
@@ -591,7 +559,6 @@ test("Item 4: SqliteStore readOnly mode and read-only CLI commands never mutate 
         env: {
           ...process.env,
           RESET_DATA_DIR: "/proc/nonexistent-unwritable-dir",
-          RESET_SEMANTIC_ASSISTANCE_ENABLED: "true",
         },
       },
     );

@@ -1,4 +1,3 @@
-import { latestRevisionsAsOf } from "../core/revisions.mjs";
 import { timestampMillis } from "../core/time.mjs";
 
 export const AS_OF_MODE = Object.freeze({
@@ -13,18 +12,47 @@ export function assertAsOfMode(mode) {
   }
 }
 
-function latestByAvailability(records, cutoff, availableAt) {
-  const cutoffMs = timestampMillis(cutoff);
-  const selected = new Map();
-  for (const record of records) {
-    const available = availableAt(record);
-    if (!available || timestampMillis(available) > cutoffMs) continue;
-    const previous = selected.get(record.record_id);
-    if (!previous || record.revision > previous.revision) {
-      selected.set(record.record_id, record);
+const recordsByIdCache = new WeakMap();
+
+function groupRecordsById(records) {
+  let index = recordsByIdCache.get(records);
+  if (!index) {
+    index = new Map();
+    for (const record of records) {
+      let bucket = index.get(record.record_id);
+      if (!bucket) {
+        bucket = [];
+        index.set(record.record_id, bucket);
+      }
+      bucket.push(record);
     }
+    recordsByIdCache.set(records, index);
   }
-  return [...selected.values()];
+  return index;
+}
+
+function latestByAvailability(records, cutoff, availableAt, { requireCreatedAt = false } = {}) {
+  const cutoffMs = timestampMillis(cutoff);
+  const index = groupRecordsById(records);
+  const selected = [];
+  for (const bucket of index.values()) {
+    let best = null;
+    for (const record of bucket) {
+      const available = availableAt(record);
+      if (
+        !available ||
+        timestampMillis(available) > cutoffMs ||
+        (requireCreatedAt && timestampMillis(record.created_at) > cutoffMs)
+      ) {
+        continue;
+      }
+      if (!best || record.revision > best.revision) {
+        best = record;
+      }
+    }
+    if (best) selected.push(best);
+  }
+  return selected;
 }
 
 export function outcomeAvailableAt(outcome, mode = AS_OF_MODE.LIVE) {
@@ -50,7 +78,12 @@ export function outcomeAvailableAt(outcome, mode = AS_OF_MODE.LIVE) {
 export function latestOutcomesAsOf(records, cutoff, mode = AS_OF_MODE.LIVE) {
   assertAsOfMode(mode);
   if (mode === AS_OF_MODE.LIVE) {
-    return latestRevisionsAsOf(records, cutoff, (outcome) => outcome.data.known_at);
+    return latestByAvailability(
+      records,
+      cutoff,
+      (outcome) => outcome.data.known_at,
+      { requireCreatedAt: true },
+    );
   }
   return latestByAvailability(
     records,
@@ -62,7 +95,12 @@ export function latestOutcomesAsOf(records, cutoff, mode = AS_OF_MODE.LIVE) {
 export function latestSignalsAsOf(records, cutoff, mode = AS_OF_MODE.LIVE) {
   assertAsOfMode(mode);
   if (mode === AS_OF_MODE.LIVE) {
-    return latestRevisionsAsOf(records, cutoff, (signal) => signal.data.available_at);
+    return latestByAvailability(
+      records,
+      cutoff,
+      (signal) => signal.data.available_at,
+      { requireCreatedAt: true },
+    );
   }
   // The archive importer may attest the first normalized revision to an earlier
   // model-usable time while retaining the real canonical created_at. Later
@@ -73,10 +111,11 @@ export function latestSignalsAsOf(records, cutoff, mode = AS_OF_MODE.LIVE) {
 export function latestObservationsAsOf(records, cutoff, mode = AS_OF_MODE.LIVE) {
   assertAsOfMode(mode);
   if (mode === AS_OF_MODE.LIVE) {
-    return latestRevisionsAsOf(
+    return latestByAvailability(
       records,
       cutoff,
       (observation) => observation.data.first_seen_at,
+      { requireCreatedAt: true },
     );
   }
   return latestByAvailability(records, cutoff, (observation) => {

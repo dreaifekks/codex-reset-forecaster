@@ -54,7 +54,6 @@ docker compose -f compose.yaml -f compose.cloudflare.yaml \
 
 Mount secret files read-only; never embed credentials in `config/*.json` or `.env`:
 
-- `.secrets/semantic_api_key` → `RESET_SEMANTIC_ASSISTANCE_TOKEN_FILE` (for `reset-review/3` & timing assistance)
 - `.secrets/s3_credentials.json` → `S3_CREDENTIALS_FILE` (`{"access_key_id":"...","secret_access_key":"..."}`)
 - `.secrets/telegram_bot_token` / `.secrets/telegram_en_bot_token` → `TELEGRAM_BOT_TOKEN_FILE`
 - `.secrets/vapid_keys.json` → `WEB_PUSH_VAPID_KEYS_FILE` (optional Web Push)

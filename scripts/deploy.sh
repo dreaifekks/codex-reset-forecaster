@@ -110,15 +110,8 @@ run_live() {
 
   if [[ "${s3_sync_enabled,,}" == "true" ]]; then
     echo "deploy: running pre-cutover S3/R2 backup..."
-    local collector_cid running=""
-    collector_cid="$(docker compose ps -q forecaster-collector 2>/dev/null | head -n 1 || true)"
-    [[ -n "$collector_cid" ]] && running="$(docker inspect -f '{{.State.Running}}' "$collector_cid" 2>/dev/null || true)"
-    if [[ "$running" == "true" ]]; then
-      docker compose exec -T forecaster-collector node --disable-warning=ExperimentalWarning src/cli.mjs batch s3-backup
-    else
-      RESET_IMAGE="$target_image" docker compose run --rm --no-deps -T forecaster-collector \
-        node --disable-warning=ExperimentalWarning src/cli.mjs batch s3-backup
-    fi
+    RESET_IMAGE="$target_image" docker compose run --rm --no-deps -T forecaster-collector \
+      node --disable-warning=ExperimentalWarning src/cli.mjs batch s3-backup
   fi
 
   local prev_branch prev_sha prev_img_id="" has_rollback=0 svc cid

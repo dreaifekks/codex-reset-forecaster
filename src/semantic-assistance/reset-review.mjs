@@ -15,10 +15,16 @@ import { scopeIncludesProduct } from "../core/product-scope.mjs";
 import { clauseMatchesUnconditionalPattern } from "../core/reset-clause-policy.mjs";
 import { addHours, floorHour, halfOpenRange } from "../core/time.mjs";
 import { selectCurrentSignals } from "../pipeline/signal-selection.mjs";
-import { OpenAICompatibleSemanticTimingAssessor } from "./openai-compatible-chat.mjs";
 
-export const RESET_REVIEW_POLICY = "authority-reset-review/3";
+export const RESET_REVIEW_POLICY = "authority-reset-review/4";
+export const LEGACY_RESET_REVIEW_POLICY_V3 = "authority-reset-review/3";
 export const LEGACY_RESET_REVIEW_POLICY_V2 = "authority-reset-review/2";
+export const DETERMINISTIC_POST_TAGGER_MODEL = "deterministic-post-tagger";
+const ACCEPTED_RESET_REVIEW_POLICIES = [
+  LEGACY_RESET_REVIEW_POLICY_V2,
+  LEGACY_RESET_REVIEW_POLICY_V3,
+  RESET_REVIEW_POLICY,
+];
 
 const HOUR = 3_600_000;
 const MINUTE = 60_000;
@@ -95,9 +101,8 @@ export const RESET_REVIEW_PROMPT = [
 export function resetReviewPolicy(config) {
   return {
     ...config.extractor.reset_review,
-    model: config.extractor.semantic_assistance.model,
-    thinking: config.extractor.semantic_assistance.thinking ?? null,
-    prompt_hash: hashLabel(RESET_REVIEW_PROMPT),
+    policy_version: RESET_REVIEW_POLICY,
+    model: DETERMINISTIC_POST_TAGGER_MODEL,
   };
 }
 
@@ -310,25 +315,51 @@ function hasNativeLimitedOrNarrowResetAncestor(anchor, nativeIds, grouped) {
   return false;
 }
 
-function hasAnchorResetContext(anchor, nativeIds, grouped, authorityIds, windowHours) {
+function configuredAuthorityUsernames(config, authorityIds) {
+  const usernames = new Set();
+  for (const provider of Object.values(config?.providers ?? {})) {
+    for (const entry of [
+      ...(provider?.confirmation_identities ?? []),
+      ...(provider?.context_identities ?? []),
+    ]) {
+      if (
+        typeof entry?.username === "string" &&
+        entry.username.trim().length > 0 &&
+        (authorityIds.has(entry.identity_id) || AUTHORITATIVE_ROLES.has(entry.source_role))
+      ) {
+        usernames.add(entry.username.trim().replace(/^@/, "").toLowerCase());
+      }
+    }
+  }
+  return usernames;
+}
+
+function hasAnchorResetContext(anchor, nativeIds, grouped, authorityIds, windowHours, config = null) {
   const anchorId = statusId(anchor);
   const anchorPublishedMs = Date.parse(anchor.data.published_at);
+  const anchorText = text(anchor);
   const replyRelation = (anchor.data.native_relations ?? []).find((rel) => rel?.type === "in_reply_to");
   const replyTarget = replyRelation ? grouped.get(relationStatusId(replyRelation)) : null;
+  const rePrefixHandle = anchorText.match(/^Re\s+@([A-Za-z0-9_]{1,15})\b/i)?.[1]?.toLowerCase() ?? null;
+  const authorityUsernames = configuredAuthorityUsernames(config, authorityIds);
+  const nonAuthorityReplyPrefix = Boolean(
+    rePrefixHandle && !authorityUsernames.has(rePrefixHandle),
+  );
   const nonAuthorityReply = Boolean(
-    replyRelation &&
-    replyTarget &&
-    !authorityIds.has(replyTarget.data.author.identity_id),
+    (replyRelation && replyTarget && !authorityIds.has(replyTarget.data.author.identity_id)) ||
+    nonAuthorityReplyPrefix,
   );
 
   for (const relId of nativeIds) {
     if (relId === anchorId) continue;
     const obs = grouped.get(relId);
     if (obs && exact(obs) && RESET.test(text(obs)) && !hasLimitedOrNarrowReset(text(obs))) {
-      return { nonAuthorityReply, hasResetContext: true };
+      return { nonAuthorityReply, hasResetContext: true, contextRef: recordRef(obs) };
     }
   }
 
+  let bestContextObs = null;
+  let bestContextMs = -Infinity;
   for (const obs of grouped.values()) {
     if (statusId(obs) === anchorId || !exact(obs)) continue;
     if (!authorityIds.has(obs.data.author.identity_id)) continue;
@@ -337,10 +368,16 @@ function hasAnchorResetContext(anchor, nativeIds, grouped, authorityIds, windowH
     if (anchorPublishedMs - pubMs > windowHours * HOUR) continue;
     const body = text(obs);
     if (RESET.test(body) && !hasLimitedOrNarrowReset(body) && !hasExplicitNonCodexProductOnly(body)) {
-      return { nonAuthorityReply, hasResetContext: true };
+      if (pubMs > bestContextMs) {
+        bestContextMs = pubMs;
+        bestContextObs = obs;
+      }
     }
   }
-  return { nonAuthorityReply, hasResetContext: false };
+  if (bestContextObs) {
+    return { nonAuthorityReply, hasResetContext: true, contextRef: recordRef(bestContextObs) };
+  }
+  return { nonAuthorityReply, hasResetContext: false, contextRef: null };
 }
 
 function formatEvidenceItem(observation, role) {
@@ -504,8 +541,11 @@ export function resetReviewEvidenceValid(review, anchor, observations, config) {
     return false;
   }
 
-  // Read-only backward compatibility for already-stored authority-reset-review/2 records.
-  if (review.policy_version === LEGACY_RESET_REVIEW_POLICY_V2) {
+  // Read-only backward compatibility for already-stored authority-reset-review/2 and /3 records.
+  if (
+    review.policy_version === LEGACY_RESET_REVIEW_POLICY_V2 ||
+    review.policy_version === LEGACY_RESET_REVIEW_POLICY_V3
+  ) {
     const anchorKey = key(recordRef(anchor));
     const citations = Array.isArray(review.citations) ? review.citations : [];
     const hasAnchorCompletionQuote = citations.some((citation) =>
@@ -516,7 +556,16 @@ export function resetReviewEvidenceValid(review, anchor, observations, config) {
       citation.quote.trim().length >= 3 &&
       anchorText.includes(citation.quote)
     );
-    return hasAnchorCompletionQuote;
+    if (!hasAnchorCompletionQuote) return false;
+    if (review.policy_version === LEGACY_RESET_REVIEW_POLICY_V3) {
+      if (review.is_platform_codex_scope === false || review.is_banked_or_narrow === true) {
+        return false;
+      }
+      const nativeIds = collectNativeChain([statusId(anchor)], grouped);
+      if (hasFutureScheduleSelfReply(anchor, grouped, authorityIds)) return false;
+      if (hasNativeLimitedOrNarrowResetAncestor(anchor, nativeIds, grouped)) return false;
+    }
+    return true;
   }
 
   if (review.policy_version !== RESET_REVIEW_POLICY) return false;
@@ -536,11 +585,15 @@ export function resetReviewEvidenceValid(review, anchor, observations, config) {
   return true;
 }
 
-function reviewSignal(anchor, review, config, prior) {
+function reviewSignal(anchor, review, config, prior, { contextRef = null } = {}) {
   const extractor = extractorContract(config);
   const confirmed = review.decision === "confirmed";
   const id = `authority-reset-review:${statusId(anchor)}:${hashLabel(resetReviewPolicy(config))}`;
-  const refs = [recordRef(anchor), ...(review.citations ?? []).map((citation) => citation.observation_ref)];
+  const refs = [
+    recordRef(anchor),
+    ...(review.citations ?? []).map((citation) => citation.observation_ref),
+    ...(contextRef ? [contextRef] : []),
+  ];
   const uniqueRefs = [...new Map(refs.map((ref) => [key(ref), ref])).values()];
   const root = `x_post:${statusId(anchor)}`;
   const occurred = halfOpenRange(
@@ -629,6 +682,186 @@ export function isTransientResetReviewFailure(entry) {
   );
 }
 
+function extractCompletionQuote(value, allowContextual = false) {
+  const raw = String(value ?? "").trim();
+  if (!raw) return "";
+  const clauses = splitClauses(raw);
+
+  for (const clause of clauses) {
+    if (
+      RESET.test(clause) &&
+      clauseMatchesUnconditionalPattern(clause, COMPLETED) &&
+      !FUTURE_OR_DENIED_CLAUSE.test(clause) &&
+      !NON_COMPLETION_DONE.test(clause) &&
+      !hasExplicitNonCodexProductOnly(clause) &&
+      raw.includes(clause)
+    ) {
+      return clause.slice(0, 1000);
+    }
+  }
+
+  for (let index = 0; index < clauses.length; index += 1) {
+    const current = clauses[index];
+    const next = clauses[index + 1] ?? "";
+    if (
+      clauseMatchesUnconditionalPattern(current, IMMEDIATE_GIFT_COMPLETION) &&
+      !FUTURE_OR_DENIED_CLAUSE.test(current) &&
+      !FUTURE_SCHEDULE_CUE.test(current) &&
+      !hasExplicitNonCodexProductOnly(current) &&
+      raw.includes(current)
+    ) {
+      return current.slice(0, 1000);
+    }
+    if (
+      next &&
+      clauseMatchesUnconditionalPattern(`${current} ${next}`, IMMEDIATE_GIFT_COMPLETION) &&
+      !FUTURE_OR_DENIED_CLAUSE.test(current) &&
+      !FUTURE_SCHEDULE_CUE.test(current) &&
+      !FUTURE_OR_DENIED_CLAUSE.test(next) &&
+      !FUTURE_SCHEDULE_CUE.test(next) &&
+      !hasExplicitNonCodexProductOnly(`${current} ${next}`)
+    ) {
+      const start = raw.indexOf(current);
+      const end = start >= 0 ? raw.indexOf(next, start) : -1;
+      if (start >= 0 && end >= start) {
+        return raw.slice(start, end + next.length).slice(0, 1000);
+      }
+    }
+  }
+
+  if (allowContextual) {
+    for (const clause of clauses) {
+      if (
+        clauseMatchesUnconditionalPattern(clause, CONTEXT_COMPLETION_CLAUSE) &&
+        !FUTURE_OR_DENIED_CLAUSE.test(clause) &&
+        !FUTURE_SCHEDULE_CUE.test(clause) &&
+        !NON_COMPLETION_DONE.test(clause) &&
+        !hasExplicitNonCodexProductOnly(clause) &&
+        raw.includes(clause)
+      ) {
+        return clause.slice(0, 1000);
+      }
+    }
+    if (!COLLOQUIAL_UNRELATED_SUBJECT.test(raw)) {
+      for (const clause of clauses) {
+        if (
+          !/[?？]/u.test(clause) &&
+          !FUTURE_SCHEDULE_CUE.test(clause) &&
+          !FUTURE_OR_DENIED_CLAUSE.test(clause) &&
+          !hasExplicitNonCodexProductOnly(clause) &&
+          clauseMatchesUnconditionalPattern(clause, COLLOQUIAL_CONTEXT_COMPLETION_CUE) &&
+          raw.includes(clause)
+        ) {
+          return clause.slice(0, 1000);
+        }
+      }
+    }
+  }
+  return "";
+}
+
+export function tagAuthorityResetPost(anchor, observations, config, cutoff) {
+  const id = statusId(anchor);
+  const authorityIds = confirmationIdentityIds(config);
+  const policy = config?.extractor?.reset_review;
+  const anchorText = text(anchor);
+  if (
+    !anchor ||
+    !policy ||
+    !exact(anchor) ||
+    !id ||
+    !authorityIds.has(anchor.data.author.identity_id) ||
+    !primaryEvidenceAllowed(anchor, config) ||
+    anchor.data.selection_context?.feature_eligible === false ||
+    anchor.data.selection_context?.outcome_conditioned
+  ) {
+    return { eligible: false, tag: "disqualified", score: 0, completion_quote: "", context_ref: null, reason: "ineligible_anchor" };
+  }
+  if (
+    LIMITED.test(anchorText) ||
+    hasNarrowAuthorityResetScope(anchorText) ||
+    EXPLICIT_NEGATION_OR_CANCEL.test(anchorText) ||
+    hasExplicitNonCodexProductOnly(anchorText)
+  ) {
+    return { eligible: false, tag: "disqualified", score: 0, completion_quote: "", context_ref: null, reason: "disqualified_scope_or_negation" };
+  }
+
+  const grouped = groupObservationsForCutoff(observations, config, cutoff, { anchor });
+  const nativeIds = collectNativeChain([id], grouped);
+  if (hasFutureScheduleSelfReply(anchor, grouped, authorityIds)) {
+    return { eligible: false, tag: "disqualified", score: 0, completion_quote: "", context_ref: null, reason: "future_schedule_self_reply" };
+  }
+  if (hasNativeLimitedOrNarrowResetAncestor(anchor, nativeIds, grouped)) {
+    return { eligible: false, tag: "disqualified", score: 0, completion_quote: "", context_ref: null, reason: "limited_or_narrow_ancestor" };
+  }
+  if (hasLaterAuthorityContradiction(anchor, grouped, authorityIds, policy.window_hours)) {
+    return { eligible: false, tag: "disqualified", score: 0, completion_quote: "", context_ref: null, reason: "later_authority_contradiction" };
+  }
+
+  const { nonAuthorityReply, hasResetContext, contextRef } = hasAnchorResetContext(
+    anchor,
+    nativeIds,
+    grouped,
+    authorityIds,
+    policy.window_hours,
+    config,
+  );
+  const selfComplete = ownResetCompletion(anchorText, false);
+  if (nonAuthorityReply && !selfComplete) {
+    return {
+      eligible: false,
+      tag: "disqualified",
+      score: 0,
+      completion_quote: "",
+      context_ref: null,
+      reason: "external_user_reply_without_explicit_reset",
+    };
+  }
+
+  if (selfComplete) {
+    const completionQuote = extractCompletionQuote(anchorText, false);
+    if (completionQuote.trim().length >= 3 && anchorText.includes(completionQuote)) {
+      return {
+        eligible: true,
+        tag: "completed_explicit",
+        score: 0.98,
+        completion_quote: completionQuote,
+        context_ref: contextRef,
+        reason: "确定性规则确认权威帖子明确宣告平台重置完成。",
+      };
+    }
+  }
+
+  const directParents = directNativeRelationIds(anchor);
+  const missingImmediateNative = directParents.some((relId) => !grouped.has(relId));
+  if (missingImmediateNative && !selfComplete) {
+    return {
+      eligible: true,
+      tag: "pending_context",
+      score: 0,
+      completion_quote: "",
+      context_ref: contextRef,
+      reason: "关联回复上下文尚未采齐，等待补齐后复核。",
+    };
+  }
+
+  if (!nonAuthorityReply && hasResetContext && ownResetCompletion(anchorText, true)) {
+    const completionQuote = extractCompletionQuote(anchorText, true);
+    if (completionQuote.trim().length >= 3 && anchorText.includes(completionQuote)) {
+      return {
+        eligible: true,
+        tag: "completed_contextual",
+        score: 0.92,
+        completion_quote: completionQuote,
+        context_ref: contextRef,
+        reason: "确定性规则结合权威重置上下文确认本次重置完成。",
+      };
+    }
+  }
+
+  return { eligible: false, tag: "disqualified", score: 0, completion_quote: "", context_ref: null, reason: "no_completion_signal" };
+}
+
 function isObservationEligibleResetReviewAnchor(
   observation,
   allGrouped,
@@ -660,6 +893,7 @@ function isObservationEligibleResetReviewAnchor(
     contextGrouped,
     authorityIds,
     policy.window_hours,
+    config,
   );
   if (nonAuthorityReply && !ownResetCompletion(text(observation), false)) return false;
   return ownResetCompletion(text(observation), hasResetContext);
@@ -688,7 +922,6 @@ function extractAnchorCompletionQuote(review, anchor) {
 
 export async function reviewResetClaims(store, config, {
   now = new Date(),
-  assessor = null,
   clock = () => new Date(),
   fullHistory = false,
 } = {}) {
@@ -696,14 +929,12 @@ export async function reviewResetClaims(store, config, {
   if (!policy) {
     return { reviewed: 0, confirmed: 0, pending: 0 };
   }
-  const llmEnabled = Boolean(
-    policy.enabled && config.extractor?.semantic_assistance?.enabled,
-  );
+  const reviewEnabled = policy.enabled === true;
   const signals = await store.all("normalized_signal");
   const hasStoredResetReviews = signals.some((signal) =>
     Boolean(signal.data.extraction?.reset_review)
   );
-  if (!llmEnabled && !hasStoredResetReviews) {
+  if (!reviewEnabled && !hasStoredResetReviews) {
     return { reviewed: 0, confirmed: 0, pending: 0 };
   }
   const cutoff = new Date(now).toISOString();
@@ -768,14 +999,14 @@ export async function reviewResetClaims(store, config, {
       (latestReviewSignal &&
         latestReviewSignal.data.extraction?.reset_review?.decision === "confirmed" &&
         latestReviewSignal.data.claim?.phase === "completed" &&
-        [LEGACY_RESET_REVIEW_POLICY_V2, RESET_REVIEW_POLICY].includes(
+        ACCEPTED_RESET_REVIEW_POLICIES.includes(
           latestReviewSignal.data.extraction.reset_review.policy_version,
         )) ||
       (!latestReviewSignal &&
         cache.reviews?.[id]?.decision === "confirmed" &&
         !cache.reviews?.[id]?.disqualified_at),
     );
-    if (!llmEnabled && !hasPriorConfirmed) continue;
+    if (!reviewEnabled && !hasPriorConfirmed) continue;
     if (
       !fullHistory &&
       age > policy.lookback_days * 24 * HOUR &&
@@ -788,16 +1019,9 @@ export async function reviewResetClaims(store, config, {
     candidates.set(id, observation);
   }
 
-  if (llmEnabled) {
-    assessor ??= new OpenAICompatibleSemanticTimingAssessor({
-      policy: { ...config.extractor.semantic_assistance, maximum_input_chars: 24000 },
-    });
-  }
   const summary = { reviewed: 0, confirmed: 0, pending: 0 };
   let cacheDirty = false;
   const expectedPolicyHash = hashLabel(resetReviewPolicy(config));
-  const transientRetryMs = Number(policy.transient_retry_minutes ?? 10) * MINUTE;
-  const refreshMs = Number(policy.refresh_interval_hours ?? 6) * HOUR;
 
   // Withdraw cached or canonical confirmations disqualified by new context
   // (e.g., clarifying future self-reply or banked ancestor).
@@ -863,7 +1087,8 @@ export async function reviewResetClaims(store, config, {
       withdrawnReview = {
         policy_version: RESET_REVIEW_POLICY,
         policy_hash: expectedPolicyHash,
-        model: config.extractor.semantic_assistance.model,
+        model: DETERMINISTIC_POST_TAGGER_MODEL,
+        tag: "pending_context",
         decision: "pending",
         subject: prior?.subject ?? priorSignal?.data?.extraction?.reset_review?.subject ?? "",
         is_platform_codex_scope: false,
@@ -960,7 +1185,7 @@ export async function reviewResetClaims(store, config, {
         observations,
         config,
       ) &&
-      (prior?.input_hash === inputHash || !llmEnabled || !prior)
+      (prior?.input_hash === inputHash || !reviewEnabled || !prior)
     ) {
       if (prior?.pending_recheck_after || prior?.pending_input_hash) {
         const cleaned = { ...prior };
@@ -972,12 +1197,12 @@ export async function reviewResetClaims(store, config, {
       continue;
     }
 
-    // Carry forward already-confirmed v2/v3 reviews without re-calling LLM.
+    // Carry forward already-confirmed v2/v3 reviews without re-tagging.
     const isCausalPriorConfirmed = (review) => {
       if (
         !review ||
         review.decision !== "confirmed" ||
-        ![LEGACY_RESET_REVIEW_POLICY_V2, RESET_REVIEW_POLICY].includes(review.policy_version)
+        !ACCEPTED_RESET_REVIEW_POLICIES.includes(review.policy_version)
       ) {
         return false;
       }
@@ -1013,7 +1238,8 @@ export async function reviewResetClaims(store, config, {
         const carriedReview = {
           policy_version: RESET_REVIEW_POLICY,
           policy_hash: expectedPolicyHash,
-          model: priorConfirmedReview.model || config.extractor.semantic_assistance.model,
+          model: priorConfirmedReview.model || DETERMINISTIC_POST_TAGGER_MODEL,
+          ...(priorConfirmedReview.tag ? { tag: priorConfirmedReview.tag } : {}),
           decision: "confirmed",
           subject: String(priorConfirmedReview.subject ?? "").slice(0, 100),
           is_platform_codex_scope: true,
@@ -1072,7 +1298,7 @@ export async function reviewResetClaims(store, config, {
       }
     }
 
-    if (!llmEnabled) continue;
+    if (!reviewEnabled) continue;
 
     if (!prior?.disqualified_at && prior?.input_hash === inputHash && prior.response_hash) {
       if (prior.pending_recheck_after || prior.pending_input_hash) {
@@ -1085,84 +1311,41 @@ export async function reviewResetClaims(store, config, {
       continue;
     }
 
-    const previousAttempt = prior?.attempted_at === undefined ? prior?.completed_at : prior.attempted_at;
-    const previousAttemptMs = Date.parse(previousAttempt);
-    const cooldownMs = isTransientResetReviewFailure(prior) ? transientRetryMs : refreshMs;
-    if (
-      !fullHistory &&
-      !prior?.disqualified_at &&
-      prior?.policy_hash === expectedPolicyHash &&
-      Number.isFinite(previousAttemptMs) &&
-      cutoffMs - previousAttemptMs < cooldownMs
-    ) {
-      if (prior.input_hash !== inputHash) {
-        const recheckAfter = new Date(previousAttemptMs + cooldownMs).toISOString();
-        if (prior.pending_recheck_after !== recheckAfter || prior.pending_input_hash !== inputHash) {
-          cache.reviews[id] = {
-            ...prior,
-            pending_recheck_after: recheckAfter,
-            pending_input_hash: inputHash,
-          };
-          cacheDirty = true;
-        }
-      }
-      continue;
-    }
-
-    const attempt = fullHistory || summary.reviewed < policy.maximum_reviews_per_run;
-    let parsed = null;
-    let failure = null;
-    let responseText = null;
-    try {
-      if (!attempt) throw new Error("awaiting_review_budget");
-      if (bundle.incomplete) throw new Error("evidence_window_incomplete");
-      const content = await assessor.requestContent(bundle, RESET_REVIEW_PROMPT);
-      responseText = content;
-      const rawParsed = JSON.parse(
-        content.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, ""),
-      );
-      if (
-        !["confirmed", "pending"].includes(rawParsed?.decision) ||
-        typeof rawParsed.is_platform_codex_scope !== "boolean" ||
-        typeof rawParsed.is_banked_or_narrow !== "boolean" ||
-        !Number.isFinite(rawParsed.confidence) ||
-        rawParsed.confidence < 0 ||
-        rawParsed.confidence > 1 ||
-        typeof rawParsed.reason !== "string" ||
-        typeof rawParsed.completion_quote !== "string" ||
-        (rawParsed.subject !== undefined && (typeof rawParsed.subject !== "string" || rawParsed.subject.length > 100))
-      ) {
-        throw new Error("invalid_review_response");
-      }
-      parsed = rawParsed;
-    } catch (error) {
-      parsed = null;
-      failure = String(error.message).slice(0, 240);
-    }
+    const tagged = tagAuthorityResetPost(anchor, observations, config, cutoff);
+    if (!tagged.eligible) continue;
 
     const completedAt = new Date(Math.max(cutoffMs, new Date(clock()).getTime())).toISOString();
-    const completionQuote = parsed?.completion_quote ?? "";
-    const validQuote = completionQuote.trim().length >= 3 && text(anchor).includes(completionQuote);
+    const isConfirmed =
+      tagged.tag !== "pending_context" &&
+      tagged.score >= policy.minimum_confidence &&
+      tagged.completion_quote.trim().length >= 3 &&
+      text(anchor).includes(tagged.completion_quote);
     const review = {
       policy_version: RESET_REVIEW_POLICY,
       policy_hash: expectedPolicyHash,
-      model: config.extractor.semantic_assistance.model,
-      decision: parsed?.decision ?? "pending",
-      subject: String(parsed?.subject ?? "").slice(0, 100),
-      is_platform_codex_scope: parsed?.is_platform_codex_scope ?? false,
-      is_banked_or_narrow: parsed?.is_banked_or_narrow ?? false,
-      completion_quote: validQuote ? completionQuote : "",
-      confidence: parsed?.confidence ?? 0,
-      reason: parsed?.reason?.slice(0, 1000) ??
-        (failure === "awaiting_review_budget"
-          ? "等待下一轮语义分析。"
-          : "语义分析暂不可用，等待重试。"),
+      model: DETERMINISTIC_POST_TAGGER_MODEL,
+      tag: tagged.tag,
+      decision: isConfirmed ? "confirmed" : "pending",
+      subject: tagged.tag,
+      is_platform_codex_scope: isConfirmed,
+      is_banked_or_narrow: false,
+      completion_quote: isConfirmed ? tagged.completion_quote : "",
+      confidence: isConfirmed ? tagged.score : 0,
+      reason: tagged.reason.slice(0, 1000),
       knowledge_cutoff: cutoff,
       completed_at: completedAt,
       input_hash: inputHash,
-      response_hash: parsed ? hashLabel(parsed) : null,
-      citations: validQuote
-        ? [{ observation_ref: recordRef(anchor), quote: completionQuote, purpose: "completion" }]
+      response_hash: isConfirmed
+        ? hashLabel({
+            policy_version: RESET_REVIEW_POLICY,
+            tag: tagged.tag,
+            score: tagged.score,
+            completion_quote: tagged.completion_quote,
+            input_hash: inputHash,
+          })
+        : null,
+      citations: isConfirmed
+        ? [{ observation_ref: recordRef(anchor), quote: tagged.completion_quote, purpose: "completion" }]
         : [],
       window: halfOpenRange(
         addHours(floorHour(anchor.data.published_at), -policy.window_hours),
@@ -1171,39 +1354,37 @@ export async function reviewResetClaims(store, config, {
         "unresolved authority reset window",
       ),
     };
-    if (!resetReviewEvidenceValid(review, anchor, observations, config)) {
+    if (isConfirmed && !resetReviewEvidenceValid(review, anchor, observations, config)) {
       review.decision = "pending";
-      if (parsed?.decision === "confirmed") {
-        review.reason = `原文证据校验未通过，待确认。${review.reason}`.slice(0, 1000);
-      }
+      review.tag = "pending_context";
+      review.subject = "pending_context";
+      review.is_platform_codex_scope = false;
+      review.completion_quote = "";
+      review.confidence = 0;
+      review.response_hash = null;
+      review.citations = [];
+      review.reason = `原文证据校验未通过，待确认。${review.reason}`.slice(0, 1000);
     }
 
     const auditBlobRef = await store.writeBlob(
       "semantic-reset-reviews",
       `${inputHash}:${completedAt}`,
-      { bundle, response: parsed, response_text: responseText, failure, review },
+      { bundle, tagged, failure: review.decision === "pending" ? "evidence_window_incomplete" : null, review },
     );
     review.audit_blob_ref = auditBlobRef;
     const priorSignal = signals.find((signal) => signal.record_id === reviewSignalId) ?? null;
-    const signal = reviewSignal(anchor, review, config, priorSignal);
+    const signal = reviewSignal(anchor, review, config, priorSignal, { contextRef: tagged.context_ref });
     await store.append(signal);
-    const transientFailure = Boolean(
-      attempt &&
-      !parsed &&
-      failure &&
-      failure !== "awaiting_review_budget" &&
-      failure !== "evidence_window_incomplete",
-    );
     cache.reviews[id] = {
       ...review,
-      attempted_at: attempt ? completedAt : null,
-      failure,
-      transient_failure: transientFailure,
+      attempted_at: completedAt,
+      failure: review.decision === "pending" ? "evidence_window_incomplete" : null,
+      transient_failure: false,
       signal_ref: recordRef(signal),
     };
     await store.writeState("reset-review", cache);
     cacheDirty = false;
-    if (attempt) summary.reviewed += 1;
+    summary.reviewed += 1;
     summary[review.decision] += 1;
     summary.completed_at = completedAt;
   }

@@ -408,7 +408,6 @@ test("processRecords short-circuits on idle rounds and invalidates on new record
       },
       providers: { rsshub_x_timeline: { enabled: true } },
       extractor: {
-        semantic_assistance: { enabled: true },
         reset_review: { enabled: true },
       },
     },

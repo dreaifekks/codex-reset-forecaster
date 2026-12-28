@@ -135,77 +135,16 @@ function validateSchedulerInterval(config) {
   }
 }
 
-function validateSemanticAssistance(config) {
-  const policy = config.extractor?.semantic_assistance;
-  let baseUrl;
-  try {
-    baseUrl = new URL(policy?.base_url);
-  } catch {
-    throw new TypeError(
-      "extractor.semantic_assistance.base_url must be an absolute HTTP(S) URL",
-    );
-  }
-  const localHttp = baseUrl.protocol === "http:" &&
-    ["127.0.0.1", "localhost", "::1"].includes(baseUrl.hostname);
-  if (
-    policy?.policy_version !== "semantic-timing-assistance/1" ||
-    typeof policy.enabled !== "boolean" ||
-    policy.protocol !== "openai-compatible-chat-completions/1" ||
-    !["https:", "http:"].includes(baseUrl.protocol) ||
-    (baseUrl.protocol === "http:" && !localHttp) ||
-    baseUrl.username ||
-    baseUrl.password ||
-    baseUrl.search ||
-    baseUrl.hash ||
-    typeof policy.model !== "string" ||
-    policy.model.trim().length === 0 ||
-    ![undefined, "enabled", "disabled"].includes(policy.thinking) ||
-    ![null, "string"].includes(
-      policy.token_file === null ? null : typeof policy.token_file,
-    ) ||
-    policy.prompt_version !== "authority-quote-timing/1" ||
-    !Number.isInteger(policy.request_timeout_ms) ||
-    policy.request_timeout_ms < 100 ||
-    policy.request_timeout_ms > 60_000 ||
-    !Number.isInteger(policy.maximum_input_chars) ||
-    policy.maximum_input_chars < 256 ||
-    policy.maximum_input_chars > 20_000 ||
-    !Number.isInteger(policy.maximum_output_bytes) ||
-    policy.maximum_output_bytes < 1_024 ||
-    policy.maximum_output_bytes > 1_048_576 ||
-    !Number.isInteger(policy.max_tokens) ||
-    policy.max_tokens < 32 ||
-    policy.max_tokens > 2_048 ||
-    !Number.isFinite(policy.minimum_confidence) ||
-    policy.minimum_confidence < 0 ||
-    policy.minimum_confidence > 1 ||
-    !Number.isFinite(policy.maximum_observation_age_hours) ||
-    policy.maximum_observation_age_hours <= 0 ||
-    policy.maximum_observation_age_hours > 168
-  ) {
-    throw new TypeError(
-      "extractor.semantic_assistance must use the supported bounded fail-closed policy",
-    );
-  }
-  policy.base_url = baseUrl.toString().replace(/\/$/, "");
-  policy.model = policy.model.trim();
-  if (typeof policy.token_file === "string") {
-    const trimmed = policy.token_file.trim();
-    policy.token_file = trimmed.length > 0 ? path.resolve(root, trimmed) : null;
-  }
-}
-
 function validateResetReview(config) {
   const policy = config.extractor.reset_review;
-  if (!policy || policy.policy_version !== "authority-reset-review/3" ||
+  if (!policy || policy.policy_version !== "authority-reset-review/4" ||
       typeof policy.enabled !== "boolean" ||
       (policy.enabled && config.outcome_definition.event_semantics !== "qualifying_authority_completion_statement") ||
       !Number.isFinite(policy.minimum_confidence) || policy.minimum_confidence < 0.5 || policy.minimum_confidence > 1 ||
       [["window_hours", 1, 72], ["background_days", 1, 90], ["lookback_days", 1, 30],
-       ["refresh_interval_hours", 1, 24], ["transient_retry_minutes", 1, 360],
-       ["maximum_posts", 4, 40], ["maximum_reviews_per_run", 1, 8]]
+       ["maximum_posts", 4, 40]]
         .some(([key, min, max]) => !Number.isInteger(policy[key]) || policy[key] < min || policy[key] > max)) {
-    throw new TypeError("extractor.reset_review must use the bounded authority-reset-review/3 policy");
+    throw new TypeError("extractor.reset_review must use the bounded authority-reset-review/4 policy");
   }
 }
 
@@ -497,20 +436,9 @@ function semanticConfigHash(config) {
     config_hash: _configHash,
     ...semanticConfig
   } = config;
-  const {
-    token_file: _semanticTokenFile,
-    base_url: _semanticBaseUrl,
-    request_timeout_ms: _semanticTimeoutMs,
-    maximum_output_bytes: _semanticMaxOutputBytes,
-    ...semanticAssistance
-  } = semanticConfig.extractor?.semantic_assistance ?? {};
   return hashLabel({
     ...semanticConfig,
     providers: semanticProvidersForHash(semanticConfig.providers),
-    extractor: {
-      ...semanticConfig.extractor,
-      semantic_assistance: semanticAssistance,
-    },
   });
 }
 
@@ -617,19 +545,13 @@ export async function loadConfig({ configPath = process.env.RESET_CONFIG, overri
   }
   config.providers.rsshub_x_timeline.base_url = process.env.RSSHUB_BASE_URL ??
     config.providers.rsshub_x_timeline.base_url;
-  if (process.env.RESET_SEMANTIC_ASSISTANCE_ENABLED !== undefined) {
-    config.extractor.semantic_assistance.enabled =
-      process.env.RESET_SEMANTIC_ASSISTANCE_ENABLED === "true";
+  if (config.extractor?.semantic_assistance !== undefined) {
+    delete config.extractor.semantic_assistance;
   }
-  config.extractor.semantic_assistance.base_url =
-    process.env.RESET_SEMANTIC_ASSISTANCE_BASE_URL ??
-    config.extractor.semantic_assistance.base_url;
-  config.extractor.semantic_assistance.model =
-    process.env.RESET_SEMANTIC_ASSISTANCE_MODEL ??
-    config.extractor.semantic_assistance.model;
-  if (process.env.RESET_SEMANTIC_ASSISTANCE_TOKEN_FILE?.trim()) {
-    config.extractor.semantic_assistance.token_file =
-      process.env.RESET_SEMANTIC_ASSISTANCE_TOKEN_FILE.trim();
+  if (config.extractor?.reset_review) {
+    delete config.extractor.reset_review.refresh_interval_hours;
+    delete config.extractor.reset_review.transient_retry_minutes;
+    delete config.extractor.reset_review.maximum_reviews_per_run;
   }
   if (process.env.HISTORICAL_MONITOR_ENABLED !== undefined) {
     config.providers.historical_monitor.enabled = process.env.HISTORICAL_MONITOR_ENABLED === "true";
@@ -653,7 +575,6 @@ export async function loadConfig({ configPath = process.env.RESET_CONFIG, overri
   validatePublicationRuntime(config);
   validateS3SyncRuntime(config);
   validateSchedulerInterval(config);
-  validateSemanticAssistance(config);
   validateResetReview(config);
   validateRsshubXProvider(config);
   config.config_hash = semanticConfigHash(config);

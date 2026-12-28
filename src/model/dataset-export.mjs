@@ -264,6 +264,10 @@ export async function exportTrainingBundle(store, config, {
       : COVERAGE_AS_OF_MODE.LIVE;
 
   const preloadedRecords = { signals, outcomes, observations };
+  const sharedRowCache = {
+    baseRowsBySlot: new Map(),
+    eventRowsByKey: new Map(),
+  };
   const fullTrain = await buildTrainingExamples(store, config, {
     trainingCutoff,
     coverageAssertionRecords: assertions,
@@ -271,6 +275,7 @@ export async function exportTrainingBundle(store, config, {
     coverageAsOfMode,
     minimumEventCount: 0,
     preloadedRecords,
+    sharedRowCache,
   });
 
   const negativeExamples = [];
@@ -440,6 +445,7 @@ export async function exportTrainingBundle(store, config, {
           coverageAsOfMode,
           minimumEventCount: config.model.minimum_outcomes,
           preloadedRecords,
+          sharedRowCache,
         });
       } catch (error) {
         if (burnInReached) {

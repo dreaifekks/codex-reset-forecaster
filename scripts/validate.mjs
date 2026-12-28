@@ -238,7 +238,6 @@ if (
   !providerSchema.$defs?.outcomeDefinition ||
   !providerSchema.$defs?.liveEvidencePolicy ||
   !providerSchema.$defs?.extractorPolicy ||
-  !providerSchema.$defs?.semanticAssistancePolicy ||
   !providerSchema.$defs?.resetReviewPolicy ||
   !providerSchema.$defs?.authorityTimingPolicy
 ) {
@@ -269,7 +268,7 @@ if (
       "tempered_baseline_first_event_mass" ||
   modelBundleSchema.properties?.architecture?.const !== "ridge_logistic_hazard/1" ||
   providerSchema.$defs?.resetReviewPolicy?.properties?.policy_version?.const !==
-    "authority-reset-review/3" ||
+    "authority-reset-review/4" ||
   providerSchema.$defs?.authorityTimingPolicy?.properties?.version?.const !==
     "authority-timing-first-event-mixture/2" ||
   providerSchema.$defs?.authorityTimingPolicy?.properties
@@ -285,28 +284,25 @@ if (
   providerSchema.$defs?.liveForecastPromotionGuardPolicy?.properties?.version
     ?.const !== "live-forecast-promotion-guard/2"
 ) {
-  fail("schemas are missing the RSSHub, simplified impact, ridge-only model, or reset-review/3 contracts");
+  fail("schemas are missing the RSSHub, simplified impact, ridge-only model, or reset-review/4 contracts");
 }
 
 const defaultConfig = readJson(path.join(root, "config", "default.json"));
 const defaultExtractor = extractorContract(defaultConfig);
 if (
-  defaultConfig.config_version !== "provider-config/0.3.9" ||
+  defaultConfig.config_version !== "provider-config/0.3.10" ||
   defaultConfig.taxonomy_version !== "reset-taxonomy/0.3.1" ||
   defaultConfig.feature_schema_version !== "reset-features/0.3.3" ||
   defaultConfig.deduplication_version !== "reset-dedup/0.2.3" ||
-  defaultExtractor.model_version !== "0.3.9" ||
-  defaultExtractor.prompt_version !== "reset-extract/rules-0.3.9" ||
+  defaultExtractor.model_version !== "0.3.10" ||
+  defaultExtractor.prompt_version !== "reset-extract/rules-0.3.10" ||
   defaultExtractor.topic_relevance_policy_version !== "reset-topic-relevance/7" ||
   !Array.isArray(defaultConfig.extractor?.authority_reply_identity_ids) ||
   defaultConfig.extractor.authority_reply_identity_ids.length !== 0 ||
-  defaultConfig.extractor?.semantic_assistance?.policy_version !==
-    "semantic-timing-assistance/1" ||
-  defaultConfig.extractor.semantic_assistance.enabled !== false ||
+  defaultConfig.extractor?.semantic_assistance !== undefined ||
   defaultConfig.extractor?.reset_review?.policy_version !==
-    "authority-reset-review/3" ||
+    "authority-reset-review/4" ||
   defaultConfig.extractor.reset_review.window_hours !== 36 ||
-  defaultConfig.extractor.reset_review.transient_retry_minutes !== 10 ||
   defaultConfig.extractor.reset_review.maximum_posts !== 32 ||
   defaultConfig.model?.standardized_feature_clip !== 3 ||
   defaultConfig.model?.authority_timing?.version !==

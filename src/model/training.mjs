@@ -86,6 +86,7 @@ export async function buildTrainingExamples(store, config, {
   coverageAsOfMode = null,
   minimumEventCount = 0,
   preloadedRecords = null,
+  sharedRowCache = null,
 } = {}) {
   const cutoff = new Date(trainingCutoff);
   if (Number.isNaN(cutoff.getTime())) {
@@ -244,7 +245,11 @@ export async function buildTrainingExamples(store, config, {
   let transitionIdx = 0;
   let cachedContext = null;
   const outcomeCoverageSet = new Set(config.model.outcome_coverage_providers);
+  const useRowCache = Boolean(sharedRowCache && featureCoverageAssertions !== null);
   const baseRows = uniqueSlots.map((slot) => {
+    if (useRowCache && sharedRowCache.baseRowsBySlot.has(slot.start)) {
+      return { slot, row: sharedRowCache.baseRowsBySlot.get(slot.start) };
+    }
     const slotMs = Date.parse(slot.start);
     let dirty = cachedContext === null;
     while (transitionIdx < transitions.length && transitions[transitionIdx] <= slotMs) {
@@ -271,7 +276,11 @@ export async function buildTrainingExamples(store, config, {
       });
     }
     const vector = featureVectorForPreparedTarget(cachedContext, slot.start);
-    return { slot, row: featuresToArray(vector.features) };
+    const row = featuresToArray(vector.features);
+    if (useRowCache) {
+      sharedRowCache.baseRowsBySlot.set(slot.start, row);
+    }
+    return { slot, row };
   });
   const coveredRowStarts = new Set(baseRows.map(({ slot }) => slot.start));
   const censoredRows = new Set();
@@ -295,29 +304,39 @@ export async function buildTrainingExamples(store, config, {
     const exclusions = confirmationSourceExclusions(outcome);
     const eventKnowledgeCutoff = new Date(outcome.data.occurred_time_range.start);
     const eventRows = matching.map((slot) => {
-      const slotStart = new Date(slot.start);
-      const vector = featureVectorAt({
-        config,
-        targetTime: slot.start,
-        knowledgeCutoff: slotStart < eventKnowledgeCutoff ? slotStart : eventKnowledgeCutoff,
-        signals,
-        outcomes: outcomes.filter((candidate) => candidate.record_id !== outcome.record_id),
-        observations,
-        coverageIntervals: coverage,
-        coverageAssertionRecords: featureCoverageAssertions,
-        confirmationIdentityIds: confirmationIds,
-        expectedExtractor: extractor,
-        targetScope: config.target,
-        authorityTimingPolicy: config.model.authority_timing,
-        evidenceCarryoverPolicy: config.model.evidence_carryover,
-        outcomeCoverageProviders: new Set(config.model.outcome_coverage_providers),
-        excludedSourceRecordIds: exclusions.recordIds,
-        excludedIndependenceGroupIds: exclusions.independenceGroupIds,
-        asOfMode: resolvedAsOfMode,
-        coverageAsOfMode: resolvedCoverageAsOfMode,
-      });
+      const eventCacheKey = `${outcome.record_id}@${outcome.revision}|${slot.start}`;
+      let row;
+      if (useRowCache && sharedRowCache.eventRowsByKey.has(eventCacheKey)) {
+        row = sharedRowCache.eventRowsByKey.get(eventCacheKey);
+      } else {
+        const slotStart = new Date(slot.start);
+        const vector = featureVectorAt({
+          config,
+          targetTime: slot.start,
+          knowledgeCutoff: slotStart < eventKnowledgeCutoff ? slotStart : eventKnowledgeCutoff,
+          signals,
+          outcomes: outcomes.filter((candidate) => candidate.record_id !== outcome.record_id),
+          observations,
+          coverageIntervals: coverage,
+          coverageAssertionRecords: featureCoverageAssertions,
+          confirmationIdentityIds: confirmationIds,
+          expectedExtractor: extractor,
+          targetScope: config.target,
+          authorityTimingPolicy: config.model.authority_timing,
+          evidenceCarryoverPolicy: config.model.evidence_carryover,
+          outcomeCoverageProviders: new Set(config.model.outcome_coverage_providers),
+          excludedSourceRecordIds: exclusions.recordIds,
+          excludedIndependenceGroupIds: exclusions.independenceGroupIds,
+          asOfMode: resolvedAsOfMode,
+          coverageAsOfMode: resolvedCoverageAsOfMode,
+        });
+        row = featuresToArray(vector.features);
+        if (useRowCache) {
+          sharedRowCache.eventRowsByKey.set(eventCacheKey, row);
+        }
+      }
       return {
-        row: featuresToArray(vector.features),
+        row,
         exposure: intervalExposure(slot.start, slot.end, outcome.data.occurred_time_range),
       };
     }).filter(({ exposure }) => exposure > 0);

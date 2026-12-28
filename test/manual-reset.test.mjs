@@ -84,9 +84,6 @@ async function authorityPlan(t) {
   const config = await loadConfig({
     configPath: "config/tibo-authority-live.json",
     overrides: {
-      extractor: {
-        semantic_assistance: { enabled: false, token_file: null },
-      },
       runtime: { data_dir: directory },
     },
   });

@@ -26,6 +26,7 @@ import {
 } from "./signal-selection.mjs";
 import {
   LEGACY_RESET_REVIEW_POLICY_V2,
+  LEGACY_RESET_REVIEW_POLICY_V3,
   RESET_REVIEW_POLICY,
   resetReviewEvidenceValid,
 } from "../semantic-assistance/reset-review.mjs";
@@ -95,7 +96,7 @@ function initialDirectEvidenceReplayAvailableAt({
 export function isLegacyConfirmedV2ResetReviewSignal(signal) {
   const review = signal?.data?.extraction?.reset_review;
   return Boolean(
-    review?.policy_version === LEGACY_RESET_REVIEW_POLICY_V2 &&
+    [LEGACY_RESET_REVIEW_POLICY_V2, LEGACY_RESET_REVIEW_POLICY_V3].includes(review?.policy_version) &&
     review.decision === "confirmed" &&
     signal.data?.claim?.phase === "completed" &&
     signal.producer?.name === "rule-claim-extractor",
@@ -105,7 +106,7 @@ export function isLegacyConfirmedV2ResetReviewSignal(signal) {
 export function isConfirmedResetReviewSignal(signal) {
   const review = signal?.data?.extraction?.reset_review;
   return Boolean(
-    [LEGACY_RESET_REVIEW_POLICY_V2, RESET_REVIEW_POLICY].includes(review?.policy_version) &&
+    [LEGACY_RESET_REVIEW_POLICY_V2, LEGACY_RESET_REVIEW_POLICY_V3, RESET_REVIEW_POLICY].includes(review?.policy_version) &&
     review.decision === "confirmed" &&
     signal.data?.claim?.phase === "completed" &&
     signal.producer?.name === "rule-claim-extractor",

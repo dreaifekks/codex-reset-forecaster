@@ -27,8 +27,6 @@ services:
       RESET_DATA_DIR: "/data"
       RESET_PUBLIC_BASE_URL: "${RESET_PUBLIC_BASE_URL:-https://codexreset.dreaife.tokyo}"
       RESET_PUBLICATION_ENABLED: "${RESET_PUBLICATION_ENABLED:-false}"
-      RESET_SEMANTIC_ASSISTANCE_ENABLED: "${RESET_SEMANTIC_ASSISTANCE_ENABLED:-false}"
-      RESET_SEMANTIC_ASSISTANCE_MODEL: "${RESET_SEMANTIC_ASSISTANCE_MODEL:-deepseek-flash}"
       HISTORICAL_MONITOR_ENABLED: "${HISTORICAL_MONITOR_ENABLED:-false}"
       HISTORICAL_MONITOR_URL: "${HISTORICAL_MONITOR_URL:-https://codex-resets.com/}"
       RSSHUB_BASE_URL: "${RSSHUB_BASE_URL:-https://rss.dreaife.tokyo}"
@@ -68,10 +66,6 @@ services:
     command: ["node", "src/collector.mjs"]
     environment:
       NODE_OPTIONS: "${COLLECTOR_NODE_OPTIONS:---max-old-space-size=768 --disable-warning=ExperimentalWarning}"
-      RESET_SEMANTIC_ASSISTANCE_ENABLED: "${RESET_SEMANTIC_ASSISTANCE_ENABLED:-false}"
-      RESET_SEMANTIC_ASSISTANCE_BASE_URL: "${RESET_SEMANTIC_ASSISTANCE_BASE_URL:-https://tokenflux.dev/v1}"
-      RESET_SEMANTIC_ASSISTANCE_MODEL: "${RESET_SEMANTIC_ASSISTANCE_MODEL:-deepseek-flash}"
-      RESET_SEMANTIC_ASSISTANCE_TOKEN_FILE: "${RESET_SEMANTIC_ASSISTANCE_TOKEN_FILE:-}"
       RSSHUB_BASE_URL: "${RSSHUB_BASE_URL:-https://rss.dreaife.tokyo}"
       HISTORICAL_MONITOR_ENABLED: "${HISTORICAL_MONITOR_ENABLED:-false}"
       HISTORICAL_MONITOR_URL: "${HISTORICAL_MONITOR_URL:-https://codex-resets.com/}"
@@ -101,7 +95,6 @@ services:
       - reset-forecaster-bot-data:/bot-data-zh:ro
       - reset-forecaster-bot-en-data:/bot-data-en:ro
       - ./config:/app/config:ro
-      - "${RESET_SEMANTIC_ASSISTANCE_TOKEN_FILE_HOST:-/dev/null}:/run/secrets/semantic-assistance-token:ro"
       - "${S3_CREDENTIALS_FILE_HOST:-/dev/null}:/run/secrets/s3-credentials:ro"
     healthcheck:
       interval: 30s

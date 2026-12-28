@@ -189,9 +189,6 @@ test("reprocessCanonical --apply --baseline-notifications drains fullHistory (>1
         data_dir: directory,
         publication: { enabled: true },
       },
-      extractor: {
-        semantic_assistance: { enabled: true, token_file: "/unused-test-token" },
-      },
     },
   });
   const store = await new SqliteStore(directory).init();
@@ -248,33 +245,17 @@ test("reprocessCanonical --apply --baseline-notifications drains fullHistory (>1
   });
   await store.appendMany([bg, bgRecent, ...pairs.flatMap(({ plan, anchor }) => [plan, anchor])]);
 
-  const makeAssessor = () => ({
-    requestContent: async (bundle) => {
-      const pair = pairs.find(({ anchor }) => anchor.record_id === bundle.anchor_ref.record_id);
-      return JSON.stringify({
-        decision: "confirmed",
-        is_platform_codex_scope: true,
-        is_banked_or_narrow: false,
-        subject: "Codex",
-        confidence: 0.95,
-        reason: "确认完成。",
-        completion_quote: "Reset all propagated.",
-      });
-    },
-  });
-
   // Dry-run rejects baselineNotifications without apply
   await assert.rejects(
     reprocessCanonical(store, config, { apply: false, baselineNotifications: true, now: reprocessNow }),
     /requires apply=true/,
   );
 
-  // First verify online processRecords respects lookback_days=14 & maximum_reviews_per_run=4 (reviews only 4 recent, skips 2 older >14d)
+  // First verify online processRecords respects lookback_days=14 (reviews only 4 recent, skips 2 older >14d)
   const dryShadow = await reprocessCanonical(store, config, {
     apply: false,
     fullHistory: false,
     now: reprocessNow,
-    resetReviewAssessor: makeAssessor(),
     resetReviewClock: () => reprocessNow.toISOString(),
   });
   assert.equal(dryShadow.processing_summary.reset_review.reviewed, 4);
@@ -285,7 +266,6 @@ test("reprocessCanonical --apply --baseline-notifications drains fullHistory (>1
     fullHistory: true,
     baselineNotifications: true,
     now: reprocessNow,
-    resetReviewAssessor: makeAssessor(),
     resetReviewClock: () => reprocessNow.toISOString(),
   });
   assert.equal(applied.applied, true);
@@ -383,9 +363,6 @@ test("processRecords separates evidenceCutoff (now) from processedAt (clock) so 
     configPath: "config/tibo-authority-live.json",
     overrides: {
       runtime: { data_dir: directory },
-      extractor: {
-        semantic_assistance: { enabled: true, token_file: "/unused-test-token" },
-      },
     },
   });
   const store = await new SqliteStore(directory).init();
@@ -425,21 +402,9 @@ test("processRecords separates evidenceCutoff (now) from processedAt (clock) so 
   await store.appendMany([planA, anchorA, futureObsB]);
 
   const wallClock = "2026-10-05T11:00:00.000Z";
-  const assessor = {
-    requestContent: async () => JSON.stringify({
-      decision: "confirmed",
-      is_platform_codex_scope: true,
-      is_banked_or_narrow: false,
-      subject: "Codex",
-      confidence: 0.95,
-      reason: "确认完成。",
-      completion_quote: "Reset all propagated.",
-    }),
-  };
 
   await processRecords(store, config, {
     now: new Date("2026-10-05T09:00:00.000Z"),
-    resetReviewAssessor: assessor,
     resetReviewClock: () => wallClock,
   });
 

@@ -23,12 +23,6 @@ import {
   TOPIC_RELEVANCE_POLICY_VERSION,
 } from "./topic-relevance.mjs";
 import { isUpcomingCompanionSignal } from "./signal-selection.mjs";
-import {
-  createConfiguredSemanticTimingAssessor,
-} from "../semantic-assistance/openai-compatible-chat.mjs";
-import {
-  semanticTimingPhaseHasWrapperSupport,
-} from "../semantic-assistance/phase-policy.mjs";
 import { ownResetCompletion } from "../semantic-assistance/reset-review.mjs";
 
 const RESET_TERMS = /\b(reset(?:s|ting|ing|ted|ed)?|refill(?:s|ed|ing)?|refresh(?:ed|ing)?)\b/i;
@@ -1056,194 +1050,6 @@ function exactReferenceKey(reference) {
     : null;
 }
 
-function configuredSemanticAuthority({ observation, config, role }) {
-  const identityId = observation.data.author.identity_id;
-  return config.outcome_definition?.event_semantics ===
-      "qualifying_authority_completion_statement" &&
-    config.outcome_definition?.scope_policy === AUTHORITY_SCOPE_POLICY &&
-    new Set(config.outcome_definition.authority_identity_ids ?? [])
-      .has(identityId) &&
-    confirmationIdentityIds(config).has(identityId) &&
-    ["official", "product_lead", "product_team_member"].includes(role);
-}
-
-function semanticQuoteContext(contexts, contextRef) {
-  const expectedKey = exactReferenceKey(contextRef);
-  const quotes = contexts.filter((context) =>
-    context.relation_type === "quotes" &&
-    exactReferenceKey(context.observation_ref) !== null &&
-    typeof context.available_at === "string" &&
-    Number.isFinite(Date.parse(context.available_at))
-  );
-  if (quotes.length !== 1) return null;
-  return exactReferenceKey(quotes[0].observation_ref) === expectedKey
-    ? quotes[0]
-    : null;
-}
-
-function targetScopeFromSemanticQuote(context, config) {
-  const quoteText = String(context?.text ?? "");
-  const contextScope = classifyProductScope(quoteText, config);
-  if (
-    contextScope.vendor === config.target.vendor &&
-    scopeIncludesProduct(contextScope, config.target.product)
-  ) {
-    return {
-      vendor: config.target.vendor,
-      product: config.target.product,
-    };
-  }
-  if (
-    !COMPETITOR_TERMS.test(quoteText) &&
-    !NON_CODEX_PRODUCT_ONLY_SURFACE.test(quoteText) &&
-    (
-      CODEX_TERMS.test(quoteText) ||
-      CHATGPT_WORK_TERMS.test(quoteText) ||
-      QUOTA_TERMS.test(quoteText) ||
-      RESET_TERMS.test(quoteText) ||
-      /\b(?:gpt-6(?:\.\d+)?|astra|sol|luna)\b/i.test(quoteText)
-    )
-  ) {
-    return {
-      vendor: config.target.vendor,
-      product: config.target.product,
-    };
-  }
-  return null;
-}
-
-function semanticAssistanceCandidate({
-  observation,
-  config,
-  signal,
-  contexts,
-  hasUnresolvedContext,
-  now,
-}) {
-  const policy = config.extractor?.semantic_assistance;
-  const text = observation.data.content.text.replace(/[*_`]/g, "");
-  const relevance = signal?.data?.extraction?.relevance;
-  const role = signal?.data?.provenance?.source_role;
-  const firstSeenMs = Date.parse(observation.data.first_seen_at);
-  const nowMs = Date.parse(now);
-  const maximumAgeMs = policy?.maximum_observation_age_hours * 3_600_000;
-  const hasDeterministicTimingRange = ["scheduled", "expected", "started"]
-    .some((phase) => assertedRange(
-      text,
-      observation.data.published_at,
-      phase,
-    ) !== null);
-  if (
-    policy?.enabled !== true ||
-    observation.data.content.media_type !== "text/plain" ||
-    observation.data.selection_context?.feature_eligible === false ||
-    observation.data.selection_context?.outcome_conditioned === true ||
-    !configuredSemanticAuthority({ observation, config, role }) ||
-    relevance?.decision !== "relevant" ||
-    relevance.basis !== "quote" ||
-    hasUnresolvedContext ||
-    signal.data.provenance.derivation !== "quotes" ||
-    !SEMANTIC_RESET_TERMS.test(text) ||
-    !hasDeterministicTimingRange ||
-    isBankedResetOnly(text) ||
-    hasNarrowScopeQualifier(text) ||
-    !Number.isFinite(firstSeenMs) ||
-    !Number.isFinite(nowMs) ||
-    nowMs < firstSeenMs ||
-    nowMs - firstSeenMs > maximumAgeMs ||
-    relevance.context_refs.length !== 1
-  ) {
-    return null;
-  }
-  const quote = semanticQuoteContext(contexts, relevance.context_refs[0]);
-  if (!quote || !targetScopeFromSemanticQuote(quote, config)) return null;
-  return {
-    wrapper_text: text,
-    quote_text: quote.text,
-    target_product: config.target.product,
-    context_ref: quote.observation_ref,
-  };
-}
-
-// Re-check every deterministic gate at the application boundary. The remote
-// model can select only a non-terminal timing phase; it cannot supply identity,
-// product, scope, event type, evidence lineage, or a completion label.
-function validatedSemanticTimingAssistance({
-  observation,
-  config,
-  text,
-  role,
-  relevance,
-  contexts,
-  hasUnresolvedContext,
-  semanticAssistance,
-}) {
-  const policy = config.extractor?.semantic_assistance;
-  const completedAtMs = Date.parse(semanticAssistance?.completed_at);
-  const firstSeenMs = Date.parse(observation.data.first_seen_at);
-  const maximumAgeMs = policy?.maximum_observation_age_hours * 3_600_000;
-  const contextRef = semanticAssistance?.context_ref;
-  const quote = semanticQuoteContext(contexts, contextRef);
-  const quoteAvailableAtMs = Date.parse(quote?.available_at);
-  const targetScope = quote
-    ? targetScopeFromSemanticQuote(quote, config)
-    : null;
-  const semanticTimingRange = assertedRange(
-    text,
-    observation.data.published_at,
-    semanticAssistance?.phase,
-  );
-  if (
-    policy?.enabled !== true ||
-    observation.data.content.media_type !== "text/plain" ||
-    observation.data.selection_context?.feature_eligible === false ||
-    observation.data.selection_context?.outcome_conditioned === true ||
-    !configuredSemanticAuthority({ observation, config, role }) ||
-    relevance.decision !== "relevant" ||
-    relevance.basis !== "quote" ||
-    hasUnresolvedContext ||
-    relevance.context_refs.length !== 1 ||
-    exactReferenceKey(relevance.context_refs[0]) !==
-      exactReferenceKey(contextRef) ||
-    semanticAssistance?.policy_version !== policy.policy_version ||
-    semanticAssistance?.protocol !== policy.protocol ||
-    semanticAssistance?.model !== policy.model ||
-    semanticAssistance?.prompt_version !== policy.prompt_version ||
-    semanticAssistance?.decision !== "applied" ||
-    !["scheduled", "expected", "started"].includes(
-      semanticAssistance?.phase,
-    ) ||
-    !Number.isFinite(semanticAssistance?.confidence) ||
-    semanticAssistance.confidence < policy.minimum_confidence ||
-    semanticAssistance.confidence > 1 ||
-    !/^sha256:[a-f0-9]{64}$/.test(
-      semanticAssistance?.response_hash ?? "",
-    ) ||
-    !Number.isFinite(completedAtMs) ||
-    !Number.isFinite(firstSeenMs) ||
-    !Number.isFinite(quoteAvailableAtMs) ||
-    completedAtMs < Math.max(firstSeenMs, quoteAvailableAtMs) ||
-    completedAtMs - firstSeenMs > maximumAgeMs ||
-    !quote ||
-    !targetScope ||
-    !SEMANTIC_RESET_TERMS.test(text) ||
-    !semanticTimingPhaseHasWrapperSupport(text, semanticAssistance?.phase) ||
-    semanticTimingRange === null ||
-    isBankedResetOnly(text) ||
-    hasNarrowScopeQualifier(text)
-  ) {
-    return null;
-  }
-  return {
-    ...semanticAssistance,
-    context_ref: {
-      record_id: contextRef.record_id,
-      revision: contextRef.revision,
-    },
-    target_scope: targetScope,
-  };
-}
-
 function isConfiguredAuthorityScopePolicy(observation, config, role) {
   const outcomeDefinition = config.outcome_definition;
   const identityId = observation.data.author.identity_id;
@@ -1489,7 +1295,6 @@ export function extractSignal(observation, config, {
   evidenceRootOverride = null,
   contexts = [],
   hasUnresolvedContext = false,
-  semanticAssistance = null,
 } = {}) {
   if (!SIGNAL_MEDIA_TYPES.has(observation.data.content.media_type) ||
       !primaryEvidenceAllowed(observation, config)) {
@@ -1519,7 +1324,7 @@ export function extractSignal(observation, config, {
     text,
     role,
   });
-  const deterministicRelevance = assessTopicRelevance({
+  const relevance = assessTopicRelevance({
     text,
     sourceRole: role,
     contexts,
@@ -1530,25 +1335,6 @@ export function extractSignal(observation, config, {
       implicitUpcoming && !implicitUpcoming.hasCompletionClause,
     ),
   });
-  const appliedSemanticAssistance = validatedSemanticTimingAssistance({
-    observation,
-    config,
-    text,
-    role,
-    relevance: deterministicRelevance,
-    contexts,
-    hasUnresolvedContext,
-    semanticAssistance,
-  });
-  const relevance = appliedSemanticAssistance
-    ? {
-        decision: "relevant",
-        reason_code: "semantic_authority_quote_timing",
-        basis: "self",
-        matched_segments: [text],
-        context_refs: [appliedSemanticAssistance.context_ref],
-      }
-    : deterministicRelevance;
   const authorityReplyClaim =
     relevance.reason_code === "authority_reply_reset_commitment";
   const claimText = authorityReplyClaim
@@ -1567,27 +1353,23 @@ export function extractSignal(observation, config, {
     !implicitUpcoming.hasCompletionClause &&
     relevance.reason_code === "target_authority_operational_claim",
   );
-  const eventType = appliedSemanticAssistance
-    ? (/\brefill/i.test(claimText) ? "quota_refill" : "quota_reset")
-    : useImplicitUpcomingScope
-      ? implicitUpcoming.eventType
-      : classifyEvent(claimText, {
-          isCompetitorAuthor,
-          isOpenAiOrgAuthor,
-          allowAuthorityCodexAlias,
-        }) ?? (
-          authorityReplyClaim
-            ? (/\brefill/i.test(claimText) ? "quota_refill" : "quota_reset")
-            : null
-        );
+  const eventType = useImplicitUpcomingScope
+    ? implicitUpcoming.eventType
+    : classifyEvent(claimText, {
+        isCompetitorAuthor,
+        isOpenAiOrgAuthor,
+        allowAuthorityCodexAlias,
+      }) ?? (
+        authorityReplyClaim
+          ? (/\brefill/i.test(claimText) ? "quota_refill" : "quota_reset")
+          : null
+      );
   if (!eventType) return null;
-  const phase = appliedSemanticAssistance
-    ? appliedSemanticAssistance.phase
-    : authorityReplyClaim
-      ? "scheduled"
-      : useImplicitUpcomingScope
-        ? implicitUpcoming.phase
-        : classifyPhase(claimText, eventType);
+  const phase = authorityReplyClaim
+    ? "scheduled"
+    : useImplicitUpcomingScope
+      ? implicitUpcoming.phase
+      : classifyPhase(claimText, eventType);
   if (
     implicitUpcoming?.hasCompletionClause &&
     ["quota_reset", "quota_refill"].includes(eventType) &&
@@ -1598,14 +1380,12 @@ export function extractSignal(observation, config, {
     // reset-review can confirm today's completion on the primary slot.
     return null;
   }
-  const productScope = appliedSemanticAssistance
-    ? appliedSemanticAssistance.target_scope
-    : (authorityReplyClaim || useImplicitUpcomingScope)
-      ? { vendor: config.target.vendor, product: config.target.product }
-      : classifyProductScope(claimText, config, {
-          isCompetitorAuthor,
-          allowAuthorityCodexAlias,
-        });
+  const productScope = (authorityReplyClaim || useImplicitUpcomingScope)
+    ? { vendor: config.target.vendor, product: config.target.product }
+    : classifyProductScope(claimText, config, {
+        isCompetitorAuthor,
+        allowAuthorityCodexAlias,
+      });
   const impact = classifyImpact(claimText, eventType);
   const competitiveContext = classifyCompetitiveContext(claimText, eventType);
   let root = evidenceRootOverride ?? evidenceRoot(observation, role);
@@ -1695,19 +1475,8 @@ export function extractSignal(observation, config, {
       const value = Date.parse(context.available_at);
       return Number.isFinite(value) ? Math.max(maximum, value) : maximum;
     }, Date.parse(availableAt));
-  const effectiveAvailableAtMs = appliedSemanticAssistance
-    ? Math.max(
-        contextAvailableAtMs,
-        Date.parse(appliedSemanticAssistance.completed_at),
-      )
-    : contextAvailableAtMs;
-  const effectiveAvailableAt = new Date(effectiveAvailableAtMs).toISOString();
-  const effectiveCreatedAt = appliedSemanticAssistance
-    ? new Date(Math.max(
-        Date.parse(createdAt),
-        Date.parse(appliedSemanticAssistance.completed_at),
-      )).toISOString()
-    : createdAt;
+  const effectiveAvailableAt = new Date(contextAvailableAtMs).toISOString();
+  const effectiveCreatedAt = createdAt;
   return createRecord({
     recordType: "normalized_signal",
     naturalKey: [
@@ -1796,22 +1565,6 @@ export function extractSignal(observation, config, {
         prompt_version: extractor.prompt_version,
         semantic_policy_hash: extractor.semantic_policy_hash,
         confidence,
-        ...(appliedSemanticAssistance
-          ? {
-              semantic_assistance: {
-                policy_version: appliedSemanticAssistance.policy_version,
-                protocol: appliedSemanticAssistance.protocol,
-                model: appliedSemanticAssistance.model,
-                prompt_version: appliedSemanticAssistance.prompt_version,
-                decision: appliedSemanticAssistance.decision,
-                phase: appliedSemanticAssistance.phase,
-                confidence: appliedSemanticAssistance.confidence,
-                response_hash: appliedSemanticAssistance.response_hash,
-                completed_at: appliedSemanticAssistance.completed_at,
-                context_ref: appliedSemanticAssistance.context_ref,
-              },
-            }
-          : {}),
         relevance: {
           policy_version: TOPIC_RELEVANCE_POLICY_VERSION,
           decision: relevance.decision,
@@ -2020,7 +1773,6 @@ export function extractSignals(observation, config, options = {}) {
 
 export async function normalizeNewObservations(store, config, {
   now = new Date(),
-  semanticAssessor = createConfiguredSemanticTimingAssessor(config),
 } = {}) {
   const extractor = extractorContract(config);
   const observations = (await store.all("raw_observation", { latestOnly: false }))
@@ -2137,13 +1889,6 @@ export async function normalizeNewObservations(store, config, {
       nextSig !== "resolved"
     );
   });
-  const semanticSummary = {
-    enabled: semanticAssessor !== null,
-    attempted: 0,
-    applied: 0,
-    rejected: 0,
-    failed: 0,
-  };
   const records = [];
   for (const observation of pending) {
     const relationContext = relationContextByRef.get(exactRef(observation));
@@ -2159,49 +1904,7 @@ export async function normalizeNewObservations(store, config, {
       ...relationContext,
     };
     const extracted = extractSignals(observation, config, extractionOptions);
-    const deterministic = extracted.find((signal) =>
-      !isUpcomingCompanionSignal(signal)
-    ) ?? null;
-    const companions = extracted.filter((signal) =>
-      isUpcomingCompanionSignal(signal)
-    );
-    let record = deterministic;
-    if (semanticAssessor && deterministic) {
-      const candidate = semanticAssistanceCandidate({
-        observation,
-        config,
-        signal: deterministic,
-        contexts: relationContext.contexts,
-        hasUnresolvedContext: relationContext.hasUnresolvedContext,
-        now,
-      });
-      if (candidate) {
-        semanticSummary.attempted += 1;
-        try {
-          const assessment = await semanticAssessor.assess(candidate);
-          if (assessment) {
-            const assisted = extractSignal(observation, config, {
-              ...extractionOptions,
-              semanticAssistance: {
-                ...assessment,
-                context_ref: candidate.context_ref,
-              },
-            });
-            if (assisted?.data?.extraction?.semantic_assistance) {
-              record = assisted;
-              semanticSummary.applied += 1;
-            } else {
-              semanticSummary.rejected += 1;
-            }
-          } else {
-            semanticSummary.rejected += 1;
-          }
-        } catch {
-          semanticSummary.failed += 1;
-        }
-      }
-    }
-    for (const candidateRecord of [...(record ? [record] : []), ...companions]) {
+    for (const candidateRecord of extracted) {
       const reconciled = reconcileNormalizedSignal(
         candidateRecord,
         latestNormalizedById.get(candidateRecord.record_id),
@@ -2236,6 +1939,5 @@ export async function normalizeNewObservations(store, config, {
   return {
     normalized: results.filter((result) => result.inserted).length,
     records,
-    semantic_assistance: semanticSummary,
   };
 }

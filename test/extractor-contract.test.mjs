@@ -97,53 +97,34 @@ test("authority generic-completion scope policy is part of the extractor contrac
   );
 });
 
-test("semantic assistance behavior, but not its credential path, is contract-bound", async () => {
+test("legacy semantic_assistance overrides are silently ignored and do not alter contract hash", async () => {
   const baseline = await loadConfig();
-  const enabled = await loadConfig({
+  const withLegacySemantic = await loadConfig({
     overrides: {
       extractor: {
         semantic_assistance: {
           enabled: true,
+          model: "retired-llm-model",
           token_file: "/tmp/semantic-token-a",
         },
-      },
-    },
-  });
-  const sameBehaviorDifferentCredential = await loadConfig({
-    overrides: {
-      extractor: {
-        semantic_assistance: {
-          enabled: true,
-          token_file: "/tmp/semantic-token-b",
-        },
-      },
-    },
-  });
-  const differentModel = await loadConfig({
-    overrides: {
-      extractor: {
-        semantic_assistance: {
-          enabled: true,
-          model: "another-model",
-          token_file: "/tmp/semantic-token-a",
+        reset_review: {
+          refresh_interval_hours: 12,
+          transient_retry_minutes: 30,
+          maximum_reviews_per_run: 5,
         },
       },
     },
   });
 
-  assert.notEqual(
-    extractorContract(enabled).semantic_policy_hash,
+  assert.equal(withLegacySemantic.extractor.semantic_assistance, undefined);
+  assert.equal(withLegacySemantic.extractor.reset_review.refresh_interval_hours, undefined);
+  assert.equal(withLegacySemantic.extractor.reset_review.transient_retry_minutes, undefined);
+  assert.equal(withLegacySemantic.extractor.reset_review.maximum_reviews_per_run, undefined);
+  assert.equal(
+    extractorContract(withLegacySemantic).semantic_policy_hash,
     extractorContract(baseline).semantic_policy_hash,
   );
-  assert.equal(
-    extractorContract(enabled).semantic_policy_hash,
-    extractorContract(sameBehaviorDifferentCredential).semantic_policy_hash,
-  );
-  assert.equal(enabled.config_hash, sameBehaviorDifferentCredential.config_hash);
-  assert.notEqual(
-    extractorContract(enabled).semantic_policy_hash,
-    extractorContract(differentModel).semantic_policy_hash,
-  );
+  assert.equal(withLegacySemantic.config_hash, baseline.config_hash);
 });
 
 test("conflicting roles for one provider-neutral identity fail closed", async () => {

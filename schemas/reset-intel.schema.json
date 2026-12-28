@@ -502,7 +502,15 @@
                 "policy_version": {
                   "enum": [
                     "authority-reset-review/2",
-                    "authority-reset-review/3"
+                    "authority-reset-review/3",
+                    "authority-reset-review/4"
+                  ]
+                },
+                "tag": {
+                  "enum": [
+                    "completed_explicit",
+                    "completed_contextual",
+                    "pending_context"
                   ]
                 },
                 "is_platform_codex_scope": {

@@ -275,7 +275,7 @@ test("scripts/deploy.sh live performs S3 backup, dual-profile no-build cutover, 
 
   const log = await fs.readFile(logFile, "utf8");
   assert.match(log, /DOCKER .*ARGS=pull ghcr\.io\/dreaifekks\/codex-reset-forecaster:v0\.9\.0/);
-  assert.match(log, /ARGS=compose exec -T forecaster-collector node --disable-warning=ExperimentalWarning src\/cli\.mjs batch s3-backup/);
+  assert.match(log, /ARGS=compose run --rm --no-deps -T forecaster-collector node --disable-warning=ExperimentalWarning src\/cli\.mjs batch s3-backup/);
   assert.match(log, /ARGS=image tag sha256:previmage123456 crf-rollback:previous/);
   assert.match(
     log,

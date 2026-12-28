@@ -42,11 +42,13 @@ Core design decisions for `codex-reset-forecaster`. See [architecture](architect
   consumes its lineage, discounts pre-outcome evidence (`0.5`), re-anchors recurrence,
   and applies a 0–12h refractory curve. Exact future authority windows apply
   `authority-timing-first-event-mixture/2` without double-counting in the learned vector.
-- **Lightweight semantic reset review (`authority-reset-review/3`):** Pre-filters exact
-  authority completion statements, asks the LLM for structured JSON, and verifies minimal
-  hard facts (exact authority anchor, verbatim `completion_quote`, non-banked/non-narrow,
-  causal timestamps). Already-confirmed `authority-reset-review/2` records remain read-only
-  compatible and carry forward without re-calling the LLM.
+- **Deterministic authority post tagger (`authority-reset-review/4`):** Classifies exact
+  authority completion statements with zero external HTTP LLM calls, assigning
+  `completed_explicit`, `completed_contextual`, or `pending_context` tags and verifying hard
+  facts (exact authority anchor, verbatim `completion_quote`, non-banked/non-narrow,
+  external `Re @handle` exclusion, causal timestamps). Already-confirmed
+  `authority-reset-review/2` and `/3` records remain read-only compatible and carry forward
+  without recomputation.
 - **Pragmatic readiness:** Once a compatible model converges and required live sources are
   fresh, the service is `ready` (`publication_ready: true`). Walk-forward metrics remain
   transparent diagnostics on `/accuracy` rather than a permanent provisional lock.
