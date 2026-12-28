@@ -109,7 +109,7 @@ restricted SSH deployment runbook.
 src/providers/           RSSHub X timeline, historical archive monitor, test fixtures
 src/pipeline/            Relevance, extraction, linking, outcomes, coverage, collector loop
 src/semantic-assistance/ Lightweight LLM timing & reset-review/3 verification
-src/model/               14-feature builder, ridge logistic hazard, portable-model/1, batch train/publish
+src/model/               8-feature builder, ridge logistic hazard, portable-model/1, batch train/publish
 src/storage/             Zero-dependency AWS SigV4 S3/R2 client, system tar.gz, S3 sync/backup
 src/store/               SQLite WAL canonical store (node:sqlite) + published JSON reader
 src/notifications/       Publication ledger, Atom feeds, Web Push, bounded forecast inputs

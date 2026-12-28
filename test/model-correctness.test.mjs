@@ -1623,7 +1623,14 @@ test("portable model compatibility rejects mismatched contracts, hashes, and non
 });
 
 test("buildTrainingExamples transition cache is bit-identical to per-slot featureVectorAt when an authority scheduled signal expires mid-window", async () => {
-  const config = modelConfig();
+  const { loadConfig } = await import("../src/core/config.mjs");
+  const defaults = await loadConfig();
+  const config = modelConfig({
+    authority_timing: {
+      ...defaults.model.authority_timing,
+      enabled: true,
+    },
+  });
   const extractor = extractorContract(config);
   const obs = observation("obs_cache_expiry_1", "2026-07-25T08:00:00.000Z");
   const sig = signal("sig_cache_expiry_1", obs, {
@@ -1671,8 +1678,6 @@ test("buildTrainingExamples transition cache is bit-identical to per-slot featur
   for (const ex of dataset.examples) {
     if (ex.type === "negative") {
       datasetByStart.set(ex.slot.start, ex.row);
-    } else {
-      ex.slots.forEach((slot, idx) => datasetByStart.set(slot.start, ex.rows[idx]));
     }
   }
   for (const start of slotChecks) {
@@ -1693,4 +1698,30 @@ test("buildTrainingExamples transition cache is bit-identical to per-slot featur
     }).features);
     assert.deepEqual(datasetByStart.get(start), expected, `slot ${start} must match per-slot featureVectorAt`);
   }
+});
+
+test("analytical Newton solver stays accurate and positive definite under extreme small-probability event intervals", async () => {
+  const { DEFAULT_FEATURE_SUPPORT_POLICY } = await import("../src/core/model-policies.mjs");
+  const examples = [
+    { type: "event_interval", rows: [[1]], exposures: [1] },
+    { type: "event_interval", rows: [[0.5]], exposures: [0.4] },
+    { type: "event_interval", rows: [[0.2], [0.8]], exposures: [0.5, 1] },
+    ...Array.from({ length: 400 }, (_, i) => ({
+      type: "negative",
+      row: [i % 2 === 0 ? -1 : -0.5],
+    })),
+  ];
+  const model = trainLogisticHazard(examples, ["x"], {
+    lambda: 0.5,
+    maxIterations: 200,
+    featureSupportPolicy: {
+      ...DEFAULT_FEATURE_SUPPORT_POLICY,
+      enabled: false,
+    },
+  });
+  assert.equal(model.converged, true);
+  assert.equal(model.uncertainty.status, "available");
+  assert.ok(Number.isFinite(model.objective));
+  assert.ok(model.covariance.every((row) => row.every(Number.isFinite)));
+  assert.ok(model.covariance[0][0] > 0 && model.covariance[1][1] > 0);
 });

@@ -233,16 +233,6 @@ export async function buildTrainingExamples(store, config, {
     addTs(r.data?.first_seen_at);
     addTs(r.data?.availability_attestation?.available_at);
   }
-  if (featureCoverageAssertions) {
-    for (const r of featureCoverageAssertions) {
-      addTs(r.asserted_at);
-      addTs(r.created_at);
-      addTs(r.start);
-      addTs(r.end);
-      addTs(r.data?.asserted_at);
-      addTs(r.data?.available_at);
-    }
-  }
   const transitions = [...transitionSet].sort((a, b) => a - b);
   let transitionIdx = 0;
   let cachedContext = null;

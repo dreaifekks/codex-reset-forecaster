@@ -74,11 +74,12 @@ export function modelContractHash(config) {
       RESET_TIMING_SIGNAL_LIFECYCLE_VERSION,
     maximum_training_days: config.model.maximum_training_days,
     optimizer: {
-      implementation: "bfgs-backtracking/3",
+      implementation: "newton-cholesky-analytical/1",
       initial_step: config.model.learning_rate,
       gradient_tolerance: config.model.gradient_tolerance,
       objective_tolerance: config.model.objective_tolerance,
       hessian_step: config.model.hessian_step,
+      adaptive_ridge_scaling: "max-1-active-dim-over-events/1",
       feature_transform: {
         version: FEATURE_TRANSFORM_VERSION,
         standardized_feature_clip:
@@ -93,7 +94,7 @@ export function modelContractHash(config) {
         config.model.minimum_live_evaluation_events,
     },
     uncertainty_policy:
-      "inverse-observed-numerical-hessian-or-explicitly-unavailable/1",
+      "inverse-observed-analytical-hessian-or-explicitly-unavailable/1",
   });
 }
 

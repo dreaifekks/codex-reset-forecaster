@@ -40,6 +40,9 @@ All features use only signals with `available_at <= knowledge_cutoff`, collapsed
 
 ## Regularization, Conditioning & Safeguards
 
+- **Solver & adaptive ridge (`newton-cholesky-analytical/1`):** Exact analytical
+  interval-censored observed Hessian with Cholesky damped Newton-Raphson updates and
+  parameter/event adaptive ridge scaling `effectiveLambda = baseLambda * max(1, activeDim / max(1, eventCount))`.
 - **Feature support gate (`feature-support-gate/1`):** Zeroes features without minimum
   nonzero positive/negative support or near-perfect collinear duplicates, recording
   `active_mask` inside `portable-model/1`.

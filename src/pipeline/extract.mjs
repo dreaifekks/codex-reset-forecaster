@@ -136,7 +136,10 @@ const NON_CODEX_PRODUCT_ONLY_SURFACE = new RegExp([
   String.raw`\bchatgpt\s+(?:work|plus|pro|team|business|enterprise|edu|go|free|web|app|mobile|desktop|search|voice)\b`,
   String.raw`\b(?:openai\s+)?(?:api|playground|sora|dall[- ]?e|whisper|operator|deep\s+research)\b`,
 ].join("|"), "i");
-const NON_QUOTA_RESET_META = /\b(?:other\s+rate\s+limits?|reset\s+expectations?)\b/i;
+const NON_QUOTA_RESET_META = new RegExp([
+  String.raw`\b(?:other\s+rate\s+limits?|reset\s+expectations?)\b`,
+  String.raw`\breset(?:s|ting|ted|ed)?\s+(?:your|my|the|our|their|his|her|a|an|this|that)?\s*(?:password|passcode|pin|2fa|mfa|credentials?|api\s+keys?|keys?|tokens?|secrets?|cache|cookies?|settings?|preferences?|session|connection|router|modem|device|phone|laptop|pc|mac|browser|app|git|branch|head|commit|repo|database|db|server|vm|onboarding|clock|timer|counter|expectations?)\b`,
+].join("|"), "i");
 const FUTURE_LANDING_DEADLINE = new RegExp([
   String.raw`\b(?:tomorrow|tonight|this\s+evening|later\s+today)\b`,
   String.raw`\b(?:by|before|until|around|about|at)\s+(?:by\s+)?(?:\d{1,2}(?::\d{2})?\s*(?:am|pm)|\d{1,2}:\d{2}|eod|end\s+of\s+(?:the\s+)?day|midnight)\b`,
@@ -464,9 +467,11 @@ function classifyPhase(text, eventType) {
   if (
     splitAuthorityClauses(text).some((clause) =>
       clauseMatchesUnconditionalPattern(clause, ENJOY_RESET_COMPLETION_PATTERN) &&
+      !UPCOMING_CLAUSE_CUE.test(clause) &&
       !FUTURE_LANDING_DEADLINE.test(clause) &&
-      !/\b(?:tomorrow|tonight|will|going\s+to|land(?:s|ing)?|soon|later)\b/i.test(clause) &&
-      !/\b(?:in|within|over)\s+(?:the\s+)?(?:next\s+)?(?:\d{1,3}(?:\s*(?:[-\u2010-\u2015]|to)\s*\d{1,3})?|an?|a\s+few|couple(?:\s+of)?)\s*(?:mins?|minutes?|hrs?|hours?)\b/i.test(clause)
+      !/\b(?:tomorrow|tonight|this\s+evening|next\s+(?:hour|few\s+hours?|couple\s+of\s+hours?|day|week)|will|going\s+to|land(?:s|ing)?|coming|incoming|arriv(?:e|es|ing)|soon|later|in\s+a\s+bit)\b/i.test(clause) &&
+      !/\bgive\s+us\s+\d{1,3}\s+hours?\b/i.test(clause) &&
+      !/\b(?:in|within|over)\s+(?:the\s+)?(?:next\s+)?(?:\d{1,3}(?:\s*(?:[-\u2010-\u2015]|to)\s*\d{1,3})?\s*|an?\s+|a\s+few\s+|couple(?:\s+of)?\s+)?(?:mins?|minutes?|hrs?|hours?)\b/i.test(clause)
     )
   ) return "completed";
   if (
@@ -475,8 +480,11 @@ function classifyPhase(text, eventType) {
   ) return "scheduled";
   if (/\b(land(?:s|ing)?|coming|incoming|arriv(?:e|es|ing)|will|going to|later|tomorrow|this evening|next hour|tonight|soon|in a bit)\b/i.test(text) ||
       /\bgive\s+us\s+\d{1,3}\s+hours?\b/i.test(text) ||
-      /\b(?:in|within|over)\s+(?:the\s+)?(?:next\s+)?(?:\d{1,3}(?:\s*(?:[-\u2010-\u2015]|to)\s*\d{1,3})?|an?|a\s+few|couple(?:\s+of)?)\s*(?:mins?|minutes?|hrs?|hours?)\b/i.test(text) ||
+      /\b(?:in|within|over)\s+(?:the\s+)?(?:next\s+)?(?:\d{1,3}(?:\s*(?:[-\u2010-\u2015]|to)\s*\d{1,3})?\s*|an?\s+|a\s+few\s+|couple(?:\s+of)?\s+)?(?:mins?|minutes?|hrs?|hours?)\b/i.test(text) ||
       FUTURE_LANDING_DEADLINE.test(text)) {
+    if (/\b(?:if|unless|whether|in\s+case|assuming|provided\s+that|depending\s+on|wish|hope|maybe|might|perhaps|possibly|consider(?:ing)?)\b/i.test(text)) {
+      return "rumor";
+    }
     return "scheduled";
   }
   if (/\b(expect|likely|probably|should|might|may)\b/i.test(text)) return "expected";
@@ -1345,17 +1353,28 @@ function detectAuthorityImplicitCodexUpcoming({ observation, config, text, role 
   const eventType = /\brefill/i.test(text) ? "quota_refill" : "quota_reset";
   const phase = classifyPhase(`${eventType === "quota_refill" ? "refill" : "reset"}. ${upcomingText}`, eventType);
   if (!["scheduled", "expected", "started"].includes(phase)) return null;
-  const range = assertedRange(upcomingText, observation.data.published_at, phase, {
+  let range = assertedRange(upcomingText, observation.data.published_at, phase, {
     allowNamedWeekday: false,
     usePacificAuthorityDefault: true,
   });
   if (!range) return null;
+  const hasCompletionClause = completionClauses.length > 0;
+  if (hasCompletionClause) {
+    const completionHourEnd = addHours(floorHour(observation.data.published_at), 1);
+    const completionHourEndMs = completionHourEnd.getTime();
+    const rangeStartMs = Date.parse(range.start);
+    const rangeEndMs = Date.parse(range.end);
+    if (rangeEndMs <= completionHourEndMs) return null;
+    if (rangeStartMs < completionHourEndMs) {
+      range = { ...range, start: completionHourEnd.toISOString() };
+    }
+  }
   return {
     eventType,
     phase,
     range,
     upcomingText,
-    hasCompletionClause: completionClauses.length > 0,
+    hasCompletionClause,
   };
 }
 
@@ -1597,11 +1616,10 @@ export function extractSignal(observation, config, {
   const completedScopeText = phase === "completed"
     ? splitAuthorityClauses(claimText)
         .filter((clause) =>
-          RESET_TERMS.test(clause) &&
-          !UPCOMING_CLAUSE_CUE.test(clause) &&
-          (
-            ownResetCompletion(clause, true) ||
-            RESET_COMPLETION_CLAUSE_PATTERNS.some((pattern) =>
+          !(
+            UPCOMING_CLAUSE_CUE.test(clause) &&
+            !ownResetCompletion(clause, true) &&
+            !RESET_COMPLETION_CLAUSE_PATTERNS.some((pattern) =>
               clauseMatchesUnconditionalPattern(clause, pattern)
             )
           )

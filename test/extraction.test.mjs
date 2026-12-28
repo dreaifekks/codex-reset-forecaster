@@ -2381,3 +2381,101 @@ test("post-round-2 edge cases: relative enjoy duration, Pro-only, competitor upc
   assert.equal(signoffSigs.length, 1);
   assert.equal(signoffSigs[0].data.claim.asserted_time_range.end, "2026-12-26T02:00:00.000Z");
 });
+
+test("review-gate extraction regressions: narrow completed scope, enjoy next hour, conditional veto, non-quota reset object, and same-day companion survival", async () => {
+  const { isResetTimingSignalActiveAt } = await import("../src/model/signal-lifecycle.mjs");
+
+  // 1. Narrow-tier qualifier in a separate sentence must remain attached to completed scope.
+  const proOnly = observationForConfig(
+    "Codex limits have been reset. This reset is for Pro users only.",
+    "pro-only-second-sentence",
+    authorityConfig,
+    {
+      publishedAt: "2026-12-25T18:17:00.000Z",
+      firstSeenAt: "2026-12-25T18:17:00.000Z",
+    },
+  );
+  const proOnlySigs = extractSignals(proOnly, authorityConfig);
+  assert.equal(proOnlySigs.length, 1);
+  assert.equal(proOnlySigs[0].data.claim.phase, "completed");
+  assert.notEqual(proOnlySigs[0].data.claim.scope.population, "platform");
+
+  // 2. "Enjoy another reset in the next hour." is future-scheduled, never completed.
+  const enjoyNextHour = observationForConfig(
+    "Happy GPT-6.3 Astra day! Enjoy another reset in the next hour.",
+    "enjoy-next-hour",
+    authorityConfig,
+    {
+      publishedAt: "2026-12-25T18:17:00.000Z",
+      firstSeenAt: "2026-12-25T18:17:00.000Z",
+    },
+  );
+  const enjoySigs = extractSignals(enjoyNextHour, authorityConfig);
+  assert.ok(enjoySigs.length >= 1);
+  assert.ok(enjoySigs.every((s) => s.data.claim.phase !== "completed"));
+  assert.equal(enjoySigs[0].data.claim.phase, "scheduled");
+
+  // 3. Conditional future reset must not classify as scheduled.
+  const conditional = observationForConfig(
+    "If demand stays high, we'll reset Codex limits by 4pm PST.",
+    "conditional-if-reset",
+    authorityConfig,
+    {
+      publishedAt: "2026-12-25T18:17:00.000Z",
+      firstSeenAt: "2026-12-25T18:17:00.000Z",
+    },
+  );
+  const conditionalSigs = extractSignals(conditional, authorityConfig);
+  assert.ok(conditionalSigs.every((s) => s.data.claim.phase !== "scheduled" && s.data.claim.phase !== "completed"));
+  if (conditionalSigs.length > 0) {
+    assert.equal(conditionalSigs[0].data.claim.phase, "rumor");
+  }
+
+  // 4. Non-quota reset object ("Reset your password tomorrow.") must be rejected.
+  const passwordObs = observationForConfig(
+    "Reset your password tomorrow.",
+    "reset-password-tomorrow",
+    authorityConfig,
+    {
+      publishedAt: "2026-12-25T18:17:00.000Z",
+      firstSeenAt: "2026-12-25T18:17:00.000Z",
+    },
+  );
+  assert.equal(extractSignals(passwordObs, authorityConfig).length, 0);
+
+  // 5. Same-day compound post: companion :upcoming window starts at completionHourEnd (19:00Z)
+  //    so the primary completion outcome [18:00Z, 19:00Z) does NOT consume it.
+  const sameDayCompound = observationForConfig(
+    "Codex limits have been reset. Another reset by 4pm PST.",
+    "same-day-compound",
+    authorityConfig,
+    {
+      publishedAt: "2026-12-25T18:17:00.000Z",
+      firstSeenAt: "2026-12-25T18:17:00.000Z",
+    },
+  );
+  const compoundSigs = extractSignals(sameDayCompound, authorityConfig);
+  assert.equal(compoundSigs.length, 2);
+  const primarySig = compoundSigs.find((s) => s.data.claim.phase === "completed");
+  const companionSig = compoundSigs.find((s) => s.data.provenance.root_evidence_id.endsWith(":upcoming"));
+  assert.ok(primarySig && companionSig);
+  assert.equal(companionSig.data.claim.asserted_time_range.start, "2026-12-25T19:00:00.000Z");
+  const primaryOutcome = {
+    data: {
+      occurred_time_range: {
+        start: "2026-12-25T18:00:00.000Z",
+        end: "2026-12-25T19:00:00.000Z",
+      },
+      event_type: "quota_reset",
+      scope: primarySig.data.claim.scope,
+      evidence_refs: [],
+    },
+  };
+  assert.equal(
+    isResetTimingSignalActiveAt(companionSig, {
+      outcomes: [primaryOutcome],
+      targetTime: "2026-12-25T19:00:00.000Z",
+    }),
+    true,
+  );
+});

@@ -127,12 +127,21 @@ function standardization(examples, featureCount) {
 function buildPrepared(examples, means, scales, clip) {
   return examples.map((ex) => {
     if (ex.type === "negative") {
-      return { isEvent: false, u: 1, x: transform(ex.row, means, scales, clip) };
+      return { isEvent: false, x: transform(ex.row, means, scales, clip) };
     }
     const xs = ex.rows.map((r) => transform(r, means, scales, clip));
     const exposures = ex.rows.map((_, k) => clamp(Number(ex.exposures?.[k] ?? 1), 0, 1));
-    return { isEvent: true, u: 1, xs, exposures };
+    return { isEvent: true, xs, exposures };
   });
+}
+
+function addRank1(hess, coef, x) {
+  const d = x.length;
+  for (let r = 0; r < d; r += 1) {
+    const cr = coef * x[r];
+    const hr = hess[r];
+    for (let c = 0; c <= r; c += 1) hr[c] += cr * x[c];
+  }
 }
 
 function evaluate(prepared, weights, lambda, priors, needHessian) {
@@ -144,57 +153,80 @@ function evaluate(prepared, weights, lambda, priors, needHessian) {
     : null;
   for (let i = 0; i < prepared.length; i += 1) {
     const item = prepared[i];
-    const u = item.u;
     if (!item.isEvent) {
       const x = item.x;
       const eta = dot(weights, x);
       const h = sigmoid(eta);
-      nll += u * softplus(eta);
-      const g = u * h;
-      for (let r = 0; r < d; r += 1) grad[r] += g * x[r];
-      if (hess) {
-        const w = u * h * (1 - h);
-        for (let r = 0; r < d; r += 1) {
-          const wr = w * x[r];
-          const hr = hess[r];
-          for (let c = 0; c <= r; c += 1) hr[c] += wr * x[c];
-        }
-      }
+      nll += softplus(eta);
+      for (let r = 0; r < d; r += 1) grad[r] += h * x[r];
+      if (hess) addRank1(hess, h * (1 - h), x);
     } else {
       const { xs, exposures } = item;
+      if (xs.length === 1 && exposures[0] === 1) {
+        const x = xs[0];
+        const eta = dot(weights, x);
+        const h = sigmoid(eta);
+        nll += softplus(-eta);
+        const gc = -(1 - h);
+        for (let r = 0; r < d; r += 1) grad[r] += gc * x[r];
+        if (hess) addRank1(hess, h * (1 - h), x);
+        continue;
+      }
       let cumH = 0;
       const hs = new Float64Array(xs.length);
+      const ws = new Float64Array(xs.length);
+      let s1 = 0;
+      let diffH = 0;
       for (let k = 0; k < xs.length; k += 1) {
         const eta = dot(weights, xs[k]);
-        hs[k] = sigmoid(eta);
-        cumH += exposures[k] * softplus(eta);
+        const a = exposures[k];
+        const h = sigmoid(eta);
+        const sp = softplus(eta);
+        hs[k] = h;
+        ws[k] = a * h;
+        s1 += ws[k];
+        cumH += a * sp;
+        // For eta < -10, softplus(eta) - sigmoid(eta) ≈ 0.5 * exp(2*eta) without cancellation.
+        diffH += a * (eta < -10 ? 0.5 * h * h : sp - h);
       }
-      const S = Math.exp(-cumH);
-      const P = clamp(-Math.expm1(-cumH), 1e-15, 1);
-      const cRatio = S / P;
-      nll -= u * Math.log(P);
+      if (cumH <= 0) continue;
       const v = new Float64Array(d);
       for (let k = 0; k < xs.length; k += 1) {
-        const akhk = exposures[k] * hs[k];
+        const w = ws[k];
         const xk = xs[k];
-        for (let r = 0; r < d; r += 1) v[r] += akhk * xk[r];
+        for (let r = 0; r < d; r += 1) v[r] += w * xk[r];
       }
-      const gc = -u * cRatio;
-      for (let r = 0; r < d; r += 1) grad[r] += gc * v[r];
-      if (hess) {
-        const sp2 = (u * S) / (P * P);
-        for (let r = 0; r < d; r += 1) {
-          const vr = sp2 * v[r];
-          const hr = hess[r];
-          for (let c = 0; c <= r; c += 1) hr[c] += vr * v[c];
+      if (cumH > 1e-5) {
+        const S = Math.exp(-cumH);
+        const P = -Math.expm1(-cumH);
+        const cRatio = S / P;
+        nll -= Math.log(P);
+        for (let r = 0; r < d; r += 1) grad[r] -= cRatio * v[r];
+        if (hess) {
+          addRank1(hess, S / (P * P), v);
+          for (let k = 0; k < xs.length; k += 1) {
+            addRank1(hess, -cRatio * ws[k] * (1 - hs[k]), xs[k]);
+          }
         }
-        for (let k = 0; k < xs.length; k += 1) {
-          const w = -u * cRatio * exposures[k] * hs[k] * (1 - hs[k]);
-          const xk = xs[k];
-          for (let r = 0; r < d; r += 1) {
-            const wr = w * xk[r];
-            const hr = hess[r];
-            for (let c = 0; c <= r; c += 1) hr[c] += wr * xk[c];
+      } else {
+        // Exact small-cumH Taylor series with Cauchy-Schwarz pair form to avoid 1 - 1 cancellation.
+        const cRatio = 1 / cumH - 0.5 + cumH / 12;
+        nll -= Math.log(cumH) - 0.5 * cumH + (cumH * cumH) / 24;
+        for (let r = 0; r < d; r += 1) grad[r] -= cRatio * v[r];
+        if (hess && s1 > 0) {
+          const pairScale = -1 / (s1 * cumH);
+          const diffVec = new Float64Array(d);
+          for (let j = 0; j < xs.length; j += 1) {
+            if (ws[j] === 0) continue;
+            for (let k = j + 1; k < xs.length; k += 1) {
+              if (ws[k] === 0) continue;
+              for (let r = 0; r < d; r += 1) diffVec[r] = xs[j][r] - xs[k][r];
+              addRank1(hess, pairScale * ws[j] * ws[k], diffVec);
+            }
+          }
+          addRank1(hess, -diffH / (s1 * cumH * cumH) - 1 / 12 + (cumH * cumH) / 240, v);
+          for (let k = 0; k < xs.length; k += 1) {
+            addRank1(hess, (ws[k] * hs[k]) / cumH + 0.5 * ws[k] * (1 - hs[k]), xs[k]);
           }
         }
       }
