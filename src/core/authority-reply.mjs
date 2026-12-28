@@ -48,16 +48,16 @@ const NON_COMMITMENT_QUALIFIER = new RegExp([
 
 const NARROW_RESET_SCOPE = new RegExp([
   String.raw`\b(?:my|your|his|her|their|one\s+user['’]s|a\s+user['’]s|an?\s+individual['’]s)\s+(?:codex\s+)?(?:account|quota|usage|limits?|allowance)\b`,
-  String.raw`\b(?:plus|pro|team|enterprise|business|edu|free)(?:\s*(?:&|and|\/)\s*(?:plus|pro|team|enterprise|business|edu|free))*\s+(?:plans?|tiers?|subscriptions?|users?|accounts?|quota|usage|limits?|allowance)\b`,
+  String.raw`\b(?:plus|pro|team|enterprise|business|edu|free)(?:\s*(?:&|and|\/)\s*(?:plus|pro|team|enterprise|business|edu|free))*\s+(?:plans?|tiers?|teams?|subscriptions?|users?|accounts?|quota|usage|limits?|allowance)\b`,
   String.raw`\b(?:users?|accounts?|subscriptions?)\s+(?:on|under|using)\s+(?:the\s+)?(?:plus|pro|team|enterprise|business|edu|free)(?:\s+(?:plan|tier|subscription))?\b`,
   String.raw`\b(?:some|selected|specific|affected|eligible|individual|a\s+subset\s+of)\s+(?:users?|accounts?|subscriptions?|plans?)\b`,
   String.raw`\b(?:users?|accounts?|subscriptions?)\s+in\s+(?:the\s+)?(?:us|usa|uk|eu|europe|canada|australia|india|japan|asia)\b`,
   String.raw`\b(?:us|usa|uk|eu|european|canadian|australian|indian|japanese|asian)\s+(?:users?|accounts?|subscriptions?)\b`,
 ].join("|"), "i");
 
-const RESET_ACTION = /\b(?:reset(?:s|ting|ted)?|refill(?:s|ed|ing)?)\b/i;
+const RESET_ACTION = /\b(?:reset(?:s|ting|ing|ted|ed)?|refill(?:s|ed|ing)?)\b/i;
 const RESET_ACTION_GLOBAL =
-  /\b(?:reset(?:s|ting|ted)?|refill(?:s|ed|ing)?)\b/gi;
+  /\b(?:reset(?:s|ting|ing|ted|ed)?|refill(?:s|ed|ing)?)\b/gi;
 const TIMING_OR_END_AFTER_RESET = new RegExp(
   String.raw`^\s*(?:$|[,;:\u2010-\u2015-]?\s*(?:on|in|within|over|later|tomorrow|tonight|this\s+(?:evening|morning)|next|soon)\b)`,
   "i",

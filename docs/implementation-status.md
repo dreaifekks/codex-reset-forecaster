@@ -18,7 +18,7 @@ Maps core requirements to current code and contract versions (`0.9.2`).
 - Canonical record schema: `reset-intel/0.2`
 - Configuration contract: `provider-config/0.3.9`
 - Taxonomy / features / dedup: `reset-taxonomy/0.3.1`, `reset-features/0.3.2` (14 features), `reset-dedup/0.2.3`
-- Extractor: `rule-claim-extractor` `0.3.8` (`reset-extract/rules-0.3.8`, `reset-topic-relevance/6`)
+- Extractor: `rule-claim-extractor` `0.3.9` (`reset-extract/rules-0.3.9`, `reset-topic-relevance/7`)
 - Semantic reset review: `authority-reset-review/3` (read-only compatible with `authority-reset-review/2`)
 - Model artifact: `portable-model/1`, `ridge_logistic_hazard/1`, `winsorized-zscore/1`, `identity-hourly-hazard/1`
 - Authority timing & refractory: `authority-timing-first-event-mixture/2`, `post-outcome-refractory-piecewise-hazard-multiplier/1`, `post-outcome-evidence-carryover/1`

@@ -6,6 +6,7 @@ import test from "node:test";
 import { loadConfig } from "../src/core/config.mjs";
 import {
   extractSignal,
+  extractSignals,
   normalizationVersionKey,
   normalizeNewObservations,
 } from "../src/pipeline/extract.mjs";
@@ -2039,5 +2040,124 @@ test("conditional, temporal, future, and interrogative completion clauses are ne
   ].entries()) {
     const signal = signalFor(body, `unconditional-completed-${index}`);
     assert.equal(signal?.data.claim.phase, "completed", body);
+  }
+});
+
+test("authority implicit-Codex upcoming windows parse Pacific PST/PDT deadlines, emit companion :upcoming signals, and reject decoys", () => {
+  const upcomingCases = [
+    {
+      id: "sep12-midnight-pdt",
+      publishedAt: "2026-09-12T03:20:00.000Z",
+      text: "Reset landing by midnight today.",
+      end: "2026-09-12T09:00:00.000Z",
+    },
+    {
+      id: "dec11-by-8pm-pst",
+      publishedAt: "2026-12-11T17:00:00.000Z",
+      text: "Reset lands by 8pm PST.",
+      end: "2026-12-12T06:00:00.000Z",
+    },
+    {
+      id: "dec24-before-1pm-pst",
+      publishedAt: "2026-12-24T16:00:00.000Z",
+      text: "Reset lands before 1pm PST today.",
+      end: "2026-12-24T23:00:00.000Z",
+    },
+    {
+      id: "dec27-around-4pm-pst",
+      publishedAt: "2026-12-27T18:00:00.000Z",
+      text: "Reset around 4pm PST today.",
+      start: "2026-12-27T23:00:00.000Z",
+      end: "2026-12-28T05:00:00.000Z",
+    },
+  ];
+  for (const entry of upcomingCases) {
+    const obs = observationForConfig(entry.text, entry.id, authorityConfig, {
+      publishedAt: entry.publishedAt,
+      firstSeenAt: entry.publishedAt,
+    });
+    const sigs = extractSignals(obs, authorityConfig);
+    assert.equal(sigs.length, 1, entry.id);
+    const sig = sigs[0];
+    assert.equal(sig.data.claim.phase, "scheduled", entry.id);
+    assert.equal(sig.data.claim.scope.product, authorityConfig.target.product, entry.id);
+    assert.equal(sig.data.claim.scope.population, "platform", entry.id);
+    assert.equal(sig.data.claim.asserted_time_range.end, entry.end, entry.id);
+    if (entry.start) {
+      assert.equal(sig.data.claim.asserted_time_range.start, entry.start, entry.id);
+    }
+    assert.equal(
+      isAuthorityTimingSupportSignal({
+        signal: sig,
+        observation: obs,
+        policy: authorityConfig.model.authority_timing,
+        confirmationIdentityIds: confirmationIdentityIds(authorityConfig),
+        targetScope: authorityConfig.target,
+      }),
+      true,
+      entry.id,
+    );
+  }
+
+  const compoundCases = [
+    {
+      id: "dec02-eod-typo",
+      publishedAt: "2026-12-02T04:44:12.784Z",
+      text: "Took a while longer to propagate, but all done. Tomorrow, we reset again. Will just say that it will by by EOD and not a specific time to give a little more flexibility.",
+      start: "2026-12-02T16:00:00.000Z",
+      end: "2026-12-03T10:00:00.000Z",
+    },
+    {
+      id: "dec25-tomorrow-4pm",
+      publishedAt: "2026-12-25T22:49:48.464Z",
+      text: "Mostly propagated. Second reset landing tomorrow by 4pm PST. Enjoy the holidays.",
+      start: "2026-12-26T14:00:00.000Z",
+      end: "2026-12-27T02:00:00.000Z",
+    },
+    {
+      id: "dec26-plus-stuck",
+      publishedAt: "2026-12-26T00:00:00.000Z",
+      text: "Plus reset got a bit stuck, but done now. Tomorrow there is another one to celebrate the holidays. Lands by 4pm PST.",
+      start: "2026-12-26T00:00:00.000Z",
+      end: "2026-12-27T02:00:00.000Z",
+    },
+  ];
+  for (const entry of compoundCases) {
+    const obs = observationForConfig(entry.text, entry.id, authorityConfig, {
+      publishedAt: entry.publishedAt,
+      firstSeenAt: entry.publishedAt,
+    });
+    const sigs = extractSignals(obs, authorityConfig);
+    const companion = sigs.find((s) => s.data.provenance.root_evidence_id.endsWith(":upcoming"));
+    assert.ok(companion, `expected :upcoming companion for ${entry.id}`);
+    assert.equal(companion.data.claim.phase, "scheduled", entry.id);
+    assert.equal(companion.data.claim.scope.product, authorityConfig.target.product, entry.id);
+    assert.equal(companion.data.claim.scope.population, "platform", entry.id);
+    assert.equal(companion.data.claim.asserted_time_range.start, entry.start, entry.id);
+    assert.equal(companion.data.claim.asserted_time_range.end, entry.end, entry.id);
+  }
+
+  for (const [id, text] of [
+    ["decoy-business-banked", "To all the ChatGPT Business teams out there, enjoy a banked reset."],
+    ["decoy-monday-standalone", "I'll do another performative reset on Monday."],
+  ]) {
+    const obs = observationForConfig(text, id, authorityConfig, {
+      publishedAt: "2026-12-10T18:00:00.000Z",
+      firstSeenAt: "2026-12-10T18:00:00.000Z",
+    });
+    assert.equal(extractSignals(obs, authorityConfig).length, 0, id);
+  }
+
+  const otherLimitsObs = observationForConfig(
+    "We are resetting other rate limits tomorrow by 4pm PST.",
+    "decoy-other-limits",
+    authorityConfig,
+    {
+      publishedAt: "2026-12-10T18:00:00.000Z",
+      firstSeenAt: "2026-12-10T18:00:00.000Z",
+    },
+  );
+  for (const sig of extractSignals(otherLimitsObs, authorityConfig)) {
+    assert.notEqual(sig.data.claim.scope.product, authorityConfig.target.product);
   }
 });

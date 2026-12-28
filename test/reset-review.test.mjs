@@ -1019,3 +1019,37 @@ test("legacy extractor + authority-reset-review/2 outcome (>30d old) stays valid
   await assertFeatureAndBundleValid(upgradeNow, "after processRecords at upgradeNow");
   await assertFeatureAndBundleValid(midHistoryCutoff, "after processRecords at historical cutoff");
 });
+
+test("ownResetCompletion recognizes colloquial post-Dec-3 authority completions", () => {
+  const cases = [
+    {
+      text: "Happy GPT-6.3 Astra day. Reset landed.",
+      withoutContext: true,
+      withContext: true,
+    },
+    {
+      text: "Back to 100%. What will you do this weekend?",
+      withoutContext: true,
+      withContext: true,
+    },
+    {
+      text: "Mostly propagated. Second reset landing tomorrow by 4pm PST. Enjoy the holidays.",
+      withoutContext: false,
+      withContext: true,
+    },
+    {
+      text: "@YvonneL_YL Was stuck, got through",
+      withoutContext: false,
+      withContext: true,
+    },
+    {
+      text: "At 4pm PST today, something was pressed. It takes 10-15 minutes for the world to notice.",
+      withoutContext: true,
+      withContext: true,
+    },
+  ];
+  for (const entry of cases) {
+    assert.equal(ownResetCompletion(entry.text, false), entry.withoutContext, `${entry.text} (no context)`);
+    assert.equal(ownResetCompletion(entry.text, true), entry.withContext, `${entry.text} (with context)`);
+  }
+});

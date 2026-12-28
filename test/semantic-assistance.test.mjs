@@ -514,3 +514,27 @@ test("semantic assistance candidate gate rejects inherited, narrow, banked, comm
     assert.equal(normalized.semantic_assistance.attempted, 0, entry.name);
   }
 });
+
+test("landing with explicit future deadline supports scheduled rather than started", () => {
+  assert.equal(
+    semanticTimingPhaseHasWrapperSupport(
+      "Second reset landing tomorrow by 4pm PST.",
+      "scheduled",
+    ),
+    true,
+  );
+  assert.equal(
+    semanticTimingPhaseHasWrapperSupport(
+      "Second reset landing tomorrow by 4pm PST.",
+      "started",
+    ),
+    false,
+  );
+  assert.equal(
+    semanticTimingPhaseHasWrapperSupport(
+      "Enjoy another reset everyone. Landing in the next hour.",
+      "started",
+    ),
+    true,
+  );
+});

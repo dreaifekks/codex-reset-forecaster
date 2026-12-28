@@ -1,14 +1,14 @@
 import { hasNarrowAuthorityResetScope } from "../core/authority-reply.mjs";
 
-export const TOPIC_RELEVANCE_POLICY_VERSION = "reset-topic-relevance/6";
+export const TOPIC_RELEVANCE_POLICY_VERSION = "reset-topic-relevance/7";
 
-const TARGET_PRODUCT_TERMS = /\b(?:codex(?:er|ers)?|chatgpt\s+work)\b/i;
-const TARGET_AUTHORITY_ALIAS_TERMS = /(?:\/fast\b|\bultra\b)/i;
-const CODEX_PRODUCT_TERMS = /\bcodex(?:er|ers)?\b/i;
+const TARGET_PRODUCT_TERMS = /\b(?:codex(?:er|ers|ing)?|chatgpt\s+work)\b/i;
+const TARGET_AUTHORITY_ALIAS_TERMS = /(?:\/fast\b|\bultra\b|\b(?:gpt-6(?:\.\d+)?\s+astra|merry\s+gpt-6(?:\.\d+)?(?:\s+astra)?|(?:hi|happy)\s+(?:gpt-6(?:\.\d+)?\s+)?astra(?:\s+(?:users?|day))?|3x\s+usage\s+for\s+gpt-6(?:\.\d+)?\s+astra)\b)/i;
+const CODEX_PRODUCT_TERMS = /\bcodex(?:er|ers|ing)?\b/i;
 const CHATGPT_WORK_PRODUCT_TERMS = /\bchatgpt\s+work\b/i;
 const ECOSYSTEM_PRODUCT_TERMS =
   /\b(?:anthropic|claude(?:\s+code)?|opus|sonnet|haiku|gemini|google\s+ai|deepmind|xai|grok|deepseek|mistral)\b/i;
-const NAMED_PRODUCT_PATTERN = String.raw`(?:codex(?:er|ers)?|chatgpt\s+work|anthropic|claude(?:\s+code)?|opus|sonnet|haiku|gemini|google\s+ai|deepmind|xai|grok|deepseek|mistral)`;
+const NAMED_PRODUCT_PATTERN = String.raw`(?:codex(?:er|ers|ing)?|chatgpt\s+work|anthropic|claude(?:\s+code)?|opus|sonnet|haiku|gemini|google\s+ai|deepmind|xai|grok|deepseek|mistral)`;
 const QUOTA_TERMS = new RegExp([
   String.raw`\busage(?:\s+limits?)?\b`,
   String.raw`\brate[_\s-]?limits?\b`,
@@ -17,7 +17,7 @@ const QUOTA_TERMS = new RegExp([
   String.raw`\b(?:monthly|weekly|hourly|daily|token|request)\s+(?:caps?|limits?)\b`,
   String.raw`\b(?:five|5)[-\s]?hour\s+limits?\b`,
 ].join("|"), "i");
-const RESET_ACTION = /\b(?:reset(?:s|ting|ted)?|refill(?:s|ed|ing)?)\b/i;
+const RESET_ACTION = /\b(?:reset(?:s|ting|ing|ted|ed)?|refill(?:s|ed|ing)?)\b/i;
 const LIMIT_POLICY_ACTION = new RegExp([
   String.raw`\b(?:increase|raise|boost|expand|double|lift|suspend|remove|reduce|lower|cut|change)(?:s|d|ing)?\b`,
   String.raw`\b(?:roll(?:ed|ing)?\s+out|set)\b`,
@@ -364,6 +364,7 @@ export function assessTopicRelevance({
   hasUnresolvedContext = false,
   authorityReplyCommitment = null,
   authorityReplyTargetProduct = null,
+  allowAuthorityImplicitCodexUpcoming = false,
 } = {}) {
   const segments = splitSegments(text);
   const selfMatches = operationalMatches(segments);
@@ -402,6 +403,7 @@ export function assessTopicRelevance({
   if (
     ["official", "product_lead", "product_team_member"].includes(sourceRole) &&
     (
+      allowAuthorityImplicitCodexUpcoming ||
       TARGET_PRODUCT_TERMS.test(text) ||
       TARGET_AUTHORITY_ALIAS_TERMS.test(text) ||
       PLATFORM_SCOPE_TERMS.test(text)
@@ -414,6 +416,7 @@ export function assessTopicRelevance({
       ) ||
       (
         (
+          allowAuthorityImplicitCodexUpcoming ||
           TARGET_PRODUCT_TERMS.test(text) ||
           TARGET_AUTHORITY_ALIAS_TERMS.test(text)
         ) &&

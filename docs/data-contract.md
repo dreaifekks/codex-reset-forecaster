@@ -49,7 +49,7 @@ Validated by `npm run validate` (`scripts/validate.mjs`) and `src/core/validate-
   optional `asserted_time_range`, simplified `impact: { kind: "incident" | "degradation" | "quota_issue" | "recovery" }`,
   optional `competitive_context`), provenance (`root_evidence_id`, `independence_group_id`,
   `derivation`, `feature_eligible`), extraction contract (`semantic_policy_hash`),
-  relevance decision (`reset-topic-relevance/6`), and optional `reset_review`
+  relevance decision (`reset-topic-relevance/7`), and optional `reset_review`
   (`authority-reset-review/3`, with read-only compatibility for `authority-reset-review/2`).
 - **`event_candidate`:** Hypothesis cluster linking independent evidence roots within a
   bounded time span. Never settles a label on its own.

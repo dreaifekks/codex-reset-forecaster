@@ -6,9 +6,9 @@
   "timezone_database_version": "utc",
   "extractor": {
     "model": "deterministic-rules",
-    "model_version": "0.3.8",
-    "prompt_version": "reset-extract/rules-0.3.8",
-    "topic_relevance_policy_version": "reset-topic-relevance/6",
+    "model_version": "0.3.9",
+    "prompt_version": "reset-extract/rules-0.3.9",
+    "topic_relevance_policy_version": "reset-topic-relevance/7",
     "authority_reply_identity_ids": [],
     "semantic_assistance": {
       "policy_version": "semantic-timing-assistance/1",

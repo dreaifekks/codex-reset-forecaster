@@ -20,7 +20,7 @@ const relevantParent = {
 test("topic relevance policy exposes a stable version", () => {
   assert.equal(
     TOPIC_RELEVANCE_POLICY_VERSION,
-    "reset-topic-relevance/6",
+    "reset-topic-relevance/7",
   );
 });
 
@@ -452,4 +452,32 @@ test("generic links and unrelated replies do not inherit topic relevance", () =>
     contexts: [relevantParent],
   });
   assert.equal(unrelatedReply.decision, "irrelevant");
+});
+
+test("codexing, single-t reset typos, and authority-only Astra alias match relevance rules", () => {
+  const codexing = assessTopicRelevance({
+    text: "Enjoy some mad codexing after the reseting of usage limits.",
+    sourceRole: "community",
+  });
+  assert.equal(codexing.decision, "relevant");
+  assert.equal(codexing.reason_code, "target_operational_claim");
+
+  const reseted = assessTopicRelevance({
+    text: "Codex limits were reseted earlier today.",
+    sourceRole: "community",
+  });
+  assert.equal(reseted.decision, "relevant");
+
+  const authorityAlias = assessTopicRelevance({
+    text: "Happy GPT-6.3 Astra day. Reset landed.",
+    sourceRole: "product_lead",
+  });
+  assert.equal(authorityAlias.decision, "relevant");
+  assert.equal(authorityAlias.reason_code, "target_authority_operational_claim");
+
+  const communityAlias = assessTopicRelevance({
+    text: "Happy GPT-6.3 Astra day. Reset landed.",
+    sourceRole: "community",
+  });
+  assert.equal(communityAlias.decision, "irrelevant");
 });

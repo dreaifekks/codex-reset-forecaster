@@ -33,13 +33,18 @@ function isProviderDiagnostic(signal) {
     String(provenance.root_evidence_id ?? "").includes(":health-");
 }
 
+export function isUpcomingCompanionSignal(signal) {
+  return String(signal?.data?.provenance?.root_evidence_id ?? "").endsWith(":upcoming");
+}
+
 function currentSignals(signals) {
   const selected = new Map();
   for (const signal of signals) {
     const observationId = signal.data.observation_refs[0]?.record_id;
     if (!observationId) continue;
-    const previous = selected.get(observationId);
-    if (!previous || compareSignalRank(previous, signal) < 0) selected.set(observationId, signal);
+    const slotKey = `${observationId}:${isUpcomingCompanionSignal(signal) ? "upcoming" : "primary"}`;
+    const previous = selected.get(slotKey);
+    if (!previous || compareSignalRank(previous, signal) < 0) selected.set(slotKey, signal);
   }
   return [...selected.values()].filter((signal) => !isProviderDiagnostic(signal));
 }

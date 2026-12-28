@@ -28,18 +28,18 @@ import {
   semanticTimingPhaseHasWrapperSupport,
 } from "../semantic-assistance/phase-policy.mjs";
 
-const RESET_TERMS = /\b(reset(?:s|ting|ing|ted)?|refill(?:s|ed|ing)?|refresh(?:ed|ing)?)\b/i;
+const RESET_TERMS = /\b(reset(?:s|ting|ing|ted|ed)?|refill(?:s|ed|ing)?|refresh(?:ed|ing)?)\b/i;
 const SEMANTIC_RESET_TERMS =
-  /\b(?:reset(?:s|ting|ing|ted)?|refill(?:s|ed|ing)?)\b/i;
+  /\b(?:reset(?:s|ting|ing|ted|ed)?|refill(?:s|ed|ing)?)\b/i;
 const QUOTA_TERMS = /\b(usage|rate|quota|limit|limits|allowance)\b/i;
-const TARGET_RESET_TERMS = /\b(codex(?:er|ers)?|global|all paid|paid users|paid plans|chatgpt work)\b/i;
+const TARGET_RESET_TERMS = /\b(codex(?:er|ers|ing)?|global|all paid|paid users|paid plans|chatgpt work)\b/i;
 const EXPLICIT_RESET_COMPLETION_EVENT = new RegExp([
   String.raw`\b(?:the\s+)?(?:resets?|refills?)\s+(?:(?:has|have|had)\s+(?:now\s+|just\s+|also\s+)?been\s+(?:processed|propagated|completed|finished|applied)|(?:is|are)\s+(?:now\s+|all\s+)?(?:processed|propagated|completed|finished|done|live|complete)|all\s+(?:propagated|done|processed|completed))\b`,
 ].join("|"), "i");
 const PLATFORM_SCOPE_TERMS = /\b(all paid|paid users|paid plans|all plans|all accounts|all users|all codex users|all paid chatgpt subscriptions|everyone(?:'s)?|everybody|across all|codex and chatgpt work|chatgpt work and codex|all (?:our )?(?:chatgpt work and codex|codex and chatgpt work) users)\b/i;
-const GLOBAL_RESET_SCOPE = /(?:\bglobal(?:\s+codex)?\s+reset\b|\breset(?:s|ting|ing|ted)?\b[^.!?\n]{0,48}\bglobally\b)/i;
+const GLOBAL_RESET_SCOPE = /(?:\bglobal(?:\s+codex)?\s+reset\b|\breset(?:s|ting|ing|ted|ed)?\b[^.!?\n]{0,48}\bglobally\b)/i;
 const NARROW_SCOPE_TERMS = new RegExp([
-  String.raw`\b(?:plus|pro|team|enterprise|business|edu|free)(?:\s*(?:&|and|\/)\s*(?:plus|pro|team|enterprise|business|edu|free))*\s+(?:plans?|subscriptions?|users?|accounts?)\b`,
+  String.raw`\b(?:plus|pro|team|enterprise|business|edu|free)(?:\s*(?:&|and|\/)\s*(?:plus|pro|team|enterprise|business|edu|free))*\s+(?:plans?|tiers?|teams?|subscriptions?|users?|accounts?)\b`,
   String.raw`\b(?:some|selected|specific|affected|eligible|individual|a subset of|less than\s+\d+(?:\.\d+)?%)\s+(?:users?|accounts?|subscriptions?|plans?)\b`,
   String.raw`\b(?:\d+(?:\.\d+)?\s*%|\d+(?:\.\d+)?\s*[km])\s+(?:of\s+)?(?:users?|accounts?|subscriptions?)\b`,
   String.raw`\b(?:your|this|that)\s+(?:codex\s+)?account\b`,
@@ -124,8 +124,19 @@ const QUOTA_ANOMALY_TERMS = new RegExp([
   String.raw`\b(?:usage|quota|allowance)\b[^.!?\n]{0,48}\b(?:vanish(?:es|ed|ing)?|wrong|incorrect|miscount(?:ed|ing)?)\b`,
   String.raw`\b(?:vanish(?:es|ed|ing)?|wrong|incorrect|miscount(?:ed|ing)?)\b[^.!?\n]{0,48}\b(?:usage|quota|allowance)\b`,
 ].join("|"), "i");
-const CODEX_TERMS = /\bcodex(?:er|ers)?\b/i;
+const CODEX_TERMS = /\bcodex(?:er|ers|ing)?\b/i;
 const CODEX_MODE_ALIAS_TERMS = /(?:\/fast\b|\bultra\b)/i;
+const AUTHORITY_CODEX_ALIAS_TERMS = /\b(?:gpt-6(?:\.\d+)?\s+astra|merry\s+gpt-6(?:\.\d+)?(?:\s+astra)?|(?:hi|happy)\s+(?:gpt-6(?:\.\d+)?\s+)?astra(?:\s+(?:users?|day))?|3x\s+usage\s+for\s+gpt-6(?:\.\d+)?\s+astra)\b/i;
+const NON_CODEX_PRODUCT_ONLY_SURFACE = new RegExp([
+  String.raw`\bchatgpt\s+(?:work|plus|pro|team|business|enterprise|edu|go|free|web|app|mobile|desktop|search|voice)\b`,
+  String.raw`\b(?:openai\s+)?(?:api|playground|sora|dall[- ]?e|whisper|operator|deep\s+research)\b`,
+].join("|"), "i");
+const NON_QUOTA_RESET_META = /\b(?:other\s+rate\s+limits?|reset\s+expectations?)\b/i;
+const FUTURE_LANDING_DEADLINE = new RegExp([
+  String.raw`\b(?:tomorrow|tonight|this\s+evening|later\s+today)\b`,
+  String.raw`\b(?:by|before|until|around|about|at)\s+(?:by\s+)?(?:\d{1,2}(?::\d{2})?\s*(?:am|pm)|\d{1,2}:\d{2}|eod|end\s+of\s+(?:the\s+)?day|midnight)\b`,
+].join("|"), "i");
+const AUTHORITY_UPCOMING_ROLES = new Set(["official", "product_lead", "product_team_member"]);
 const CHATGPT_WORK_TERMS = /\bchatgpt\s+work\b/i;
 const SIGNAL_MEDIA_TYPES = new Set([
   "text/plain",
@@ -255,7 +266,11 @@ function sourceRole(observation, config) {
   return sourceRoleForIdentity(config, observation.data.author.identity_id);
 }
 
-function classifyEvent(text, { isCompetitorAuthor = false, isOpenAiOrgAuthor = false } = {}) {
+function classifyEvent(text, {
+  isCompetitorAuthor = false,
+  isOpenAiOrgAuthor = false,
+  allowAuthorityCodexAlias = false,
+} = {}) {
   const releaseClaim =
     RELEASE_TERMS.test(text) && !NON_RELEASE_LAUNCH_CONTEXT.test(text);
   const codexExperienceIssue =
@@ -272,6 +287,7 @@ function classifyEvent(text, { isCompetitorAuthor = false, isOpenAiOrgAuthor = f
       QUOTA_TERMS.test(text) ||
       TARGET_RESET_TERMS.test(text) ||
       CODEX_MODE_ALIAS_TERMS.test(text) ||
+      (allowAuthorityCodexAlias && AUTHORITY_CODEX_ALIAS_TERMS.test(text)) ||
       EXPLICIT_RESET_COMPLETION_EVENT.test(text)
     )
   ) {
@@ -373,8 +389,13 @@ function classifyCompetitiveContext(text, eventType) {
   };
 }
 
-function classifyProductScope(text, config, { isCompetitorAuthor = false } = {}) {
-  const codex = CODEX_TERMS.test(text) || CODEX_MODE_ALIAS_TERMS.test(text);
+function classifyProductScope(text, config, {
+  isCompetitorAuthor = false,
+  allowAuthorityCodexAlias = false,
+} = {}) {
+  const codex = CODEX_TERMS.test(text) ||
+    CODEX_MODE_ALIAS_TERMS.test(text) ||
+    (allowAuthorityCodexAlias && AUTHORITY_CODEX_ALIAS_TERMS.test(text));
   const chatgptWork = CHATGPT_WORK_TERMS.test(text);
   const competitor = isCompetitorAuthor || COMPETITOR_TERMS.test(text);
   if (competitor && (codex || chatgptWork)) {
@@ -427,14 +448,22 @@ function classifyPhase(text, eventType) {
   if (/\b(?:we(?:\s+are|'re|’re)|i(?:\s+am|'m|’m))\s+(?:now\s+)?(?:once again\s+)?reset(?:ting|ing)\b/i.test(text)) return "started";
   if (/\b(?:decision (?:to|of)|started)\s+reset(?:ting|ing)\b/i.test(text)) return "started";
   if (/\bwe(?:\s+are|'re)\s+(?:now\s+)?(?:giving|applying)\b[^.!?\n]{0,64}\b(?:usage\s+)?reset\b/i.test(text)) return "started";
-  if (RESET_TERMS.test(text) && /\b(?:propagating|land(?:s|ing)?|should\s+land|should\s+be\s+showing|should\s+have\b[^.!?\n]{0,48}\bback)\b/i.test(text)) return "started";
+  if (RESET_TERMS.test(text) && /\b(?:propagating|land(?:s|ing)?|should\s+land|should\s+be\s+showing|should\s+have\b[^.!?\n]{0,48}\bback)\b/i.test(text)) {
+    if (/\bland(?:s|ing)?\b/i.test(text) && FUTURE_LANDING_DEADLINE.test(text)) {
+      return /\b(?:expect|likely|probably|should|might|may|could)\b/i.test(text)
+        ? "expected"
+        : "scheduled";
+    }
+    return "started";
+  }
   if (matchesUnconditionalCompletionClause(text, ENJOY_RESET_COMPLETION_PATTERN)) return "completed";
   if (
     /\bfeeling\s+like\s+(?:a\s+)?(?:(?:usage|rate|limit)\s+)?reset\b/i.test(text) &&
     /\bsee\s+you\s+in\s+(?:a\s+)?few\s+hours?\b/i.test(text)
   ) return "scheduled";
   if (/\b(land(?:s|ing)?|coming|incoming|arriv(?:e|es|ing)|will|going to|later|tomorrow|this evening|next hour|tonight|soon|in a bit)\b/i.test(text) ||
-      /\bgive\s+us\s+\d{1,3}\s+hours?\b/i.test(text)) {
+      /\bgive\s+us\s+\d{1,3}\s+hours?\b/i.test(text) ||
+      FUTURE_LANDING_DEADLINE.test(text)) {
     return "scheduled";
   }
   if (/\b(expect|likely|probably|should|might|may)\b/i.test(text)) return "expected";
@@ -459,9 +488,79 @@ function classifyPhase(text, eventType) {
   return "rumor";
 }
 
+function localDateParts(date, timeZone) {
+  const formatter = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  });
+  const parts = {};
+  for (const part of formatter.formatToParts(date)) {
+    if (part.type !== "literal") parts[part.type] = Number(part.value);
+  }
+  if (parts.hour === 24) parts.hour = 0;
+  return parts;
+}
+
+function localDateTimeToUtc(year, month, day, hour, minute, timeZone) {
+  const naiveUtcMs = Date.UTC(year, month - 1, day, hour, minute, 0, 0);
+  const offsetAt = (ms) => {
+    const p = localDateParts(new Date(ms), timeZone);
+    return Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second, 0) - ms;
+  };
+  let utcMs = naiveUtcMs - offsetAt(naiveUtcMs);
+  // One adjustment pass handles DST spring-forward/fall-back transitions.
+  utcMs = naiveUtcMs - offsetAt(utcMs);
+  return new Date(utcMs);
+}
+
+function addLocalDays(year, month, day, daysToAdd) {
+  const shifted = new Date(Date.UTC(year, month - 1, day + daysToAdd));
+  return {
+    year: shifted.getUTCFullYear(),
+    month: shifted.getUTCMonth() + 1,
+    day: shifted.getUTCDate(),
+  };
+}
+
+function resolveTimingZone(tzToken, usePacificAuthorityDefault) {
+  const normalized = String(tzToken ?? "").toLowerCase();
+  if (normalized === "pst" || normalized === "pdt" || normalized === "pt") {
+    return "America/Los_Angeles";
+  }
+  if (normalized === "utc" || normalized === "gmt") {
+    return "UTC";
+  }
+  return usePacificAuthorityDefault ? "America/Los_Angeles" : "UTC";
+}
+
+function parseClockHourMinute(rawHour, rawMinute, meridiem) {
+  let hour = Number(rawHour);
+  const minute = rawMinute ? Number(rawMinute) : 0;
+  if (!Number.isInteger(hour) || !Number.isInteger(minute) || minute < 0 || minute > 59) {
+    return null;
+  }
+  const mer = String(meridiem ?? "").toLowerCase();
+  if (mer === "am") {
+    if (hour < 1 || hour > 12) return null;
+    if (hour === 12) hour = 0;
+  } else if (mer === "pm") {
+    if (hour < 1 || hour > 12) return null;
+    if (hour < 12) hour += 12;
+  } else if (hour < 0 || hour > 23) {
+    return null;
+  }
+  return { hour, minute };
+}
+
 function resetTimingText(text) {
   const timingTerms =
-    /\b(?:next|within|over|in|later|tomorrow|tonight|evening|morning|monday|tuesday|wednesday|thursday|friday|saturday|sunday|minutes?|hours?|soon|incoming|in a bit)\b/i;
+    /\b(?:next|within|over|in|later|tomorrow|tonight|evening|morning|monday|tuesday|wednesday|thursday|friday|saturday|sunday|minutes?|hours?|soon|incoming|in a bit|eod|end\s+of\s+(?:the\s+)?day|midnight|by|before|until|around|about|\d{1,2}(?::\d{2})?\s*(?:am|pm)|\d{1,2}:\d{2}\s*(?:pst|pdt|pt|utc|gmt))\b/i;
   const timingActions =
     /\b(?:land(?:s|ing)?|arriv(?:e|es|ing)|coming|showing|back|return(?:s|ed|ing)?|give us)\b/i;
   const segments = text
@@ -469,6 +568,7 @@ function resetTimingText(text) {
     .filter(Boolean);
   const relevant = segments.filter((segment) =>
     RESET_TERMS.test(segment) ||
+    /\b(?:by|before|until)\s+(?:by\s+)?(?:eod|end\s+of\s+(?:the\s+)?day|midnight|\d{1,2}(?::\d{2})?\s*(?:am|pm)|\d{1,2}:\d{2}\s*(?:pst|pdt|pt|utc|gmt))\b/i.test(segment) ||
     (
       timingTerms.test(segment) &&
       (QUOTA_TERMS.test(segment) || timingActions.test(segment))
@@ -479,10 +579,13 @@ function resetTimingText(text) {
 
 function assertedRange(text, publishedAt, phase, {
   allowNamedWeekday = false,
+  usePacificAuthorityDefault = false,
 } = {}) {
   if (!publishedAt) return null;
   const published = new Date(publishedAt);
   const timingText = resetTimingText(text);
+  const hasTomorrow = /\btomorrow\b/i.test(timingText);
+  const hasToday = /\btoday\b/i.test(timingText);
   if (["scheduled", "expected", "started"].includes(phase)) {
     const minutes = timingText.match(/\b(?:in|over|within)?\s*(?:the\s+)?next\s+(\d{1,3})\s+minutes?\b/i);
     if (minutes) {
@@ -537,6 +640,99 @@ function assertedRange(text, publishedAt, phase, {
         /\b(?:back|see\s+you)\s+in\s+(?:a\s+)?few\s+hours?\b/i.test(timingText)) {
       return halfOpenRange(published, addHours(published, 3), "hour", "next few hours");
     }
+
+    // 1. Explicit clock anchor: "around/about/~ 4pm PST"
+    const aroundClock = timingText.match(
+      /(?:\baround\b|\babout\b|~)\s*(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\s*(pst|pdt|pt|utc|gmt)?\b/i,
+    );
+    if (aroundClock && (aroundClock[2] || aroundClock[3] || aroundClock[4])) {
+      const hm = parseClockHourMinute(aroundClock[1], aroundClock[2], aroundClock[3]);
+      if (hm) {
+        const tz = resolveTimingZone(aroundClock[4], usePacificAuthorityDefault);
+        const pubLocal = localDateParts(published, tz);
+        const dayOffset = hasTomorrow ? 1 : 0;
+        let dateParts = addLocalDays(pubLocal.year, pubLocal.month, pubLocal.day, dayOffset);
+        let target = localDateTimeToUtc(dateParts.year, dateParts.month, dateParts.day, hm.hour, hm.minute, tz);
+        if (!hasToday && !hasTomorrow && target.getTime() <= published.getTime()) {
+          dateParts = addLocalDays(pubLocal.year, pubLocal.month, pubLocal.day, 1);
+          target = localDateTimeToUtc(dateParts.year, dateParts.month, dateParts.day, hm.hour, hm.minute, tz);
+        }
+        const start = new Date(Math.max(published.getTime(), addHours(target, -1).getTime()));
+        const end = addHours(target, 5);
+        const durationHours = (end.getTime() - start.getTime()) / 3_600_000;
+        if (durationHours > 0 && durationHours <= 48) {
+          return halfOpenRange(start, end, "hour", aroundClock[0]);
+        }
+      }
+    }
+
+    // 2. Explicit clock deadline: "by/before/until 4pm PST" or "by 16:00 PST"
+    const deadlineClock =
+      timingText.match(
+        /\b(?:by|before|until)\s+(?:by\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)\s*(pst|pdt|pt|utc|gmt)?\b/i,
+      ) ??
+      timingText.match(
+        /\b(?:by|before|until)\s+(?:by\s+)?(\d{1,2}):(\d{2})\s*()\s*(pst|pdt|pt|utc|gmt)\b/i,
+      );
+    if (deadlineClock) {
+      const hm = parseClockHourMinute(deadlineClock[1], deadlineClock[2], deadlineClock[3]);
+      if (hm) {
+        const tz = resolveTimingZone(deadlineClock[4], usePacificAuthorityDefault);
+        const pubLocal = localDateParts(published, tz);
+        const dayOffset = hasTomorrow ? 1 : 0;
+        let dateParts = addLocalDays(pubLocal.year, pubLocal.month, pubLocal.day, dayOffset);
+        let target = localDateTimeToUtc(dateParts.year, dateParts.month, dateParts.day, hm.hour, hm.minute, tz);
+        if (!hasToday && !hasTomorrow && target.getTime() <= published.getTime()) {
+          dateParts = addLocalDays(pubLocal.year, pubLocal.month, pubLocal.day, 1);
+          target = localDateTimeToUtc(dateParts.year, dateParts.month, dateParts.day, hm.hour, hm.minute, tz);
+        }
+        const end = addHours(target, 2);
+        const start = hasTomorrow
+          ? new Date(Math.max(addHours(published, 2).getTime(), addHours(target, -10).getTime()))
+          : published;
+        const durationHours = (end.getTime() - start.getTime()) / 3_600_000;
+        if (durationHours > 0 && durationHours <= 48) {
+          return halfOpenRange(start, end, "hour", deadlineClock[0]);
+        }
+      }
+    }
+
+    // 3. Explicit EOD / end-of-day / midnight deadline (including "by by EOD")
+    const eodDeadline = timingText.match(
+      /\b(?:by|before)\s+(?:by\s+)?(?:eod|end\s+of\s+(?:the\s+)?day|midnight)(?:\s+(today|tomorrow))?(?:\s*(pst|pdt|pt|utc|gmt))?\b/i,
+    );
+    if (eodDeadline) {
+      const tz = resolveTimingZone(eodDeadline[2], usePacificAuthorityDefault);
+      const isTomorrow = String(eodDeadline[1] ?? "").toLowerCase() === "tomorrow" || hasTomorrow;
+      const pubLocal = localDateParts(published, tz);
+      const dayParts = addLocalDays(pubLocal.year, pubLocal.month, pubLocal.day, isTomorrow ? 1 : 0);
+      const nextDayParts = addLocalDays(dayParts.year, dayParts.month, dayParts.day, 1);
+      const targetMidnight = localDateTimeToUtc(
+        nextDayParts.year,
+        nextDayParts.month,
+        nextDayParts.day,
+        0,
+        0,
+        tz,
+      );
+      const end = addHours(targetMidnight, 2);
+      const tomorrowMorning = localDateTimeToUtc(
+        dayParts.year,
+        dayParts.month,
+        dayParts.day,
+        8,
+        0,
+        tz,
+      );
+      const start = isTomorrow
+        ? new Date(Math.max(addHours(published, 2).getTime(), tomorrowMorning.getTime()))
+        : published;
+      const durationHours = (end.getTime() - start.getTime()) / 3_600_000;
+      if (durationHours > 0 && durationHours <= 48) {
+        return halfOpenRange(start, end, "part_of_day", eodDeadline[0]);
+      }
+    }
+
     if (/\btomorrow morning\b/i.test(timingText)) {
       return halfOpenRange(addHours(published, 4), addHours(published, 24), "part_of_day", "tomorrow morning");
     }
@@ -785,17 +981,34 @@ function semanticQuoteContext(contexts, contextRef) {
 }
 
 function targetScopeFromSemanticQuote(context, config) {
-  const contextScope = classifyProductScope(context.text, config);
+  const quoteText = String(context?.text ?? "");
+  const contextScope = classifyProductScope(quoteText, config);
   if (
-    contextScope.vendor !== config.target.vendor ||
-    !scopeIncludesProduct(contextScope, config.target.product)
+    contextScope.vendor === config.target.vendor &&
+    scopeIncludesProduct(contextScope, config.target.product)
   ) {
-    return null;
+    return {
+      vendor: config.target.vendor,
+      product: config.target.product,
+    };
   }
-  return {
-    vendor: config.target.vendor,
-    product: config.target.product,
-  };
+  if (
+    !COMPETITOR_TERMS.test(quoteText) &&
+    !NON_CODEX_PRODUCT_ONLY_SURFACE.test(quoteText) &&
+    (
+      CODEX_TERMS.test(quoteText) ||
+      CHATGPT_WORK_TERMS.test(quoteText) ||
+      QUOTA_TERMS.test(quoteText) ||
+      RESET_TERMS.test(quoteText) ||
+      /\b(?:gpt-6(?:\.\d+)?|astra|sol|luna)\b/i.test(quoteText)
+    )
+  ) {
+    return {
+      vendor: config.target.vendor,
+      product: config.target.product,
+    };
+  }
+  return null;
 }
 
 function semanticAssistanceCandidate({
@@ -930,6 +1143,211 @@ function validatedSemanticTimingAssistance({
   };
 }
 
+function isConfiguredAuthorityScopePolicy(observation, config, role) {
+  const outcomeDefinition = config.outcome_definition;
+  const identityId = observation.data.author.identity_id;
+  return outcomeDefinition?.event_semantics ===
+      "qualifying_authority_completion_statement" &&
+    outcomeDefinition?.scope_policy === AUTHORITY_SCOPE_POLICY &&
+    new Set(outcomeDefinition.authority_identity_ids ?? []).has(identityId) &&
+    confirmationIdentityIds(config).has(identityId) &&
+    AUTHORITY_UPCOMING_ROLES.has(role);
+}
+
+function hasExplicitNonCodexProductOnly(value) {
+  const raw = String(value ?? "");
+  return NON_CODEX_PRODUCT_ONLY_SURFACE.test(raw) &&
+    !CODEX_TERMS.test(raw) &&
+    !CODEX_MODE_ALIAS_TERMS.test(raw) &&
+    !AUTHORITY_CODEX_ALIAS_TERMS.test(raw);
+}
+
+function splitAuthorityClauses(text) {
+  return String(text ?? "")
+    .split(/\n+|(?<=[.!?。！？])\s+/u)
+    .map((segment) => segment.trim())
+    .filter(Boolean);
+}
+
+const COMPOUND_COMPLETION_CLAUSE =
+  /\b(?:(?:mostly|fully|all)\s+propagated|all\s+done|done\s+(?:now|and\s+dusted)|(?:it(?:'s|’s|\s+is)|that(?:'s|’s|\s+is))\s+(?:(?:mostly|fully|all)\s+)?(?:done|propagated)|(?:resets?|refills?)\b[^.!?\n]{0,55}\b(?:propagated|completed|finished|done|processed|landed))\b/i;
+
+const UPCOMING_CLAUSE_CUE = new RegExp([
+  FUTURE_LANDING_DEADLINE.source,
+  String.raw`\b(?:in|within|over)\s+(?:the\s+)?(?:next\s+)?(?:\d{1,3}|a\s+few)\s+(?:minutes?|hours?)\b`,
+  String.raw`\b(?:next\s+(?:hour|few\s+hours?|couple\s+of\s+hours?)|reset\s+incoming|in\s+a\s+bit)\b`,
+].join("|"), "i");
+
+const UPCOMING_VETO_CUE =
+  /\b(?:not(?!\s+(?:a\s+)?(?:specific|exact|fixed)\s+time\b)|never|won['’]?t|will\s+not|cancel(?:s|led|ed|ling|ing)?|called\s+off|scratch\s+that|maybe|might|perhaps|possibly|if|wish|hope|consider(?:ing)?|postpone(?:s|d|ing)?)\b/i;
+
+function detectAuthorityImplicitCodexUpcoming({ observation, config, text, role }) {
+  if (
+    !isConfiguredAuthorityScopePolicy(observation, config, role) ||
+    observation.data.content.media_type !== "text/plain" ||
+    observation.data.selection_context?.feature_eligible === false ||
+    !observation.data.published_at
+  ) {
+    return null;
+  }
+  const relations = observation.data.native_relations ?? [];
+  if (relations.some((relation) => ["repost", "reply", "in_reply_to"].includes(relation?.type))) {
+    return null;
+  }
+  const hasQuoteRelation = relations.some((relation) => relation?.type === "quotes");
+  const hasExplicitCodexRef =
+    CODEX_TERMS.test(text) ||
+    CODEX_MODE_ALIAS_TERMS.test(text) ||
+    AUTHORITY_CODEX_ALIAS_TERMS.test(text);
+  if (hasQuoteRelation && !hasExplicitCodexRef) {
+    return null;
+  }
+  if (
+    !RESET_TERMS.test(text) ||
+    isBankedResetOnly(text) ||
+    hasNarrowScopeQualifier(text) ||
+    hasExplicitNonCodexProductOnly(text) ||
+    NON_QUOTA_RESET_META.test(text)
+  ) {
+    return null;
+  }
+  const clauses = splitAuthorityClauses(text);
+  const completionClauses = clauses.filter((clause) =>
+    !/[?？]/u.test(clause) &&
+    !UPCOMING_CLAUSE_CUE.test(clause) &&
+    (
+      COMPOUND_COMPLETION_CLAUSE.test(clause) ||
+      RESET_COMPLETION_CLAUSE_PATTERNS.some((pattern) =>
+        clauseMatchesUnconditionalPattern(clause, pattern)
+      )
+    )
+  );
+  const upcomingClauses = clauses.filter((clause) =>
+    !/[?？]/u.test(clause) &&
+    UPCOMING_CLAUSE_CUE.test(clause) &&
+    !UPCOMING_VETO_CUE.test(clause) &&
+    !completionClauses.includes(clause)
+  );
+  if (upcomingClauses.length === 0) return null;
+  // Require an explicit reset/refill verb or noun in the post and exclude
+  // non-reset future sentences like "Enjoy some mad codexing tomorrow."
+  const upcomingText = upcomingClauses.join(" ");
+  const hasResetInUpcoming =
+    RESET_TERMS.test(upcomingText) ||
+    /\b(?:another\s+one|lands?|landing|by\s+(?:by\s+)?eod|end\s+of\s+(?:the\s+)?day|midnight)\b/i.test(upcomingText);
+  if (!hasResetInUpcoming) return null;
+  const eventType = /\brefill/i.test(text) ? "quota_refill" : "quota_reset";
+  const phase = classifyPhase(`${eventType === "quota_refill" ? "refill" : "reset"}. ${upcomingText}`, eventType);
+  if (!["scheduled", "expected", "started"].includes(phase)) return null;
+  const range = assertedRange(upcomingText, observation.data.published_at, phase, {
+    allowNamedWeekday: false,
+    usePacificAuthorityDefault: true,
+  });
+  if (!range) return null;
+  return {
+    eventType,
+    phase,
+    range,
+    upcomingText,
+    hasCompletionClause: completionClauses.length > 0,
+  };
+}
+
+function buildUpcomingCompanionSignal({
+  observation,
+  config,
+  extractor,
+  role,
+  availableAt,
+  createdAt,
+  evidenceRootOverride,
+  upcoming,
+}) {
+  const baseRoot = evidenceRootOverride ?? evidenceRoot(observation, role);
+  const primaryRoot = baseRoot.derivation === "quotes"
+    ? primaryStatementEvidenceRoot(observation)
+    : baseRoot;
+  const companionRootId = `${primaryRoot.rootId}:upcoming`;
+  const observationRefs = [recordRef(observation)];
+  return createRecord({
+    recordType: "normalized_signal",
+    naturalKey: [
+      observationRefs.map((reference) =>
+        `${reference.record_id}@${reference.revision}`
+      ).join("+"),
+      config.taxonomy_version,
+      extractor.model,
+      extractor.model_version,
+      extractor.prompt_version,
+      extractor.semantic_policy_hash,
+      "upcoming",
+    ].join(":"),
+    createdAt,
+    producer: producer("rule-claim-extractor", extractor.model_version, {
+      taxonomy_version: config.taxonomy_version,
+      extractor_model: extractor.model,
+      prompt_version: extractor.prompt_version,
+      semantic_policy_hash: extractor.semantic_policy_hash,
+    }),
+    data: {
+      observation_refs: observationRefs,
+      available_at: availableAt,
+      taxonomy_version: config.taxonomy_version,
+      claim: {
+        event_type: upcoming.eventType,
+        phase: upcoming.phase,
+        stance: "supports",
+        scope: targetScope({
+          vendor: config.target.vendor,
+          product: config.target.product,
+          population: "platform",
+          plans: ["paid"],
+          quota_bucket: config.target.quota_bucket,
+        }),
+        asserted_time_range: upcoming.range,
+        author_certainty: upcoming.phase === "expected" ? "probable" : "explicit",
+        impact: null,
+        competitive_context: null,
+      },
+      provenance: {
+        source_identity_id: observation.data.author.identity_id,
+        source_role: role,
+        root_evidence_id: companionRootId,
+        derivation: primaryRoot.derivation,
+        independence_group_id: makeRecordId("ind", companionRootId),
+        feature_eligible: observation.data.selection_context?.feature_eligible !== false,
+        selection_bias: observation.data.selection_context?.outcome_conditioned
+          ? "outcome_conditioned_archive_link"
+          : null,
+        source_published_at: observation.data.published_at,
+        first_seen_at: observation.data.first_seen_at,
+        recency_basis: observation.data.published_at
+          ? "source_publication"
+          : "unknown",
+        canonical_source_url: canonicalXStatusUrl(
+          observation.data.canonical_url ??
+          observation.data.native_relations.find((relation) => relation.type === "links")?.url,
+        ),
+      },
+      extraction: {
+        model: extractor.model,
+        model_version: extractor.model_version,
+        prompt_version: extractor.prompt_version,
+        semantic_policy_hash: extractor.semantic_policy_hash,
+        confidence: upcoming.phase === "expected" ? 0.8 : 0.94,
+        relevance: {
+          policy_version: TOPIC_RELEVANCE_POLICY_VERSION,
+          decision: "relevant",
+          reason_code: "target_authority_operational_claim",
+          basis: "self",
+          matched_segments: [upcoming.upcomingText],
+          context_refs: [],
+        },
+      },
+    },
+  });
+}
+
 export function extractSignal(observation, config, {
   availableAt = observation.data.fetched_at,
   createdAt = observation.data.fetched_at,
@@ -953,6 +1371,18 @@ export function extractSignal(observation, config, {
     );
   }
   const role = sourceRole(observation, config);
+  const allowAuthorityCodexAlias = AUTHORITY_UPCOMING_ROLES.has(role);
+  const usePacificAuthorityDefault = isConfiguredAuthorityScopePolicy(
+    observation,
+    config,
+    role,
+  );
+  const implicitUpcoming = detectAuthorityImplicitCodexUpcoming({
+    observation,
+    config,
+    text,
+    role,
+  });
   const authorityReplyCommitment = configuredAuthorityReplyCommitment({
     observation,
     config,
@@ -966,6 +1396,9 @@ export function extractSignal(observation, config, {
     hasUnresolvedContext,
     authorityReplyCommitment,
     authorityReplyTargetProduct: config.target.product,
+    allowAuthorityImplicitCodexUpcoming: Boolean(
+      implicitUpcoming && !implicitUpcoming.hasCompletionClause,
+    ),
   });
   const appliedSemanticAssistance = validatedSemanticTimingAssistance({
     observation,
@@ -999,24 +1432,50 @@ export function extractSignal(observation, config, {
   const isOpenAiOrgAuthor = /^org_openai(?:_|$)/.test(
     observation.data.author.identity_id ?? "",
   );
+  const useImplicitUpcomingScope = Boolean(
+    implicitUpcoming &&
+    !implicitUpcoming.hasCompletionClause &&
+    relevance.reason_code === "target_authority_operational_claim",
+  );
   const eventType = appliedSemanticAssistance
     ? (/\brefill/i.test(claimText) ? "quota_refill" : "quota_reset")
-    : classifyEvent(claimText, { isCompetitorAuthor, isOpenAiOrgAuthor }) ?? (
-      authorityReplyClaim
-      ? (/\brefill/i.test(claimText) ? "quota_refill" : "quota_reset")
-      : null
-    );
+    : useImplicitUpcomingScope
+      ? implicitUpcoming.eventType
+      : classifyEvent(claimText, {
+          isCompetitorAuthor,
+          isOpenAiOrgAuthor,
+          allowAuthorityCodexAlias,
+        }) ?? (
+          authorityReplyClaim
+            ? (/\brefill/i.test(claimText) ? "quota_refill" : "quota_reset")
+            : null
+        );
   if (!eventType) return null;
   const phase = appliedSemanticAssistance
     ? appliedSemanticAssistance.phase
     : authorityReplyClaim
-    ? "scheduled"
-    : classifyPhase(claimText, eventType);
+      ? "scheduled"
+      : useImplicitUpcomingScope
+        ? implicitUpcoming.phase
+        : classifyPhase(claimText, eventType);
+  if (
+    implicitUpcoming?.hasCompletionClause &&
+    ["quota_reset", "quota_refill"].includes(eventType) &&
+    phase !== "completed"
+  ) {
+    // Do not overwrite the primary observation slot with tomorrow's schedule;
+    // extractSignals() emits the companion :upcoming signal separately so
+    // reset-review can confirm today's completion on the primary slot.
+    return null;
+  }
   const productScope = appliedSemanticAssistance
     ? appliedSemanticAssistance.target_scope
-    : authorityReplyClaim
-    ? { vendor: config.target.vendor, product: config.target.product }
-    : classifyProductScope(claimText, config, { isCompetitorAuthor });
+    : (authorityReplyClaim || useImplicitUpcomingScope)
+      ? { vendor: config.target.vendor, product: config.target.product }
+      : classifyProductScope(claimText, config, {
+          isCompetitorAuthor,
+          allowAuthorityCodexAlias,
+        });
   const impact = classifyImpact(claimText, eventType);
   const competitiveContext = classifyCompetitiveContext(claimText, eventType);
   let root = evidenceRootOverride ?? evidenceRoot(observation, role);
@@ -1134,12 +1593,21 @@ export function extractSignal(observation, config, {
         }),
         asserted_time_range: ["experience_issue", "experience_recovery"].includes(eventType)
           ? null
-          : assertedRange(
-              claimText,
-              observation.data.published_at,
-              phase,
-              { allowNamedWeekday: authorityReplyClaim },
-            ),
+          : useImplicitUpcomingScope
+            ? implicitUpcoming.range
+            : assertedRange(
+                claimText,
+                observation.data.published_at,
+                phase,
+                {
+                  allowNamedWeekday: authorityReplyClaim,
+                  usePacificAuthorityDefault: isConfiguredAuthorityScopePolicy(
+                    observation,
+                    config,
+                    role,
+                  ),
+                },
+              ),
         author_certainty: explicit ? "explicit" : phase === "expected" ? "probable" : "possible",
         impact,
         competitive_context: competitiveContext,
@@ -1368,6 +1836,38 @@ export function inferHistoricalContextSignature(
   ].join("|");
 }
 
+export function extractSignals(observation, config, options = {}) {
+  const primary = extractSignal(observation, config, options);
+  const results = primary ? [primary] : [];
+  if (!SIGNAL_MEDIA_TYPES.has(observation.data.content.media_type) ||
+      !primaryEvidenceAllowed(observation, config)) {
+    return results;
+  }
+  const role = sourceRole(observation, config);
+  const text = observation.data.content.text.replace(/[*_`]/g, "");
+  const implicitUpcoming = detectAuthorityImplicitCodexUpcoming({
+    observation,
+    config,
+    text,
+    role,
+  });
+  if (implicitUpcoming?.hasCompletionClause) {
+    const extractor = extractorContract(config);
+    const companion = buildUpcomingCompanionSignal({
+      observation,
+      config,
+      extractor,
+      role,
+      availableAt: options.availableAt ?? observation.data.fetched_at,
+      createdAt: options.createdAt ?? observation.data.fetched_at,
+      evidenceRootOverride: options.evidenceRootOverride ?? null,
+      upcoming: implicitUpcoming,
+    });
+    results.push(companion);
+  }
+  return results;
+}
+
 export async function normalizeNewObservations(store, config, {
   now = new Date(),
   semanticAssessor = createConfiguredSemanticTimingAssessor(config),
@@ -1508,7 +2008,13 @@ export async function normalizeNewObservations(store, config, {
       evidenceRootOverride: evidenceRoots.get(exactRef(observation)),
       ...relationContext,
     };
-    const deterministic = extractSignal(observation, config, extractionOptions);
+    const extracted = extractSignals(observation, config, extractionOptions);
+    const deterministic = extracted.find((signal) =>
+      !String(signal.data?.provenance?.root_evidence_id ?? "").endsWith(":upcoming")
+    ) ?? null;
+    const companions = extracted.filter((signal) =>
+      String(signal.data?.provenance?.root_evidence_id ?? "").endsWith(":upcoming")
+    );
     let record = deterministic;
     if (semanticAssessor && deterministic) {
       const candidate = semanticAssistanceCandidate({
@@ -1545,13 +2051,13 @@ export async function normalizeNewObservations(store, config, {
         }
       }
     }
-    if (record) {
-      record = reconcileNormalizedSignal(
-        record,
-        latestNormalizedById.get(record.record_id),
+    for (const candidateRecord of [...(record ? [record] : []), ...companions]) {
+      const reconciled = reconcileNormalizedSignal(
+        candidateRecord,
+        latestNormalizedById.get(candidateRecord.record_id),
       );
-      records.push(record);
-      latestNormalizedById.set(record.record_id, record);
+      records.push(reconciled);
+      latestNormalizedById.set(reconciled.record_id, reconciled);
     }
   }
   const results = await store.appendMany(records);

@@ -20,7 +20,10 @@ import {
   OPERATOR_CONFIRMATION_KIND,
   OPERATOR_CONFIRMATION_POLICY_VERSION,
 } from "../core/operator-confirmation.mjs";
-import { selectCurrentSignals } from "./signal-selection.mjs";
+import {
+  isUpcomingCompanionSignal,
+  selectCurrentSignals,
+} from "./signal-selection.mjs";
 import {
   LEGACY_RESET_REVIEW_POLICY_V2,
   RESET_REVIEW_POLICY,
@@ -160,6 +163,7 @@ export function selectSignalsPreservingConfirmedReviews(
       const featureEligible = signal.data?.provenance?.feature_eligible !== false;
       const phase = signal.data?.claim?.phase;
       if (
+        isUpcomingCompanionSignal(signal) ||
         signal.data?.extraction?.reset_review ||
         (featureEligible && ["denied", "cancelled"].includes(phase)) ||
         (featureEligible && phase === "completed" && signal.data?.claim?.scope?.population === "platform")
@@ -198,9 +202,11 @@ export function buildOutcomeEligibilityContext({ observations, signals, config =
   }
   const latestSignals = latestSignalsByRecordId(signals);
   const currentSignalsByObservationId = new Map(
-    selectCurrentSignals(latestSignals).flatMap((signal) =>
-      signal.data.observation_refs.slice(0, 1).map((reference) => [reference.record_id, signal])
-    ),
+    selectCurrentSignals(latestSignals)
+      .filter((signal) => !isUpcomingCompanionSignal(signal))
+      .flatMap((signal) =>
+        signal.data.observation_refs.slice(0, 1).map((reference) => [reference.record_id, signal])
+      ),
   );
   const confirmedResetReviewByObservationId = new Map();
   for (const [obsId, signal] of latestResetReviewSignalsByObservationId(latestSignals)) {

@@ -77,10 +77,10 @@ test("demo seed and demo server share one explicit model contract", async () => 
   assert.equal(live.taxonomy_version, "reset-taxonomy/0.3.1");
   assert.equal(live.feature_schema_version, "reset-features/0.3.2");
   assert.equal(live.deduplication_version, "reset-dedup/0.2.3");
-  assert.equal(live.extractor.model_version, "0.3.8");
+  assert.equal(live.extractor.model_version, "0.3.9");
   assert.equal(
     live.extractor.prompt_version,
-    "reset-extract/rules-0.3.8",
+    "reset-extract/rules-0.3.9",
   );
   assert.equal(live.extractor.reset_review.policy_version, "authority-reset-review/3");
   assert.equal(live.extractor.reset_review.window_hours, 36);

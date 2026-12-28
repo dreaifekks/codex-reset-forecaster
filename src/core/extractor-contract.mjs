@@ -4,7 +4,7 @@ import { canonicalSourceIdentityPolicy } from "./sources.mjs";
 export const AUTHORITY_SCOPE_POLICY =
   "explicit-platform-or-authority-general-codex/1";
 export const DEFAULT_TOPIC_RELEVANCE_POLICY_VERSION =
-  "reset-topic-relevance/6";
+  "reset-topic-relevance/7";
 
 function normalizedTarget(target) {
   return {
@@ -46,7 +46,7 @@ function normalizedSemanticAssistance(policy) {
 
 export function extractionSemanticPolicy(config) {
   return {
-    version: "extractor-semantic-policy/7",
+    version: "extractor-semantic-policy/8",
     target: normalizedTarget(config?.target),
     source_identity_policy: canonicalSourceIdentityPolicy(config),
     authority_scope_policy: normalizedAuthorityScopePolicy(config?.outcome_definition),

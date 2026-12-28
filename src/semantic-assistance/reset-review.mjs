@@ -42,9 +42,9 @@ const splitClauses = (value) =>
 const RESET = /\b(?:reset(?:s|ting|ted)?|refill(?:s|ed|ing)?)\b/i;
 const CODEX_PRODUCT = /\bcodex(?:er|ers|ing)?\b/i;
 const COMPLETED = new RegExp([
-  String.raw`\b(?:have|has|had|ve)\s+(?:now\s+|just\s+|also\s+)?(?:been\s+)?(?:reset|refilled|processed)\b`,
+  String.raw`\b(?:have|has|had|ve)\s+(?:now\s+|just\s+|also\s+)?(?:been\s+)?(?:reset|refilled|processed|landed)\b`,
   String.raw`\b(?:all|everyone|everybody)\s+(?:is\s+|are\s+)?reset\b`,
-  String.raw`\b(?:resets?|refills?)\b[^.!?\n]{0,55}\b(?:propagated|completed|finished|done|processed)\b`,
+  String.raw`\b(?:resets?|refills?)\b[^.!?\n]{0,55}\b(?:propagated|completed|finished|done|processed|landed)\b`,
   String.raw`\b(?:resets?|refills?)\s+(?:is\s+|are\s+)?complete\b`,
 ].join("|"), "i");
 const IMMEDIATE_GIFT_COMPLETION = /\band\s+reset\s*[.!]\s*enjoy\b/i;
@@ -73,7 +73,13 @@ const NON_CODEX_PRODUCT_SURFACE = new RegExp([
 const NON_COMPLETION_DONE =
   /\b(?:well|nicely|good|great|job\s+well)\s+done\b|\b(?:get|getting|got|help\s+get|to\s+be|be|being|must\s+be|should\s+be|needs?\s+to\s+be|have\s+to\s+be)\s+(?:it\s+)?done\b/i;
 const CONTEXT_COMPLETION_CLAUSE =
-  /(?:^|\b(?:and|but|now)\s+)(?:(?:it(?:'s|’s|\s+is)|that(?:'s|’s|\s+is)|we(?:'re|’re|\s+are))\s+)?(?:all\s+)?(?:done(?:\s+and\s+dusted)?|propagated|completed|finished|all\s+set)\s*[.!]?\s*$|\b(?:all\s+propagated|all\s+done|done\s+and\s+dusted|it(?:'s|’s|\s+is)\s+(?:all\s+)?(?:done|propagated))\b/i;
+  /(?:^|\b(?:and|but|now)\s+)(?:(?:it(?:'s|’s|\s+is)|that(?:'s|’s|\s+is)|we(?:'re|’re|\s+are))\s+)?(?:(?:mostly|fully|all|just|now)\s+)?(?:done(?:\s+(?:now|and\s+dusted))?|propagated|completed|finished|all\s+set)\s*[.!]?\s*$|\b(?:(?:mostly|fully|all)\s+propagated|all\s+done|done\s+(?:now|and\s+dusted)|it(?:'s|’s|\s+is)\s+(?:(?:mostly|fully|all)\s+)?(?:done|propagated)|should\s+be\s+all\s+set)\b/i;
+const COLLOQUIAL_CONTEXT_COMPLETION_CUE = new RegExp([
+  String.raw`\b(?:back|returned|restored)\s+to\s+100%(?!\w)`,
+  String.raw`\b(?:something|the\s+button|button|it)\s+(?:was|got|has\s+been|just\s+got)\s+(?:pressed|pushed|hit|flipped)\b`,
+  String.raw`\btakes?\s+\d+(?:\s*(?:[-\u2010-\u2015]|to)\s*\d+)?\s+minutes?\s+for\s+[^.!?\n]{0,40}\bnotice\b`,
+  String.raw`\bgot\s+through\b`,
+].join("|"), "i");
 
 export const RESET_REVIEW_PROMPT = [
   "Review one exact authority post (evidence_role=anchor) with its surrounding context to decide whether it confirms a completed platform-wide Codex usage-limit reset.",
@@ -158,10 +164,30 @@ export function ownResetCompletion(value, hasResetContext = false) {
 
   const hasCleanContextCompletion = clauses.some((clause) =>
     clauseMatchesUnconditionalPattern(clause, CONTEXT_COMPLETION_CLAUSE) &&
-    !FUTURE_OR_DENIED_CLAUSE.test(clause) &&
+    (
+      !FUTURE_OR_DENIED_CLAUSE.test(clause) ||
+      (/\bshould\s+be\s+all\s+set\b/i.test(clause) &&
+        !/\b(?:not|never|won['’]?t|haven['’]?t|hasn['’]?t|didn['’]?t|can['’]?t|cannot|cancelled|canceled|if|tomorrow)\b/i.test(clause))
+    ) &&
     !NON_COMPLETION_DONE.test(clause) &&
     !hasExplicitNonCodexProductOnly(clause)
   );
+  const hasStandaloneColloquialCompletion = clauses.some((clause) =>
+    !/[?？]/u.test(clause) &&
+    !FUTURE_SCHEDULE_CUE.test(clause) &&
+    !FUTURE_OR_DENIED_CLAUSE.test(clause) &&
+    !hasExplicitNonCodexProductOnly(clause) &&
+    /(?:\b(?:back|returned|restored)\s+to\s+100%(?!\w)|\b(?:something|the\s+button|button|it)\s+(?:was|got|has\s+been|just\s+got)\s+(?:pressed|pushed|hit|flipped)\b|\btakes?\s+\d+(?:\s*(?:[-\u2010-\u2015]|to)\s*\d+)?\s+minutes?\s+for\s+[^.!?\n]{0,40}\bnotice\b)/i.test(clause)
+  );
+  if (hasStandaloneColloquialCompletion) return true;
+  const hasColloquialContextCompletion = hasResetContext && clauses.some((clause) =>
+    !/[?？]/u.test(clause) &&
+    !FUTURE_SCHEDULE_CUE.test(clause) &&
+    !FUTURE_OR_DENIED_CLAUSE.test(clause) &&
+    !hasExplicitNonCodexProductOnly(clause) &&
+    clauseMatchesUnconditionalPattern(clause, COLLOQUIAL_CONTEXT_COMPLETION_CUE)
+  );
+  if (hasColloquialContextCompletion) return true;
   if (!hasCleanContextCompletion) return false;
   if (hasResetContext) return true;
 
