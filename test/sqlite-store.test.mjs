@@ -395,7 +395,8 @@ test("processRecords short-circuits on idle rounds and invalidates on new record
   });
   assert.equal(settledFuture.short_circuited, true);
 
-  // 7. Due reset-review retry invalidates watermark
+  // 7. Deterministic reset_review stays short-circuited on idle rounds (no 6h LLM retry timer)
+  //    and invalidates immediately when a new raw_observation arrives.
   const reviewConfig = await loadConfig({
     overrides: {
       runtime: { data_dir: dir },
@@ -427,16 +428,47 @@ test("processRecords short-circuits on idle rounds and invalidates on new record
     now: new Date("2026-07-20T14:10:00.000Z"),
   });
   assert.equal(initialReview.short_circuited, false);
-  // 1 hour later (< 6h refresh interval) -> still short-circuits
+  // 1 hour later -> still short-circuits
   const notYetDue = await processRecords(store, reviewConfig, {
     now: new Date("2026-07-20T15:00:00.000Z"),
   });
   assert.equal(notYetDue.short_circuited, true);
-  // 6+ hours later -> retry is due -> must NOT short-circuit
-  const dueRetry = await processRecords(store, reviewConfig, {
+  // 6+ hours later with no new evidence -> still short-circuits (no retired LLM retry timer)
+  const stillIdle = await processRecords(store, reviewConfig, {
     now: new Date("2026-07-20T20:05:00.000Z"),
   });
-  assert.equal(dueRetry.short_circuited, false);
+  assert.equal(stillIdle.short_circuited, true);
+  // Appending a new raw_observation (e.g. a missing reply parent) invalidates immediately
+  await store.append(
+    rawObservationFromItem(
+      {
+        provider_item_id: "2099999999999999999",
+        canonical_url: "https://x.com/thsottiaux/status/2099999999999999999",
+        published_at: "2026-07-20T20:00:00.000Z",
+        author: {
+          identity_id: "person_tibo_sottiaux",
+          provider_author_id: "thsottiaux",
+          display_handle: "@thsottiaux",
+        },
+        content: {
+          text: "Global Codex reset landing today.",
+          media_type: "text/plain",
+          language: "en",
+        },
+      },
+      {
+        providerName: "rsshub_x_timeline",
+        providerVersion: "test",
+        config: reviewConfig.providers.rsshub_x_timeline,
+        firstSeenAt: "2026-07-20T20:10:00.000Z",
+        fetchedAt: "2026-07-20T20:10:00.000Z",
+      },
+    ),
+  );
+  const invalidatedByNewObs = await processRecords(store, reviewConfig, {
+    now: new Date("2026-07-20T20:10:00.000Z"),
+  });
+  assert.equal(invalidatedByNewObs.short_circuited, false);
 });
 
 test("processRecords detects concurrent raw_observation or audit_events writes and never short-circuits over unprocessed inputs", async (t) => {

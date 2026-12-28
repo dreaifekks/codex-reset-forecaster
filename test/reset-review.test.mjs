@@ -15,7 +15,7 @@ import { exportTrainingBundle } from "../src/model/dataset-export.mjs";
 import { causalWindowLabel } from "../src/model/evaluation.mjs";
 import { prepareAsOfFeatureContext } from "../src/model/features.mjs";
 import { buildTrainingExamples } from "../src/model/training.mjs";
-import { addCoverageAssertion, COVERAGE_ADEQUACY } from "../src/pipeline/coverage.mjs";
+import { addCoverageAssertion, COVERAGE_ADEQUACY, coverageAssertionRevisions } from "../src/pipeline/coverage.mjs";
 import { extractSignal, normalizeNewObservations } from "../src/pipeline/extract.mjs";
 import { linkEventCandidates } from "../src/pipeline/link.mjs";
 import {
@@ -24,7 +24,6 @@ import {
   isEligibleConfirmedOutcome,
 } from "../src/pipeline/outcomes.mjs";
 import {
-  earliestPendingResetReviewRecheckMs,
   processRecords,
 } from "../src/pipeline/run.mjs";
 import { rawObservationFromItem } from "../src/providers/raw.mjs";
@@ -32,6 +31,7 @@ import { loadConfirmedHistoryResults } from "../src/query/history-results.mjs";
 import {
   buildResetReviewBundle,
   DETERMINISTIC_POST_TAGGER_MODEL,
+  findResetCompletionQuote,
   LEGACY_RESET_REVIEW_POLICY_V2,
   LEGACY_RESET_REVIEW_POLICY_V3,
   ownResetCompletion,
@@ -215,7 +215,6 @@ test("authority-reset-review/4 deterministically confirms a source-backed comple
   });
   assert.equal(second.reviewed, 0);
   assert.equal((await store.all("normalized_signal")).length, 1);
-  assert.equal(earliestPendingResetReviewRecheckMs(await store.readState("reset-review", { reviews: {} }), config), null);
 });
 
 test("bundle deduplicates cross-provider copies, excludes future observations, and flags missing native parent", async (t) => {
@@ -1024,32 +1023,167 @@ test("buildTrainingExamples sharedRowCache produces bit-for-bit identical exampl
     "2026-09-13T10:00:00.000Z",
   );
   await store.append(anchor2);
+  const manifest = {
+    method: "verified_source_exhaustion",
+    exhausted_at: NOW,
+    start: "2026-09-11T00:00:00Z",
+    end: NOW,
+  };
+  const manifestHash = hashLabel(manifest);
+  const manifestRef = await store.writeBlob("coverage-test", manifestHash, manifest);
+  const coverageProvider = config.model.outcome_coverage_providers[0] ?? "x";
+  await addCoverageAssertion(store, {
+    provider: coverageProvider,
+    start: "2026-09-11T00:00:00Z",
+    end: NOW,
+    mode: "verified_complete",
+    adequacy: COVERAGE_ADEQUACY.NEGATIVE_LABEL_ELIGIBLE,
+    evidenceRefs: [{
+      kind: "complete_poll",
+      ref: manifestRef,
+      sha256: manifestHash,
+      method: manifest.method,
+      exhausted_at: manifest.exhausted_at,
+    }],
+    assertedAt: NOW,
+  });
   await processRecords(store, config, { now: new Date(NOW) });
+  const coverageAssertionRecords = await coverageAssertionRevisions(
+    store,
+    config.model.outcome_coverage_providers,
+    { config },
+  );
 
   const cutoff = new Date(NOW);
   const coverageIntervals = [{ start: "2026-09-11T00:00:00Z", end: NOW }];
   const uncached = await buildTrainingExamples(store, config, {
     trainingCutoff: cutoff,
     coverageIntervals,
-    coverageAssertionRecords: null,
+    coverageAssertionRecords,
   });
   const sharedRowCache = { baseRowsBySlot: new Map(), eventRowsByKey: new Map() };
   const cachedFirst = await buildTrainingExamples(store, config, {
     trainingCutoff: cutoff,
     coverageIntervals,
-    coverageAssertionRecords: null,
+    coverageAssertionRecords,
     sharedRowCache,
   });
   const cachedSecond = await buildTrainingExamples(store, config, {
     trainingCutoff: cutoff,
     coverageIntervals,
-    coverageAssertionRecords: null,
+    coverageAssertionRecords,
     sharedRowCache,
   });
 
   assert.deepEqual(cachedFirst.examples, uncached.examples);
   assert.deepEqual(cachedSecond.examples, uncached.examples);
-  assert.equal(cachedFirst.positiveCount, uncached.positiveCount);
   assert.equal(cachedFirst.negativeCount, uncached.negativeCount);
-  assert.equal(cachedFirst.censoredSlotCount, uncached.censoredSlotCount);
+  assert.equal(cachedSecond.negativeCount, uncached.negativeCount);
+  assert.equal(cachedFirst.eventCount, uncached.eventCount);
+  assert.equal(cachedSecond.eventCount, uncached.eventCount);
+  assert.equal(cachedFirst.eventExposureHours, uncached.eventExposureHours);
+  assert.equal(cachedSecond.eventExposureHours, uncached.eventExposureHours);
+});
+
+test("Round 1 regressions: reposts, rumors/hedges, reply relation, non-Codex ancestor, quote extraction, withdrawal, and idempotent processRecords", async (t) => {
+  // 1. Quote extraction returns verbatim completion clause quote
+  assert.equal(findResetCompletionQuote("Global Codex reset. Done.", false), "Done.");
+
+  const { config, store, anchor, obs } = await setup(t);
+
+  const REVIEW_AT = "2026-09-14T18:00:00.000Z";
+
+  // 2. Repost (RT prefix & native repost relation) rejected
+  const rtPost = obs("2098910000000000001", "RT @other: We just reset Codex usage limits!", "2026-09-14T16:00:00.000Z");
+  const nativeRepost = obs(
+    "2098910000000000002",
+    "We just reset Codex usage limits!",
+    "2026-09-14T16:05:00.000Z",
+    [{ type: "repost", provider_item_id: "2098900000000000099" }],
+  );
+  assert.equal(tagAuthorityResetPost(rtPost, [rtPost], config, REVIEW_AT).eligible, false);
+  assert.equal(tagAuthorityResetPost(nativeRepost, [nativeRepost], config, REVIEW_AT).eligible, false);
+
+  // 3. Rumor & modal hedging rejected
+  const rumorPost = obs("2098910000000000003", "Rumor: the Codex reset landed.", "2026-09-14T16:10:00.000Z");
+  const hedgePost = obs("2098910000000000004", "Codex reset may have landed.", "2026-09-14T16:15:00.000Z");
+  assert.equal(tagAuthorityResetPost(rumorPost, [rumorPost], config, REVIEW_AT).eligible, false);
+  assert.equal(tagAuthorityResetPost(hedgePost, [hedgePost], config, REVIEW_AT).eligible, false);
+
+  // 4. Canonical "reply" relation works for Codex parent, non-Codex native ancestor rejected
+  const codexParent = obs("2098910000000000010", "We are preparing a Codex rate limit reset.", "2026-09-14T15:00:00.000Z");
+  const codexReply = obs(
+    "2098910000000000011",
+    "Done!",
+    "2026-09-14T15:10:00.000Z",
+    [{ type: "reply", provider_item_id: "2098910000000000010" }],
+  );
+  assert.equal(tagAuthorityResetPost(codexReply, [codexParent, codexReply], config, REVIEW_AT).eligible, true);
+
+  const nonCodexParent = obs("2098910000000000020", "We are resetting Sora usage limits right now.", "2026-09-14T15:00:00.000Z");
+  const nonCodexReply = obs(
+    "2098910000000000021",
+    "Done!",
+    "2026-09-14T15:10:00.000Z",
+    [{ type: "reply", provider_item_id: "2098910000000000020" }],
+  );
+  assert.equal(tagAuthorityResetPost(nonCodexReply, [nonCodexParent, nonCodexReply], config, REVIEW_AT).eligible, false);
+
+  // 5. Repeated processRecords at later timestamps do NOT grow normalized_signal or reset_outcome
+  await processRecords(store, config, { now: new Date("2026-09-14T20:00:00Z") });
+  const sigCount1 = (await store.all("normalized_signal", { latestOnly: false })).length;
+  const outCount1 = (await store.all("reset_outcome", { latestOnly: false })).length;
+  await processRecords(store, config, { now: new Date("2026-09-15T04:00:00Z") });
+  const sigCount2 = (await store.all("normalized_signal", { latestOnly: false })).length;
+  const outCount2 = (await store.all("reset_outcome", { latestOnly: false })).length;
+  assert.equal(sigCount2, sigCount1);
+  assert.equal(outCount2, outCount1);
+
+  // 6. Later authority cancellation withdraws prior confirmation
+  const cancelPost = obs(
+    "2098910000000000099",
+    "Correction: the Codex reset was cancelled and not completed.",
+    "2026-09-12T10:30:00.000Z",
+    [{ type: "reply", provider_item_id: anchor.data.provider_item_id }],
+  );
+  await store.append(cancelPost);
+  const withdrawRun = await reviewResetClaims(store, config, {
+    now: "2026-09-15T05:00:00Z",
+    clock: () => "2026-09-15T05:00:00Z",
+  });
+  assert.ok(withdrawRun.withdrawn >= 1 || (await store.all("normalized_signal")).some((s) => s.data.extraction?.reset_review?.decision === "pending"));
+});
+
+test("latestSignalsAsOf preserves first-visible-revision encounter order and invalidates on push", () => {
+  const sigA2Future = {
+    record_id: "sig_A",
+    revision: 2,
+    created_at: "2026-09-15T00:00:00Z",
+    data: { available_at: "2026-09-15T00:00:00Z" },
+  };
+  const sigB1Visible = {
+    record_id: "sig_B",
+    revision: 1,
+    created_at: "2026-09-14T10:00:00Z",
+    data: { available_at: "2026-09-14T10:00:00Z" },
+  };
+  const sigA1Visible = {
+    record_id: "sig_A",
+    revision: 1,
+    created_at: "2026-09-14T09:00:00Z",
+    data: { available_at: "2026-09-14T09:00:00Z" },
+  };
+  const records = [sigA2Future, sigB1Visible, sigA1Visible];
+  const first = latestSignalsAsOf(records, "2026-09-14T12:00:00Z");
+  assert.deepEqual(first.map((r) => `${r.record_id}@${r.revision}`), ["sig_B@1", "sig_A@1"]);
+
+  // Mutable push invalidates WeakMap cache
+  records.push({
+    record_id: "sig_A",
+    revision: 3,
+    created_at: "2026-09-14T11:00:00Z",
+    data: { available_at: "2026-09-14T11:00:00Z" },
+  });
+  const second = latestSignalsAsOf(records, "2026-09-14T12:00:00Z");
+  assert.deepEqual(second.map((r) => `${r.record_id}@${r.revision}`), ["sig_B@1", "sig_A@3"]);
 });

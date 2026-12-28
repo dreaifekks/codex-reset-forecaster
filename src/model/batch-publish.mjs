@@ -679,7 +679,6 @@ export async function reprocessCanonical(store, config, {
   now = new Date(),
   fullHistory = true,
   baselineNotifications = false,
-  resetReviewAssessor = null,
   resetReviewClock = undefined,
 } = {}) {
   const reprocessAt = new Date(now);
@@ -699,7 +698,6 @@ export async function reprocessCanonical(store, config, {
     const processing = await processRecords(store, config, {
       now: reprocessAt,
       fullHistory,
-      ...(resetReviewAssessor ? { resetReviewAssessor } : {}),
       ...(resetReviewClock ? { resetReviewClock } : {}),
     });
     const afterCounts = {
@@ -799,7 +797,6 @@ export async function reprocessCanonical(store, config, {
     const processing = await processRecords(shadowStore, config, {
       now: reprocessAt,
       fullHistory,
-      ...(resetReviewAssessor ? { resetReviewAssessor } : {}),
       ...(resetReviewClock ? { resetReviewClock } : {}),
     });
     const afterCounts = {

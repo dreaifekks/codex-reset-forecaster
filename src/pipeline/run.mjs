@@ -77,14 +77,6 @@ export function processContractSignature(config, now) {
   });
 }
 
-export function earliestPendingResetReviewRecheckMs() {
-  return null;
-}
-
-function hasDueResetReviewRetries() {
-  return false;
-}
-
 async function readCanonicalWatermarks(store) {
   const [raw, signals, candidates, outcomes, audit, cursorGen] = await Promise.all([
     store.recordWatermark("raw_observation"),
@@ -131,7 +123,6 @@ export async function processRecords(
   config,
   {
     now = new Date(),
-    resetReviewAssessor = null,
     resetReviewClock = undefined,
     fullHistory = false,
   } = {},
@@ -162,7 +153,6 @@ export async function processRecords(
       ? hashLabel(resetReviewState)
       : null;
     const previousProcessedMs = Date.parse(previousWatermark?.processed_at);
-    const hasDueRetries = hasDueResetReviewRetries();
     const hasFutureObservations =
       previousWatermark?.processed_at &&
       typeof store.hasRawObservationAfter === "function"
@@ -171,7 +161,6 @@ export async function processRecords(
     if (
       !fullHistory &&
       previousWatermark &&
-      !hasDueRetries &&
       !hasFutureObservations &&
       Number.isFinite(previousProcessedMs) &&
       nowMs >= previousProcessedMs &&
@@ -196,7 +185,6 @@ export async function processRecords(
   const resetReview = await reviewResetClaims(store, config, {
     now: nowDate,
     fullHistory,
-    ...(resetReviewAssessor ? { assessor: resetReviewAssessor } : {}),
     ...(resetReviewClock ? { clock: resetReviewClock } : {}),
   });
   const processedAt = resetReview.completed_at

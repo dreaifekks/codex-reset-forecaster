@@ -549,6 +549,9 @@ export async function loadConfig({ configPath = process.env.RESET_CONFIG, overri
     delete config.extractor.semantic_assistance;
   }
   if (config.extractor?.reset_review) {
+    if (config.extractor.reset_review.policy_version === "authority-reset-review/3") {
+      config.extractor.reset_review.policy_version = "authority-reset-review/4";
+    }
     delete config.extractor.reset_review.refresh_interval_hours;
     delete config.extractor.reset_review.transient_retry_minutes;
     delete config.extractor.reset_review.maximum_reviews_per_run;

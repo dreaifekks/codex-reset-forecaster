@@ -1271,3 +1271,21 @@ test("RSSHub timeline freshness is exact evidence without coverage authority", a
     ),
   );
 });
+
+test("loadConfig normalizes legacy authority-reset-review/3 policy_version to /4", async () => {
+  const config = await loadConfig({
+    overrides: {
+      extractor: {
+        reset_review: {
+          policy_version: "authority-reset-review/3",
+        },
+        semantic_assistance: {
+          enabled: true,
+          base_url: "https://legacy.example/v1",
+        },
+      },
+    },
+  });
+  assert.equal(config.extractor.reset_review.policy_version, "authority-reset-review/4");
+  assert.equal(config.extractor.semantic_assistance, undefined);
+});

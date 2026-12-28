@@ -15,29 +15,34 @@ export function assertAsOfMode(mode) {
 const recordsByIdCache = new WeakMap();
 
 function groupRecordsById(records) {
-  let index = recordsByIdCache.get(records);
-  if (!index) {
-    index = new Map();
-    for (const record of records) {
-      let bucket = index.get(record.record_id);
-      if (!bucket) {
-        bucket = [];
-        index.set(record.record_id, bucket);
-      }
-      bucket.push(record);
-    }
-    recordsByIdCache.set(records, index);
+  const cached = recordsByIdCache.get(records);
+  const length = records.length;
+  const lastElement = length > 0 ? records[length - 1] : undefined;
+  if (cached && cached.length === length && cached.lastElement === lastElement) {
+    return cached.buckets;
   }
-  return index;
+  const buckets = new Map();
+  for (let index = 0; index < length; index += 1) {
+    const record = records[index];
+    let bucket = buckets.get(record.record_id);
+    if (!bucket) {
+      bucket = [];
+      buckets.set(record.record_id, bucket);
+    }
+    bucket.push({ record, index });
+  }
+  recordsByIdCache.set(records, { length, lastElement, buckets });
+  return buckets;
 }
 
 function latestByAvailability(records, cutoff, availableAt, { requireCreatedAt = false } = {}) {
   const cutoffMs = timestampMillis(cutoff);
-  const index = groupRecordsById(records);
+  const buckets = groupRecordsById(records);
   const selected = [];
-  for (const bucket of index.values()) {
+  for (const bucket of buckets.values()) {
     let best = null;
-    for (const record of bucket) {
+    let firstVisibleIndex = Infinity;
+    for (const { record, index } of bucket) {
       const available = availableAt(record);
       if (
         !available ||
@@ -46,13 +51,15 @@ function latestByAvailability(records, cutoff, availableAt, { requireCreatedAt =
       ) {
         continue;
       }
+      if (index < firstVisibleIndex) firstVisibleIndex = index;
       if (!best || record.revision > best.revision) {
         best = record;
       }
     }
-    if (best) selected.push(best);
+    if (best) selected.push({ record: best, firstVisibleIndex });
   }
-  return selected;
+  selected.sort((a, b) => a.firstVisibleIndex - b.firstVisibleIndex);
+  return selected.map((entry) => entry.record);
 }
 
 export function outcomeAvailableAt(outcome, mode = AS_OF_MODE.LIVE) {
