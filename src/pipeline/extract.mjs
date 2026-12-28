@@ -14,6 +14,7 @@ import {
 } from "../core/product-scope.mjs";
 import {
   authorityReplyCommitmentSegment,
+  hasNarrowAuthorityResetScope,
   isFirstPersonFutureResetReply,
 } from "../core/authority-reply.mjs";
 import { clauseMatchesUnconditionalPattern } from "../core/reset-clause-policy.mjs";
@@ -21,12 +22,14 @@ import {
   assessTopicRelevance,
   TOPIC_RELEVANCE_POLICY_VERSION,
 } from "./topic-relevance.mjs";
+import { isUpcomingCompanionSignal } from "./signal-selection.mjs";
 import {
   createConfiguredSemanticTimingAssessor,
 } from "../semantic-assistance/openai-compatible-chat.mjs";
 import {
   semanticTimingPhaseHasWrapperSupport,
 } from "../semantic-assistance/phase-policy.mjs";
+import { ownResetCompletion } from "../semantic-assistance/reset-review.mjs";
 
 const RESET_TERMS = /\b(reset(?:s|ting|ing|ted|ed)?|refill(?:s|ed|ing)?|refresh(?:ed|ing)?)\b/i;
 const SEMANTIC_RESET_TERMS =
@@ -39,10 +42,12 @@ const EXPLICIT_RESET_COMPLETION_EVENT = new RegExp([
 const PLATFORM_SCOPE_TERMS = /\b(all paid|paid users|paid plans|all plans|all accounts|all users|all codex users|all paid chatgpt subscriptions|everyone(?:'s)?|everybody|across all|codex and chatgpt work|chatgpt work and codex|all (?:our )?(?:chatgpt work and codex|codex and chatgpt work) users)\b/i;
 const GLOBAL_RESET_SCOPE = /(?:\bglobal(?:\s+codex)?\s+reset\b|\breset(?:s|ting|ing|ted|ed)?\b[^.!?\n]{0,48}\bglobally\b)/i;
 const NARROW_SCOPE_TERMS = new RegExp([
+  String.raw`\b(?:for\s+(?:only\s+)?)?(?:plus|pro|team|enterprise|business|edu|free)\s+only\b`,
+  String.raw`\bfor\s+(?:only\s+)?(?:chatgpt\s+)?(?:plus|pro|team|enterprise|business|edu|free)\b`,
   String.raw`\b(?:plus|pro|team|enterprise|business|edu|free)(?:\s*(?:&|and|\/)\s*(?:plus|pro|team|enterprise|business|edu|free))*\s+(?:plans?|tiers?|teams?|subscriptions?|users?|accounts?)\b`,
   String.raw`\b(?:some|selected|specific|affected|eligible|individual|a subset of|less than\s+\d+(?:\.\d+)?%)\s+(?:users?|accounts?|subscriptions?|plans?)\b`,
   String.raw`\b(?:\d+(?:\.\d+)?\s*%|\d+(?:\.\d+)?\s*[km])\s+(?:of\s+)?(?:users?|accounts?|subscriptions?)\b`,
-  String.raw`\b(?:your|this|that)\s+(?:codex\s+)?account\b`,
+  String.raw`\b(?:my|your|one|this|that)\s+(?:codex\s+)?account\b`,
   String.raw`\b(?:users?|accounts?|subscriptions?)\s+in\s+(?:the\s+)?(?:us|usa|uk|eu|europe|canada|australia|india|japan|asia)\b`,
   String.raw`\b(?:us|usa|uk|eu|european|canadian|australian|indian|japanese|asian)\s+(?:users?|accounts?|subscriptions?)\b`,
 ].join("|"), "i");
@@ -456,7 +461,11 @@ function classifyPhase(text, eventType) {
     }
     return "started";
   }
-  if (matchesUnconditionalCompletionClause(text, ENJOY_RESET_COMPLETION_PATTERN)) return "completed";
+  if (
+    matchesUnconditionalCompletionClause(text, ENJOY_RESET_COMPLETION_PATTERN) &&
+    !FUTURE_LANDING_DEADLINE.test(text) &&
+    !/\b(?:tomorrow|tonight|will|going\s+to|land(?:s|ing)?|in\s+(?:the\s+)?next|within\s+(?:the\s+)?next|over\s+(?:the\s+)?next|soon|later)\b/i.test(text)
+  ) return "completed";
   if (
     /\bfeeling\s+like\s+(?:a\s+)?(?:(?:usage|rate|limit)\s+)?reset\b/i.test(text) &&
     /\bsee\s+you\s+in\s+(?:a\s+)?few\s+hours?\b/i.test(text)
@@ -507,16 +516,90 @@ function localDateParts(date, timeZone) {
   return parts;
 }
 
-function localDateTimeToUtc(year, month, day, hour, minute, timeZone) {
+function localDateTimeToUtc(
+  year,
+  month,
+  day,
+  hour,
+  minute,
+  timeZone,
+  { tzHint = "", afterMs = null } = {},
+) {
   const naiveUtcMs = Date.UTC(year, month - 1, day, hour, minute, 0, 0);
   const offsetAt = (ms) => {
     const p = localDateParts(new Date(ms), timeZone);
     return Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second, 0) - ms;
   };
-  let utcMs = naiveUtcMs - offsetAt(naiveUtcMs);
-  // One adjustment pass handles DST spring-forward/fall-back transitions.
-  utcMs = naiveUtcMs - offsetAt(utcMs);
-  return new Date(utcMs);
+  const matchesLocal = (ms) => {
+    const p = localDateParts(new Date(ms), timeZone);
+    return p.year === year &&
+      p.month === month &&
+      p.day === day &&
+      p.hour === hour &&
+      p.minute === minute;
+  };
+  const offsetBefore = offsetAt(naiveUtcMs - 14 * 3_600_000);
+  const offsetMid = offsetAt(naiveUtcMs);
+  const offsetAfter = offsetAt(naiveUtcMs + 14 * 3_600_000);
+  const candidates = [...new Set([
+    naiveUtcMs - offsetBefore,
+    naiveUtcMs - offsetMid,
+    naiveUtcMs - offsetAfter,
+  ])]
+    .filter(matchesLocal)
+    .sort((a, b) => a - b);
+
+  if (candidates.length === 1) {
+    return new Date(candidates[0]);
+  }
+  if (candidates.length === 2) {
+    const hint = String(tzHint ?? "").toLowerCase();
+    if (hint === "pdt") return new Date(candidates[0]);
+    if (hint === "pst") return new Date(candidates[1]);
+    if (afterMs !== null) {
+      const future = candidates.find((ms) => ms > afterMs);
+      return new Date(future ?? candidates[1]);
+    }
+    return new Date(candidates[0]);
+  }
+  // Spring-forward nonexistent local hour: advance using pre-gap offset so it lands after the transition.
+  return new Date(naiveUtcMs - offsetBefore);
+}
+
+function resolveTargetClockUtc({
+  published,
+  hm,
+  tzToken,
+  usePacificAuthorityDefault,
+  hasToday,
+  hasTomorrow,
+}) {
+  const tz = resolveTimingZone(tzToken, usePacificAuthorityDefault);
+  const pubLocal = localDateParts(published, tz);
+  const dayOffset = hasTomorrow ? 1 : 0;
+  let dateParts = addLocalDays(pubLocal.year, pubLocal.month, pubLocal.day, dayOffset);
+  let target = localDateTimeToUtc(
+    dateParts.year,
+    dateParts.month,
+    dateParts.day,
+    hm.hour,
+    hm.minute,
+    tz,
+    { tzHint: tzToken, afterMs: published.getTime() },
+  );
+  if (!hasToday && !hasTomorrow && target.getTime() <= published.getTime()) {
+    dateParts = addLocalDays(pubLocal.year, pubLocal.month, pubLocal.day, 1);
+    target = localDateTimeToUtc(
+      dateParts.year,
+      dateParts.month,
+      dateParts.day,
+      hm.hour,
+      hm.minute,
+      tz,
+      { tzHint: tzToken, afterMs: published.getTime() },
+    );
+  }
+  return target;
 }
 
 function addLocalDays(year, month, day, daysToAdd) {
@@ -562,7 +645,7 @@ function resetTimingText(text) {
   const timingTerms =
     /\b(?:next|within|over|in|later|tomorrow|tonight|evening|morning|monday|tuesday|wednesday|thursday|friday|saturday|sunday|minutes?|hours?|soon|incoming|in a bit|eod|end\s+of\s+(?:the\s+)?day|midnight|by|before|until|around|about|\d{1,2}(?::\d{2})?\s*(?:am|pm)|\d{1,2}:\d{2}\s*(?:pst|pdt|pt|utc|gmt))\b/i;
   const timingActions =
-    /\b(?:land(?:s|ing)?|arriv(?:e|es|ing)|coming|showing|back|return(?:s|ed|ing)?|give us)\b/i;
+    /\b(?:land(?:s|ing)?|arriv(?:e|es|ing)|coming|showing|back|return(?:s|ed|ing)?|give us|another\s+one|second\s+one|one\s+more|again)\b/i;
   const segments = text
     .split(/(?<=[.!?])\s+|\n+/)
     .filter(Boolean);
@@ -584,7 +667,7 @@ function assertedRange(text, publishedAt, phase, {
   if (!publishedAt) return null;
   const published = new Date(publishedAt);
   const timingText = resetTimingText(text);
-  const hasTomorrow = /\btomorrow\b/i.test(timingText);
+  const hasTomorrow = /\btomorrow\b/i.test(timingText) || /\btomorrow\b/i.test(text);
   const hasToday = /\btoday\b/i.test(timingText);
   if (["scheduled", "expected", "started"].includes(phase)) {
     const minutes = timingText.match(/\b(?:in|over|within)?\s*(?:the\s+)?next\s+(\d{1,3})\s+minutes?\b/i);
@@ -648,15 +731,14 @@ function assertedRange(text, publishedAt, phase, {
     if (aroundClock && (aroundClock[2] || aroundClock[3] || aroundClock[4])) {
       const hm = parseClockHourMinute(aroundClock[1], aroundClock[2], aroundClock[3]);
       if (hm) {
-        const tz = resolveTimingZone(aroundClock[4], usePacificAuthorityDefault);
-        const pubLocal = localDateParts(published, tz);
-        const dayOffset = hasTomorrow ? 1 : 0;
-        let dateParts = addLocalDays(pubLocal.year, pubLocal.month, pubLocal.day, dayOffset);
-        let target = localDateTimeToUtc(dateParts.year, dateParts.month, dateParts.day, hm.hour, hm.minute, tz);
-        if (!hasToday && !hasTomorrow && target.getTime() <= published.getTime()) {
-          dateParts = addLocalDays(pubLocal.year, pubLocal.month, pubLocal.day, 1);
-          target = localDateTimeToUtc(dateParts.year, dateParts.month, dateParts.day, hm.hour, hm.minute, tz);
-        }
+        const target = resolveTargetClockUtc({
+          published,
+          hm,
+          tzToken: aroundClock[4],
+          usePacificAuthorityDefault,
+          hasToday,
+          hasTomorrow,
+        });
         const start = new Date(Math.max(published.getTime(), addHours(target, -1).getTime()));
         const end = addHours(target, 5);
         const durationHours = (end.getTime() - start.getTime()) / 3_600_000;
@@ -677,15 +759,14 @@ function assertedRange(text, publishedAt, phase, {
     if (deadlineClock) {
       const hm = parseClockHourMinute(deadlineClock[1], deadlineClock[2], deadlineClock[3]);
       if (hm) {
-        const tz = resolveTimingZone(deadlineClock[4], usePacificAuthorityDefault);
-        const pubLocal = localDateParts(published, tz);
-        const dayOffset = hasTomorrow ? 1 : 0;
-        let dateParts = addLocalDays(pubLocal.year, pubLocal.month, pubLocal.day, dayOffset);
-        let target = localDateTimeToUtc(dateParts.year, dateParts.month, dateParts.day, hm.hour, hm.minute, tz);
-        if (!hasToday && !hasTomorrow && target.getTime() <= published.getTime()) {
-          dateParts = addLocalDays(pubLocal.year, pubLocal.month, pubLocal.day, 1);
-          target = localDateTimeToUtc(dateParts.year, dateParts.month, dateParts.day, hm.hour, hm.minute, tz);
-        }
+        const target = resolveTargetClockUtc({
+          published,
+          hm,
+          tzToken: deadlineClock[4],
+          usePacificAuthorityDefault,
+          hasToday,
+          hasTomorrow,
+        });
         const end = addHours(target, 2);
         const start = hasTomorrow
           ? new Date(Math.max(addHours(published, 2).getTime(), addHours(target, -10).getTime()))
@@ -1169,9 +1250,6 @@ function splitAuthorityClauses(text) {
     .filter(Boolean);
 }
 
-const COMPOUND_COMPLETION_CLAUSE =
-  /\b(?:(?:mostly|fully|all)\s+propagated|all\s+done|done\s+(?:now|and\s+dusted)|(?:it(?:'s|’s|\s+is)|that(?:'s|’s|\s+is))\s+(?:(?:mostly|fully|all)\s+)?(?:done|propagated)|(?:resets?|refills?)\b[^.!?\n]{0,55}\b(?:propagated|completed|finished|done|processed|landed))\b/i;
-
 const UPCOMING_CLAUSE_CUE = new RegExp([
   FUTURE_LANDING_DEADLINE.source,
   String.raw`\b(?:in|within|over)\s+(?:the\s+)?(?:next\s+)?(?:\d{1,3}|a\s+few)\s+(?:minutes?|hours?)\b`,
@@ -1180,6 +1258,12 @@ const UPCOMING_CLAUSE_CUE = new RegExp([
 
 const UPCOMING_VETO_CUE =
   /\b(?:not(?!\s+(?:a\s+)?(?:specific|exact|fixed)\s+time\b)|never|won['’]?t|will\s+not|cancel(?:s|led|ed|ling|ing)?|called\s+off|scratch\s+that|maybe|might|perhaps|possibly|if|wish|hope|consider(?:ing)?|postpone(?:s|d|ing)?)\b/i;
+
+const UPCOMING_CANCEL_OR_DENY_POST =
+  /\b(?:cancelled|canceled|called\s+off|scratch\s+that|never\s+mind|not\s+happening|won['’]?t\s+reset|will\s+not\s+reset|no\s+reset)\b/i;
+
+const NON_RESET_SUBJECT_TERM =
+  /\b(?:new\s+)?(?:model|feature|update|version|release|fix|patch|api|app|cli|desktop|mobile|chat|blog|post|video)\b/i;
 
 function detectAuthorityImplicitCodexUpcoming({ observation, config, text, role }) {
   if (
@@ -1206,8 +1290,10 @@ function detectAuthorityImplicitCodexUpcoming({ observation, config, text, role 
     !RESET_TERMS.test(text) ||
     isBankedResetOnly(text) ||
     hasNarrowScopeQualifier(text) ||
+    hasNarrowAuthorityResetScope(text) ||
     hasExplicitNonCodexProductOnly(text) ||
-    NON_QUOTA_RESET_META.test(text)
+    NON_QUOTA_RESET_META.test(text) ||
+    UPCOMING_CANCEL_OR_DENY_POST.test(text)
   ) {
     return null;
   }
@@ -1216,7 +1302,7 @@ function detectAuthorityImplicitCodexUpcoming({ observation, config, text, role 
     !/[?？]/u.test(clause) &&
     !UPCOMING_CLAUSE_CUE.test(clause) &&
     (
-      COMPOUND_COMPLETION_CLAUSE.test(clause) ||
+      ownResetCompletion(clause, true) ||
       RESET_COMPLETION_CLAUSE_PATTERNS.some((pattern) =>
         clauseMatchesUnconditionalPattern(clause, pattern)
       )
@@ -1229,12 +1315,27 @@ function detectAuthorityImplicitCodexUpcoming({ observation, config, text, role 
     !completionClauses.includes(clause)
   );
   if (upcomingClauses.length === 0) return null;
-  // Require an explicit reset/refill verb or noun in the post and exclude
-  // non-reset future sentences like "Enjoy some mad codexing tomorrow."
   const upcomingText = upcomingClauses.join(" ");
+  if (
+    hasNarrowScopeQualifier(upcomingText) ||
+    hasNarrowAuthorityResetScope(upcomingText) ||
+    hasExplicitNonCodexProductOnly(upcomingText)
+  ) {
+    return null;
+  }
+  // Require an explicit reset/refill verb or noun in the post and exclude
+  // non-reset future sentences like "Enjoy some mad codexing tomorrow." or "New model lands tomorrow."
+  const firstUpcomingIdx = clauses.indexOf(upcomingClauses[0]);
+  const hasPriorResetMention = clauses.slice(0, firstUpcomingIdx).some((c) => RESET_TERMS.test(c));
+  const hasNonResetSubject =
+    NON_RESET_SUBJECT_TERM.test(upcomingText) || RELEASE_TERMS.test(upcomingText);
   const hasResetInUpcoming =
     RESET_TERMS.test(upcomingText) ||
-    /\b(?:another\s+one|lands?|landing|by\s+(?:by\s+)?eod|end\s+of\s+(?:the\s+)?day|midnight)\b/i.test(upcomingText);
+    (
+      hasPriorResetMention &&
+      !hasNonResetSubject &&
+      /\b(?:another\s+one|lands?|landing|by\s+(?:by\s+)?eod|end\s+of\s+(?:the\s+)?day|midnight)\b/i.test(upcomingText)
+    );
   if (!hasResetInUpcoming) return null;
   const eventType = /\brefill/i.test(text) ? "quota_refill" : "quota_reset";
   const phase = classifyPhase(`${eventType === "quota_refill" ? "refill" : "reset"}. ${upcomingText}`, eventType);
@@ -1263,6 +1364,8 @@ function buildUpcomingCompanionSignal({
   evidenceRootOverride,
   upcoming,
 }) {
+  const createdAtIso = new Date(createdAt).toISOString();
+  const availableAtIso = new Date(availableAt).toISOString();
   const baseRoot = evidenceRootOverride ?? evidenceRoot(observation, role);
   const primaryRoot = baseRoot.derivation === "quotes"
     ? primaryStatementEvidenceRoot(observation)
@@ -1282,7 +1385,7 @@ function buildUpcomingCompanionSignal({
       extractor.semantic_policy_hash,
       "upcoming",
     ].join(":"),
-    createdAt,
+    createdAt: createdAtIso,
     producer: producer("rule-claim-extractor", extractor.model_version, {
       taxonomy_version: config.taxonomy_version,
       extractor_model: extractor.model,
@@ -1291,7 +1394,7 @@ function buildUpcomingCompanionSignal({
     }),
     data: {
       observation_refs: observationRefs,
-      available_at: availableAt,
+      available_at: availableAtIso,
       taxonomy_version: config.taxonomy_version,
       claim: {
         event_type: upcoming.eventType,
@@ -1372,11 +1475,6 @@ export function extractSignal(observation, config, {
   }
   const role = sourceRole(observation, config);
   const allowAuthorityCodexAlias = AUTHORITY_UPCOMING_ROLES.has(role);
-  const usePacificAuthorityDefault = isConfiguredAuthorityScopePolicy(
-    observation,
-    config,
-    role,
-  );
   const implicitUpcoming = detectAuthorityImplicitCodexUpcoming({
     observation,
     config,
@@ -2010,10 +2108,10 @@ export async function normalizeNewObservations(store, config, {
     };
     const extracted = extractSignals(observation, config, extractionOptions);
     const deterministic = extracted.find((signal) =>
-      !String(signal.data?.provenance?.root_evidence_id ?? "").endsWith(":upcoming")
+      !isUpcomingCompanionSignal(signal)
     ) ?? null;
     const companions = extracted.filter((signal) =>
-      String(signal.data?.provenance?.root_evidence_id ?? "").endsWith(":upcoming")
+      isUpcomingCompanionSignal(signal)
     );
     let record = deterministic;
     if (semanticAssessor && deterministic) {

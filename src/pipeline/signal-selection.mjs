@@ -38,10 +38,19 @@ export function isUpcomingCompanionSignal(signal) {
 }
 
 function currentSignals(signals) {
+  const maxRevisionByObsId = new Map();
+  for (const signal of signals) {
+    const ref = signal.data.observation_refs[0];
+    if (!ref?.record_id) continue;
+    const prev = maxRevisionByObsId.get(ref.record_id) ?? -Infinity;
+    if (ref.revision > prev) maxRevisionByObsId.set(ref.record_id, ref.revision);
+  }
   const selected = new Map();
   for (const signal of signals) {
-    const observationId = signal.data.observation_refs[0]?.record_id;
+    const ref = signal.data.observation_refs[0];
+    const observationId = ref?.record_id;
     if (!observationId) continue;
+    if (ref.revision < maxRevisionByObsId.get(observationId)) continue;
     const slotKey = `${observationId}:${isUpcomingCompanionSignal(signal) ? "upcoming" : "primary"}`;
     const previous = selected.get(slotKey);
     if (!previous || compareSignalRank(previous, signal) < 0) selected.set(slotKey, signal);

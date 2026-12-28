@@ -51,7 +51,7 @@ const IMMEDIATE_GIFT_COMPLETION = /\band\s+reset\s*[.!]\s*enjoy\b/i;
 const FUTURE_OR_DENIED_CLAUSE =
   /\b(?:if|would|could|might|will|won['’]?t|we['’]ll|i['’]ll|tomorrow|never|not|haven['’]?t|hasn['’]?t|didn['’]?t|can['’]?t|cannot|cancelled|canceled|must|should|almost|nearly|half)\b/i;
 const FUTURE_SCHEDULE_CUE =
-  /\b(?:tomorrow|will|won['’]?t|we['’]ll|i['’]ll|land(?:s|ing)?|by\s+(?:eod|midnight)|within\s+(?:the\s+)?next|later\s+today|tonight|this\s+evening|coming\s+soon|in\s+(?:a\s+few|\d+)\s+(?:minutes?|hours?))\b/i;
+  /\b(?:tomorrow|will|won['’]?t|we['’]ll|i['’]ll|land(?:s|ing)?|by\s+(?:eod|midnight|\d{1,2}(?::\d{2})?\s*(?:am|pm))|before\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)|until\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)|within\s+(?:the\s+)?next|later\s+today|tonight|this\s+evening|coming\s+soon|(?:in|within|give\s+(?:it|us))\s+(?:a\s+few|\d+)\s*(?:mins?|minutes?|hours?))\b/i;
 const CLARIFYING_FUTURE_SCHEDULE_REPLY = new RegExp([
   String.raw`\b(?:lands?|landing|rolls?\s+out|rolling\s+out|drops?|dropping|scheduled|propagat(?:es?|ing)|starts?|starting|begins?|beginning|goes?\s+live|going\s+live)\b`,
   String.raw`\b(?:by\s+(?:eod|midnight)|within\s+(?:the\s+)?next|in\s+(?:a\s+few|\d+)\s+(?:minutes?|hours?)|before\s+\d|around\s+\d)\b`,
@@ -64,7 +64,7 @@ const EXPLICIT_NEGATION_OR_CANCEL = new RegExp([
   String.raw`\bnot\s+(?:propagated|done|processed)\b`,
 ].join("|"), "i");
 const LIMITED =
-  /\bbanked\b|\bvouchers?\b|\b(?:only|just)\s+(?:pro|plus|business|team|enterprise|some|selected)\b|\b(?:my|your|his|her)\s+(?:usage|quota|limits?)\b|\b(?:API|regional|EU.only)\s+(?:usage|quota|limits?|reset)/i;
+  /\bbanked\b|\bvouchers?\b|\b(?:only|just)\s+(?:pro|plus|business|team|enterprise|some|selected)\b|\b(?:plus|pro|team|enterprise|business|edu|free)\s+only\b|\bfor\s+(?:only\s+)?(?:chatgpt\s+)?(?:plus|pro|team|enterprise|business|edu|free)\b|\b(?:my|your|his|her)\s+(?:usage|quota|limits?)\b|\b(?:API|regional|EU.only)\s+(?:usage|quota|limits?|reset)/i;
 const BANKED_OR_VOUCHER = /\bbanked\b|\bvouchers?\b/i;
 const NON_CODEX_PRODUCT_SURFACE = new RegExp([
   String.raw`\bchatgpt\s+(?:work|plus|pro|team|business|enterprise|edu|go|free|web|app|mobile|desktop|search|voice)\b`,
@@ -73,13 +73,15 @@ const NON_CODEX_PRODUCT_SURFACE = new RegExp([
 const NON_COMPLETION_DONE =
   /\b(?:well|nicely|good|great|job\s+well)\s+done\b|\b(?:get|getting|got|help\s+get|to\s+be|be|being|must\s+be|should\s+be|needs?\s+to\s+be|have\s+to\s+be)\s+(?:it\s+)?done\b/i;
 const CONTEXT_COMPLETION_CLAUSE =
-  /(?:^|\b(?:and|but|now)\s+)(?:(?:it(?:'s|’s|\s+is)|that(?:'s|’s|\s+is)|we(?:'re|’re|\s+are))\s+)?(?:(?:mostly|fully|all|just|now)\s+)?(?:done(?:\s+(?:now|and\s+dusted))?|propagated|completed|finished|all\s+set)\s*[.!]?\s*$|\b(?:(?:mostly|fully|all)\s+propagated|all\s+done|done\s+(?:now|and\s+dusted)|it(?:'s|’s|\s+is)\s+(?:(?:mostly|fully|all)\s+)?(?:done|propagated)|should\s+be\s+all\s+set)\b/i;
+  /(?:^|\b(?:and|but|now)\s+)(?:(?:it(?:'s|’s|\s+is)|that(?:'s|’s|\s+is)|we(?:'re|’re|\s+are))\s+)?(?:(?:mostly|fully|all|just|now)\s+)?(?:done(?:\s+(?:now|and\s+dusted))?|propagated|completed|finished|all\s+set)\s*[.!]?\s*$|\b(?:(?:mostly|fully|all)\s+propagated|all\s+done|done\s+(?:now|and\s+dusted)|it(?:'s|’s|\s+is)\s+(?:(?:mostly|fully|all)\s+)?(?:done|propagated))\b/i;
 const COLLOQUIAL_CONTEXT_COMPLETION_CUE = new RegExp([
   String.raw`\b(?:back|returned|restored)\s+to\s+100%(?!\w)`,
   String.raw`\b(?:something|the\s+button|button|it)\s+(?:was|got|has\s+been|just\s+got)\s+(?:pressed|pushed|hit|flipped)\b`,
   String.raw`\btakes?\s+\d+(?:\s*(?:[-\u2010-\u2015]|to)\s*\d+)?\s+minutes?\s+for\s+[^.!?\n]{0,40}\bnotice\b`,
   String.raw`\bgot\s+through\b`,
 ].join("|"), "i");
+const COLLOQUIAL_UNRELATED_SUBJECT =
+  /\b(?:battery|phone|laptop|macbook|charge|charging|health|sleep|energy)\b/i;
 
 export const RESET_REVIEW_PROMPT = [
   "Review one exact authority post (evidence_role=anchor) with its surrounding context to decide whether it confirms a completed platform-wide Codex usage-limit reset.",
@@ -164,29 +166,21 @@ export function ownResetCompletion(value, hasResetContext = false) {
 
   const hasCleanContextCompletion = clauses.some((clause) =>
     clauseMatchesUnconditionalPattern(clause, CONTEXT_COMPLETION_CLAUSE) &&
-    (
-      !FUTURE_OR_DENIED_CLAUSE.test(clause) ||
-      (/\bshould\s+be\s+all\s+set\b/i.test(clause) &&
-        !/\b(?:not|never|won['’]?t|haven['’]?t|hasn['’]?t|didn['’]?t|can['’]?t|cannot|cancelled|canceled|if|tomorrow)\b/i.test(clause))
-    ) &&
+    !FUTURE_OR_DENIED_CLAUSE.test(clause) &&
+    !FUTURE_SCHEDULE_CUE.test(clause) &&
     !NON_COMPLETION_DONE.test(clause) &&
     !hasExplicitNonCodexProductOnly(clause)
   );
-  const hasStandaloneColloquialCompletion = clauses.some((clause) =>
-    !/[?？]/u.test(clause) &&
-    !FUTURE_SCHEDULE_CUE.test(clause) &&
-    !FUTURE_OR_DENIED_CLAUSE.test(clause) &&
-    !hasExplicitNonCodexProductOnly(clause) &&
-    /(?:\b(?:back|returned|restored)\s+to\s+100%(?!\w)|\b(?:something|the\s+button|button|it)\s+(?:was|got|has\s+been|just\s+got)\s+(?:pressed|pushed|hit|flipped)\b|\btakes?\s+\d+(?:\s*(?:[-\u2010-\u2015]|to)\s*\d+)?\s+minutes?\s+for\s+[^.!?\n]{0,40}\bnotice\b)/i.test(clause)
-  );
-  if (hasStandaloneColloquialCompletion) return true;
-  const hasColloquialContextCompletion = hasResetContext && clauses.some((clause) =>
-    !/[?？]/u.test(clause) &&
-    !FUTURE_SCHEDULE_CUE.test(clause) &&
-    !FUTURE_OR_DENIED_CLAUSE.test(clause) &&
-    !hasExplicitNonCodexProductOnly(clause) &&
-    clauseMatchesUnconditionalPattern(clause, COLLOQUIAL_CONTEXT_COMPLETION_CUE)
-  );
+  const hasColloquialContextCompletion =
+    hasResetContext &&
+    !COLLOQUIAL_UNRELATED_SUBJECT.test(raw) &&
+    clauses.some((clause) =>
+      !/[?？]/u.test(clause) &&
+      !FUTURE_SCHEDULE_CUE.test(clause) &&
+      !FUTURE_OR_DENIED_CLAUSE.test(clause) &&
+      !hasExplicitNonCodexProductOnly(clause) &&
+      clauseMatchesUnconditionalPattern(clause, COLLOQUIAL_CONTEXT_COMPLETION_CUE)
+    );
   if (hasColloquialContextCompletion) return true;
   if (!hasCleanContextCompletion) return false;
   if (hasResetContext) return true;

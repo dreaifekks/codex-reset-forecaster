@@ -20,6 +20,7 @@ import {
 import { extractorContract } from "../src/core/extractor-contract.mjs";
 import { AS_OF_MODE, latestSignalsAsOf } from "../src/model/as-of.mjs";
 import { createRecord, producer, recordRef } from "../src/core/records.mjs";
+import { assertCanonicalRecord } from "../src/core/validate-record.mjs";
 import {
   selectCurrentRelevantSignals,
   selectCurrentSignals,
@@ -2116,10 +2117,10 @@ test("authority implicit-Codex upcoming windows parse Pacific PST/PDT deadlines,
     },
     {
       id: "dec26-plus-stuck",
-      publishedAt: "2026-12-26T00:00:00.000Z",
+      publishedAt: "2026-12-27T01:21:00.000Z",
       text: "Plus reset got a bit stuck, but done now. Tomorrow there is another one to celebrate the holidays. Lands by 4pm PST.",
-      start: "2026-12-26T00:00:00.000Z",
-      end: "2026-12-27T02:00:00.000Z",
+      start: "2026-12-27T14:00:00.000Z",
+      end: "2026-12-28T02:00:00.000Z",
     },
   ];
   for (const entry of compoundCases) {
@@ -2135,17 +2136,36 @@ test("authority implicit-Codex upcoming windows parse Pacific PST/PDT deadlines,
     assert.equal(companion.data.claim.scope.population, "platform", entry.id);
     assert.equal(companion.data.claim.asserted_time_range.start, entry.start, entry.id);
     assert.equal(companion.data.claim.asserted_time_range.end, entry.end, entry.id);
+    if (entry.id === "dec26-plus-stuck") {
+      assert.ok(
+        Date.parse(companion.data.claim.asserted_time_range.start) > Date.parse("2026-12-27T02:00:00.000Z"),
+        "tomorrow companion start must remain after today's completion hour",
+      );
+    }
   }
 
   for (const [id, text] of [
     ["decoy-business-banked", "To all the ChatGPT Business teams out there, enjoy a banked reset."],
     ["decoy-monday-standalone", "I'll do another performative reset on Monday."],
+    ["decoy-pro-only-future", "Reset for Pro only tomorrow by 4pm PST."],
+    ["decoy-my-account-future", "Reset for my account tomorrow."],
+    ["decoy-cancelled-post", "Reset landing by 4pm PST. Cancelled."],
+    ["decoy-new-model-lands", "Codex limits have been reset. New model lands tomorrow."],
+    ["decoy-business-second-clause", "Codex limits have been reset. Another reset tomorrow for ChatGPT Business."],
   ]) {
     const obs = observationForConfig(text, id, authorityConfig, {
       publishedAt: "2026-12-10T18:00:00.000Z",
       firstSeenAt: "2026-12-10T18:00:00.000Z",
     });
-    assert.equal(extractSignals(obs, authorityConfig).length, 0, id);
+    const sigs = extractSignals(obs, authorityConfig);
+    assert.equal(
+      sigs.some((s) =>
+        s.data.claim.scope.product === authorityConfig.target.product &&
+        ["scheduled", "expected", "started"].includes(s.data.claim.phase)
+      ),
+      false,
+      id,
+    );
   }
 
   const otherLimitsObs = observationForConfig(
@@ -2160,4 +2180,123 @@ test("authority implicit-Codex upcoming windows parse Pacific PST/PDT deadlines,
   for (const sig of extractSignals(otherLimitsObs, authorityConfig)) {
     assert.notEqual(sig.data.claim.scope.product, authorityConfig.target.product);
   }
+
+  // Future "enjoy another reset" must stay scheduled, never completed.
+  const enjoyFuture = observationForConfig(
+    "Happy GPT-6.3 Astra day. Enjoy another reset tomorrow by 4pm PST.",
+    "enjoy-future-astra",
+    authorityConfig,
+    {
+      publishedAt: "2026-12-25T20:00:00.000Z",
+      firstSeenAt: "2026-12-25T20:00:00.000Z",
+    },
+  );
+  const enjoyFutureSigs = extractSignals(enjoyFuture, authorityConfig);
+  assert.equal(enjoyFutureSigs.length, 1);
+  assert.equal(enjoyFutureSigs[0].data.claim.phase, "scheduled");
+});
+
+test("Pacific DST fall-back and spring-forward transitions resolve unambiguously", () => {
+  const fallBack = observationForConfig(
+    "Reset lands by 1:30am PST.",
+    "dst-fallback-pst",
+    authorityConfig,
+    {
+      publishedAt: "2026-11-01T09:05:00.000Z",
+      firstSeenAt: "2026-11-01T09:05:00.000Z",
+    },
+  );
+  const fallBackSigs = extractSignals(fallBack, authorityConfig);
+  assert.equal(fallBackSigs.length, 1);
+  assert.equal(fallBackSigs[0].data.claim.asserted_time_range.end, "2026-11-01T11:30:00.000Z");
+
+  const springForward = observationForConfig(
+    "Reset lands by 2:30am PT.",
+    "dst-spring-forward-pt",
+    authorityConfig,
+    {
+      publishedAt: "2026-03-08T09:00:00.000Z",
+      firstSeenAt: "2026-03-08T09:00:00.000Z",
+    },
+  );
+  const springForwardSigs = extractSignals(springForward, authorityConfig);
+  assert.equal(springForwardSigs.length, 1);
+  assert.equal(springForwardSigs[0].data.claim.asserted_time_range.end, "2026-03-08T12:30:00.000Z");
+});
+
+test("compound colloquial posts emit :upcoming companions and extractor upgrades serialize ISO dates cleanly", async (t) => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "compound-upgrade-"));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const store = await new SqliteStore(directory).init();
+  t.after(() => store.close());
+
+  for (const [id, text] of [
+    ["colloquial-100", "Back to 100%. Another reset tomorrow by 4pm PST."],
+    ["colloquial-pressed", "Something was pressed. Second reset lands tomorrow by 4pm PST."],
+  ]) {
+    const obs = observationForConfig(text, id, authorityConfig, {
+      publishedAt: "2026-12-25T22:49:48.464Z",
+      firstSeenAt: "2026-12-25T22:50:00.000Z",
+    });
+    const sigs = extractSignals(obs, authorityConfig);
+    assert.ok(sigs.some((s) => s.data.provenance.root_evidence_id.endsWith(":upcoming")), id);
+    assert.ok(sigs.every((s) => s.data.claim.phase !== "completed"), id);
+  }
+
+  const compoundObs = observationForConfig(
+    "Mostly propagated. Second reset landing tomorrow by 4pm PST. Enjoy the holidays.",
+    "compound-upgrade-obs",
+    authorityConfig,
+    {
+      publishedAt: "2026-12-25T22:49:48.464Z",
+      firstSeenAt: "2026-12-25T22:50:00.000Z",
+    },
+  );
+  await store.append(compoundObs);
+  const oldConfig = await loadConfig({
+    overrides: {
+      extractor: {
+        model_version: "0.3.8",
+        prompt_version: "reset-extract/rules-0.3.8",
+        authority_reply_identity_ids: ["person_tibo_sottiaux"],
+      },
+      outcome_definition: authorityConfig.outcome_definition,
+    },
+  });
+  await normalizeNewObservations(store, oldConfig, { now: new Date("2026-12-25T23:00:00.000Z") });
+  const upgraded = await normalizeNewObservations(store, authorityConfig, {
+    now: new Date("2026-12-26T00:00:00.000Z"),
+  });
+  assert.ok(upgraded.records.length >= 1);
+  for (const record of upgraded.records) {
+    assertCanonicalRecord(record);
+    assert.equal(typeof record.data.available_at, "string");
+    assert.equal(typeof record.created_at, "string");
+  }
+
+  // Revision 2 removing the upcoming clause retires obs@1's :upcoming companion.
+  const rev2Obs = {
+    ...compoundObs,
+    revision: 2,
+    supersedes: recordRef(compoundObs),
+    data: {
+      ...compoundObs.data,
+      content: { ...compoundObs.data.content, text: "Codex reset is all propagated. Enjoy the holidays." },
+    },
+  };
+  await store.append(rev2Obs);
+  await normalizeNewObservations(store, authorityConfig, {
+    now: new Date("2026-12-26T01:00:00.000Z"),
+  });
+  const current = selectCurrentSignals(await store.all("normalized_signal"), {
+    includeIneligible: true,
+  });
+  assert.equal(
+    current.some((s) =>
+      s.data.observation_refs[0]?.record_id === compoundObs.record_id &&
+      s.data.provenance.root_evidence_id.endsWith(":upcoming")
+    ),
+    false,
+    "rev2 must retire rev1 :upcoming companion",
+  );
 });
