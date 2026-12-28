@@ -16,13 +16,9 @@ const recordsByIdCache = new WeakMap();
 
 function groupRecordsById(records) {
   const cached = recordsByIdCache.get(records);
-  const length = records.length;
-  const lastElement = length > 0 ? records[length - 1] : undefined;
-  if (cached && cached.length === length && cached.lastElement === lastElement) {
-    return cached.buckets;
-  }
+  if (cached) return cached;
   const buckets = new Map();
-  for (let index = 0; index < length; index += 1) {
+  for (let index = 0; index < records.length; index += 1) {
     const record = records[index];
     let bucket = buckets.get(record.record_id);
     if (!bucket) {
@@ -31,12 +27,31 @@ function groupRecordsById(records) {
     }
     bucket.push({ record, index });
   }
-  recordsByIdCache.set(records, { length, lastElement, buckets });
+  recordsByIdCache.set(records, buckets);
   return buckets;
 }
 
 function latestByAvailability(records, cutoff, availableAt, { requireCreatedAt = false } = {}) {
   const cutoffMs = timestampMillis(cutoff);
+  if (!Object.isFrozen(records)) {
+    const selected = new Map();
+    for (let index = 0; index < records.length; index += 1) {
+      const record = records[index];
+      const available = availableAt(record);
+      if (
+        !available ||
+        timestampMillis(available) > cutoffMs ||
+        (requireCreatedAt && timestampMillis(record.created_at) > cutoffMs)
+      ) {
+        continue;
+      }
+      const existing = selected.get(record.record_id);
+      if (!existing || record.revision > existing.revision) {
+        selected.set(record.record_id, record);
+      }
+    }
+    return [...selected.values()];
+  }
   const buckets = groupRecordsById(records);
   const selected = [];
   for (const bucket of buckets.values()) {

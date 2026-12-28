@@ -149,12 +149,18 @@ const SIGNAL_MEDIA_TYPES = new Set([
   "application/vnd.x-search-summary+text",
 ]);
 
+const RUMOR_OR_HEDGE_COMPLETION_CUE =
+  /\b(?:may|might|could|would|rumors?|rumours?|reportedly|allegedly|apparently|unconfirmed|hearing|hearsay)\b/i;
+
 function matchesUnconditionalCompletionClause(value, pattern) {
   const clauses = String(value ?? "")
     .split(/(?<=[.!?])\s+|\n+/)
     .map((clause) => clause.trim())
     .filter(Boolean);
-  return clauses.some((clause) => clauseMatchesUnconditionalPattern(clause, pattern));
+  return clauses.some((clause) =>
+    !RUMOR_OR_HEDGE_COMPLETION_CUE.test(clause) &&
+    clauseMatchesUnconditionalPattern(clause, pattern)
+  );
 }
 
 function resetScopeSegments(text) {
@@ -467,6 +473,7 @@ function classifyPhase(text, eventType) {
   if (
     splitAuthorityClauses(text).some((clause) =>
       clauseMatchesUnconditionalPattern(clause, ENJOY_RESET_COMPLETION_PATTERN) &&
+      !RUMOR_OR_HEDGE_COMPLETION_CUE.test(clause) &&
       !UPCOMING_CLAUSE_CUE.test(clause) &&
       !FUTURE_LANDING_DEADLINE.test(clause) &&
       !/\b(?:tomorrow|tonight|this\s+evening|next\s+(?:hour|few\s+hours?|couple\s+of\s+hours?|day|week)|will|going\s+to|land(?:s|ing)?|coming|incoming|arriv(?:e|es|ing)|soon|later|in\s+a\s+bit)\b/i.test(clause) &&
@@ -935,6 +942,12 @@ function evidenceRoot(observation, role) {
         ? `x_post:${statusId}`
         : `url:${normalizedUrl}`,
       derivation: "summarizes",
+    };
+  }
+  if (/^\s*RT\b|\bRT\s+@\w+/i.test(observation.data.content?.text ?? "")) {
+    return {
+      ...primaryStatementEvidenceRoot(observation),
+      derivation: "repost",
     };
   }
   return primaryStatementEvidenceRoot(observation);

@@ -27,6 +27,7 @@ import {
 import {
   LEGACY_RESET_REVIEW_POLICY_V2,
   LEGACY_RESET_REVIEW_POLICY_V3,
+  hasDirectAuthorityContradictionReply,
   RESET_REVIEW_POLICY,
   resetReviewEvidenceValid,
 } from "../semantic-assistance/reset-review.mjs";
@@ -313,6 +314,9 @@ export function eligibleConfirmedOutcomeVerifications(outcome, {
     if (signal.data.extraction.reset_review && (!config || !resetReviewEvidenceValid(
       signal.data.extraction.reset_review, observation, [...observationsByExactRef.values()], config,
     ))) return false;
+    if (!signal.data.extraction.reset_review && config && hasDirectAuthorityContradictionReply(
+      observation, [...observationsByExactRef.values()], config,
+    )) return false;
     const exactSignalReference = signal.data.observation_refs.some((reference) =>
       reference.record_id === entry.observation_ref.record_id &&
       reference.revision === entry.observation_ref.revision
@@ -467,9 +471,9 @@ export async function adjudicateOutcomes(store, config, {
           (providerSuppliesPrimaryEvidence(observation.data.ingest_provider, config, evidenceCutoff ?? now) ||
             historicalVerificationRefs.has(exactRefKey(observation))) &&
           observation.data.content.media_type === "text/plain" &&
-          (!signal.data.extraction.reset_review || resetReviewEvidenceValid(
-            signal.data.extraction.reset_review, observation, [...observations.values()], config,
-          ));
+          (signal.data.extraction.reset_review
+            ? resetReviewEvidenceValid(signal.data.extraction.reset_review, observation, [...observations.values()], config)
+            : !hasDirectAuthorityContradictionReply(observation, [...observations.values()], config, new Date(evidenceCutoffMs).toISOString()));
       })
       .map((signal) => {
         const reference = signal.data.observation_refs[0];
@@ -605,9 +609,21 @@ export async function adjudicateOutcomes(store, config, {
     const priorObservationIds = new Set(
       prior.data.verification.map((entry) => entry.observation_ref.record_id),
     );
-    const correction = candidate.data.evidence
-      .map((entry) => signalsById.get(entry.signal_ref.record_id))
-      .filter(Boolean)
+    const priorStatusIds = new Set(
+      prior.data.verification
+        .map((entry) => observations.get(`${entry.observation_ref.record_id}@${entry.observation_ref.revision}`))
+        .filter(Boolean)
+        .map((obs) => String(obs.data.provider_item_id ?? "").match(/\d{10,}/)?.[0] ?? obs.data.provider_item_id)
+        .filter(Boolean),
+    );
+    const candidateSignalSet = new Set(
+      candidate.data.evidence.map((entry) => entry.signal_ref.record_id),
+    );
+    const correctionPool = [
+      ...candidate.data.evidence.map((entry) => signalsById.get(entry.signal_ref.record_id)).filter(Boolean),
+      ...[...signalsById.values()].filter((sig) => !candidateSignalSet.has(sig.record_id)),
+    ];
+    const correction = correctionPool
       .filter((signal) =>
         ["denied", "cancelled"].includes(signal.data.claim.phase) &&
         eventTypeFamily(signal.data.claim.event_type) ===
@@ -616,9 +632,16 @@ export async function adjudicateOutcomes(store, config, {
         confirmationIds.has(signal.data.provenance.source_identity_id) &&
         signal.data.provenance.source_role !== "aggregator" &&
         signal.data.provenance.derivation === "primary_statement" &&
-        signal.data.observation_refs.some((reference) =>
-          priorObservationIds.has(reference.record_id)
-        )
+        signal.data.observation_refs.some((reference) => {
+          if (priorObservationIds.has(reference.record_id)) return true;
+          const obs = observations.get(`${reference.record_id}@${reference.revision}`);
+          return Boolean(
+            obs?.data?.native_relations?.some((rel) =>
+              ["reply", "in_reply_to", "quotes"].includes(rel?.type) &&
+              priorStatusIds.has(String(rel.provider_item_id ?? "").match(/\d{10,}/)?.[0] ?? rel.provider_item_id)
+            ),
+          );
+        })
       )
       .map((signal) => {
         const reference = signal.data.observation_refs[0];

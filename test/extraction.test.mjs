@@ -2550,3 +2550,44 @@ test("review-gate extraction regressions: narrow completed scope, enjoy next hou
   );
   assert.equal(extractSignals(passwordTomorrowObs, authorityConfig).length, 0);
 });
+
+test("Round 2 regressions: plain-text RT reposts, rumors, and modal hedges cannot emit completed primary statements", async () => {
+  const authorityConfig = await loadConfig({
+    configPath: "config/tibo-authority-live.json",
+  });
+  const rtObs = observationForConfig(
+    "RT @other: We have reset Codex usage limits for all users.",
+    "rt-repost-plain",
+    authorityConfig,
+    {
+      publishedAt: "2026-12-26T10:00:00.000Z",
+      firstSeenAt: "2026-12-26T10:00:00.000Z",
+    },
+  );
+  const rtSigs = extractSignals(rtObs, authorityConfig);
+  assert.ok(rtSigs.every((sig) => sig.data.provenance.derivation === "repost"));
+
+  const rumorObs = observationForConfig(
+    "Rumor: the Codex reset is complete.",
+    "rumor-reset-complete",
+    authorityConfig,
+    {
+      publishedAt: "2026-12-26T11:00:00.000Z",
+      firstSeenAt: "2026-12-26T11:00:00.000Z",
+    },
+  );
+  const rumorSigs = extractSignals(rumorObs, authorityConfig);
+  assert.ok(rumorSigs.every((sig) => sig.data.claim.phase !== "completed"));
+
+  const hedgeObs = observationForConfig(
+    "We may have reset Codex usage limits for all users.",
+    "hedge-reset-complete",
+    authorityConfig,
+    {
+      publishedAt: "2026-12-26T12:00:00.000Z",
+      firstSeenAt: "2026-12-26T12:00:00.000Z",
+    },
+  );
+  const hedgeSigs = extractSignals(hedgeObs, authorityConfig);
+  assert.ok(hedgeSigs.every((sig) => sig.data.claim.phase !== "completed"));
+});

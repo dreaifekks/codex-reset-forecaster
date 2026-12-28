@@ -57,7 +57,7 @@ const IMMEDIATE_GIFT_COMPLETION = /\band\s+reset\s*[.!]\s*enjoy\b/i;
 const FUTURE_OR_DENIED_CLAUSE =
   /\b(?:if|would|could|might|may|will|won['’]?t|we['’]ll|i['’]ll|tomorrow|never|not|haven['’]?t|hasn['’]?t|didn['’]?t|can['’]?t|cannot|cancelled|canceled|must|should|almost|nearly|half|rumors?|rumours?|reportedly|allegedly|apparently|unconfirmed|hearing|hearsay)\b/i;
 const FUTURE_SCHEDULE_CUE =
-  /\b(?:tomorrow|will|won['’]?t|we['’]ll|i['’]ll|land(?:s|ing)?|by\s+(?:eod|midnight|\d{1,2}(?::\d{2})?\s*(?:am|pm))|before\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)|until\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)|within\s+(?:the\s+)?next|later\s+today|tonight|this\s+evening|coming\s+soon|(?:in|within|over|give\s+(?:it|us))\s+(?:the\s+)?(?:next\s+)?(?:\d+(?:\s*(?:[-\u2010-\u2015]|to)\s*\d+)?|an?|a\s+few|couple(?:\s+of)?)\s*(?:mins?|minutes?|hrs?|hours?))\b/i;
+  /\b(?:tomorrow|will|won['’]?t|we['’]ll|i['’]ll|schedul(?:e|ed|ing)|plan(?:ned|ning)?|slated|(?:for|until)\s+next\s+(?:week|month|monday|tuesday|wednesday|thursday|friday|saturday|sunday)|next\s+(?:week|month|few\s+days|couple(?:\s+of)?\s+days)|land(?:s|ing)?|by\s+(?:eod|midnight|\d{1,2}(?::\d{2})?\s*(?:am|pm))|before\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)|until\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)|within\s+(?:the\s+)?next|later\s+today|tonight|this\s+evening|coming\s+soon|(?:in|within|over|give\s+(?:it|us))\s+(?:the\s+)?(?:next\s+)?(?:\d+(?:\s*(?:[-\u2010-\u2015]|to)\s*\d+)?|an?|a\s+few|couple(?:\s+of)?)\s*(?:mins?|minutes?|hrs?|hours?))\b/i;
 const CLARIFYING_FUTURE_SCHEDULE_REPLY = new RegExp([
   String.raw`\b(?:lands?|landing|rolls?\s+out|rolling\s+out|drops?|dropping|scheduled|propagat(?:es?|ing)|starts?|starting|begins?|beginning|goes?\s+live|going\s+live)\b`,
   String.raw`\b(?:by\s+(?:eod|midnight)|within\s+(?:the\s+)?next|in\s+(?:a\s+few|\d+)\s+(?:minutes?|hours?)|before\s+\d|around\s+\d)\b`,
@@ -347,6 +347,18 @@ function hasNativeLimitedOrNarrowResetAncestor(anchor, nativeIds, grouped) {
   return false;
 }
 
+function hasNativeNonCodexAncestor(anchor, nativeIds, grouped) {
+  if (CODEX_PRODUCT.test(text(anchor))) return false;
+  const anchorId = statusId(anchor);
+  for (const relId of nativeIds) {
+    if (relId === anchorId) continue;
+    const obs = grouped.get(relId);
+    if (!obs || !exact(obs)) continue;
+    if (hasExplicitNonCodexProductOnly(text(obs))) return true;
+  }
+  return false;
+}
+
 function configuredAuthorityUsernames(config, authorityIds) {
   const usernames = new Set();
   for (const provider of Object.values(config?.providers ?? {})) {
@@ -378,6 +390,10 @@ function hasAnchorResetContext(anchor, nativeIds, grouped, authorityIds, windowH
     (replyRelation && replyTarget && !authorityIds.has(replyTarget.data.author.identity_id)) ||
     nonAuthorityReplyPrefix,
   );
+
+  if (hasNativeNonCodexAncestor(anchor, nativeIds, grouped)) {
+    return { nonAuthorityReply, hasResetContext: false, contextRef: null };
+  }
 
   for (const relId of nativeIds) {
     if (relId === anchorId) continue;
@@ -508,6 +524,40 @@ export function buildResetReviewBundle(anchor, observations, config, cutoff) {
   };
 }
 
+export function hasDirectAuthorityContradictionReply(anchor, observations, config, cutoff = null) {
+  if (!anchor || !config) return false;
+  const anchorId = statusId(anchor);
+  const anchorPublishedMs = Date.parse(anchor?.data?.published_at);
+  if (!anchorId || !Number.isFinite(anchorPublishedMs)) return false;
+  const authorityIds = confirmationIdentityIds(config);
+  const effectiveCutoff = cutoff ?? new Date(8_640_000_000_000_000).toISOString();
+  const grouped = groupObservationsForCutoff(observations, config, effectiveCutoff, { anchor });
+  for (const obs of grouped.values()) {
+    if (statusId(obs) === anchorId || !exact(obs)) continue;
+    if (!authorityIds.has(obs.data.author.identity_id)) continue;
+    const pubMs = Date.parse(obs.data.published_at);
+    if (!Number.isFinite(pubMs) || pubMs < anchorPublishedMs) continue;
+    const directlyTargetsAnchor = (obs.data.native_relations ?? []).some((rel) =>
+      (isReplyRelation(rel) || rel?.type === "quotes") && relationStatusId(rel) === anchorId
+    );
+    if (!directlyTargetsAnchor) continue;
+    const body = text(obs);
+    if (
+      hasExplicitNonCodexProductOnly(body) ||
+      LIMITED.test(body) ||
+      hasNarrowAuthorityResetScope(body)
+    ) {
+      continue;
+    }
+    if (splitClauses(body).some((clause) =>
+      EXPLICIT_NEGATION_OR_CANCEL.test(clause) && !/\bwho\s+says\b/i.test(clause)
+    )) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function hasLaterAuthorityContradiction(anchor, grouped, authorityIds, windowHours) {
   const anchorId = statusId(anchor);
   const anchorPublishedMs = Date.parse(anchor.data.published_at);
@@ -517,9 +567,32 @@ function hasLaterAuthorityContradiction(anchor, grouped, authorityIds, windowHou
     if (!authorityIds.has(obs.data.author.identity_id)) continue;
     const pubMs = Date.parse(obs.data.published_at);
     if (!Number.isFinite(pubMs) || pubMs < anchorPublishedMs) continue;
-    if (pubMs - anchorPublishedMs > windowHours * HOUR) continue;
-    if (splitClauses(text(obs)).some((clause) =>
-      EXPLICIT_NEGATION_OR_CANCEL.test(clause) && !/\bwho\s+says\b/i.test(clause)
+    const body = text(obs);
+    if (
+      hasExplicitNonCodexProductOnly(body) ||
+      LIMITED.test(body) ||
+      hasNarrowAuthorityResetScope(body)
+    ) {
+      continue;
+    }
+    const directlyTargetsAnchor = (obs.data.native_relations ?? []).some((rel) =>
+      (isReplyRelation(rel) || rel?.type === "quotes") && relationStatusId(rel) === anchorId
+    );
+    const withinWindow = pubMs - anchorPublishedMs <= windowHours * HOUR;
+    if (!directlyTargetsAnchor && !withinWindow) continue;
+    const clauses = splitClauses(body);
+    if (directlyTargetsAnchor) {
+      if (clauses.some((clause) =>
+        EXPLICIT_NEGATION_OR_CANCEL.test(clause) && !/\bwho\s+says\b/i.test(clause)
+      )) {
+        return true;
+      }
+      continue;
+    }
+    if (clauses.some((clause) =>
+      RESET.test(clause) &&
+      EXPLICIT_NEGATION_OR_CANCEL.test(clause) &&
+      !/\bwho\s+says\b/i.test(clause)
     )) {
       return true;
     }
@@ -613,12 +686,18 @@ export function resetReviewEvidenceValid(review, anchor, observations, config) {
   const completionQuote = typeof review.completion_quote === "string"
     ? review.completion_quote
     : "";
-  if (completionQuote.trim().length < 3 || !anchorText.includes(completionQuote)) {
+  if (
+    completionQuote.trim().length < 3 ||
+    !anchorText.includes(completionQuote) ||
+    FUTURE_OR_DENIED_CLAUSE.test(completionQuote) ||
+    findResetCompletionQuote(anchorText, true) === null
+  ) {
     return false;
   }
   const nativeIds = collectNativeChain([statusId(anchor)], grouped);
   if (hasFutureScheduleSelfReply(anchor, grouped, authorityIds)) return false;
   if (hasNativeLimitedOrNarrowResetAncestor(anchor, nativeIds, grouped)) return false;
+  if (hasNativeNonCodexAncestor(anchor, nativeIds, grouped)) return false;
   return true;
 }
 
@@ -749,6 +828,9 @@ export function tagAuthorityResetPost(anchor, observations, config, cutoff) {
   if (hasNativeLimitedOrNarrowResetAncestor(anchor, nativeIds, grouped)) {
     return { eligible: false, tag: "disqualified", score: 0, completion_quote: "", context_ref: null, reason: "limited_or_narrow_ancestor" };
   }
+  if (hasNativeNonCodexAncestor(anchor, nativeIds, grouped)) {
+    return { eligible: false, tag: "disqualified", score: 0, completion_quote: "", context_ref: null, reason: "non_codex_ancestor" };
+  }
   if (hasLaterAuthorityContradiction(anchor, grouped, authorityIds, policy.window_hours)) {
     return { eligible: false, tag: "disqualified", score: 0, completion_quote: "", context_ref: null, reason: "later_authority_contradiction" };
   }
@@ -840,6 +922,7 @@ function isObservationEligibleResetReviewAnchor(
   const nativeIds = collectNativeChain([id], contextGrouped);
   if (hasFutureScheduleSelfReply(observation, contextGrouped, authorityIds)) return false;
   if (hasNativeLimitedOrNarrowResetAncestor(observation, nativeIds, contextGrouped)) return false;
+  if (hasNativeNonCodexAncestor(observation, nativeIds, contextGrouped)) return false;
   if (hasLaterAuthorityContradiction(observation, contextGrouped, authorityIds, policy.window_hours)) {
     return false;
   }
@@ -1150,6 +1233,15 @@ export async function reviewResetClaims(store, config, {
         cache.reviews[id] = cleaned;
         cacheDirty = true;
       }
+      continue;
+    }
+    if (
+      !prior?.disqualified_at &&
+      existingCurrentSignal?.data?.extraction?.reset_review?.decision === "pending" &&
+      existingCurrentSignal.data.extraction.reset_review.policy_version === RESET_REVIEW_POLICY &&
+      existingCurrentSignal.data.extraction.reset_review.input_hash === inputHash &&
+      Date.parse(existingCurrentSignal.data.available_at) <= cutoffMs
+    ) {
       continue;
     }
 

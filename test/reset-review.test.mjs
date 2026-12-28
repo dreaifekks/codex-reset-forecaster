@@ -1154,7 +1154,7 @@ test("Round 1 regressions: reposts, rumors/hedges, reply relation, non-Codex anc
   assert.ok(withdrawRun.withdrawn >= 1 || (await store.all("normalized_signal")).some((s) => s.data.extraction?.reset_review?.decision === "pending"));
 });
 
-test("latestSignalsAsOf preserves first-visible-revision encounter order and invalidates on push", () => {
+test("latestSignalsAsOf preserves first-visible-revision encounter order on frozen cached and mutable arrays", () => {
   const sigA2Future = {
     record_id: "sig_A",
     revision: 2,
@@ -1173,17 +1173,109 @@ test("latestSignalsAsOf preserves first-visible-revision encounter order and inv
     created_at: "2026-09-14T09:00:00Z",
     data: { available_at: "2026-09-14T09:00:00Z" },
   };
-  const records = [sigA2Future, sigB1Visible, sigA1Visible];
-  const first = latestSignalsAsOf(records, "2026-09-14T12:00:00Z");
-  assert.deepEqual(first.map((r) => `${r.record_id}@${r.revision}`), ["sig_B@1", "sig_A@1"]);
+  const frozen = Object.freeze([sigA2Future, sigB1Visible, sigA1Visible]);
+  assert.deepEqual(
+    latestSignalsAsOf(frozen, "2026-09-14T12:00:00Z").map((r) => `${r.record_id}@${r.revision}`),
+    ["sig_B@1", "sig_A@1"],
+  );
+  // Cached second read on frozen array matches identically.
+  assert.deepEqual(
+    latestSignalsAsOf(frozen, "2026-09-14T12:00:00Z").map((r) => `${r.record_id}@${r.revision}`),
+    ["sig_B@1", "sig_A@1"],
+  );
 
-  // Mutable push invalidates WeakMap cache
-  records.push({
+  // Mutable array bypasses WeakMap cache: both push and mid-element replacement reflect immediately.
+  const mutable = [sigA2Future, sigB1Visible, sigA1Visible];
+  assert.deepEqual(
+    latestSignalsAsOf(mutable, "2026-09-14T12:00:00Z").map((r) => `${r.record_id}@${r.revision}`),
+    ["sig_B@1", "sig_A@1"],
+  );
+  mutable[1] = {
+    record_id: "sig_C",
+    revision: 1,
+    created_at: "2026-09-14T10:00:00Z",
+    data: { available_at: "2026-09-14T10:00:00Z" },
+  };
+  mutable.push({
     record_id: "sig_A",
     revision: 3,
     created_at: "2026-09-14T11:00:00Z",
     data: { available_at: "2026-09-14T11:00:00Z" },
   });
-  const second = latestSignalsAsOf(records, "2026-09-14T12:00:00Z");
-  assert.deepEqual(second.map((r) => `${r.record_id}@${r.revision}`), ["sig_B@1", "sig_A@3"]);
+  assert.deepEqual(
+    latestSignalsAsOf(mutable, "2026-09-14T12:00:00Z").map((r) => `${r.record_id}@${r.revision}`),
+    ["sig_C@1", "sig_A@3"],
+  );
+});
+
+test("Round 2 regressions: non-Codex ancestor blocks 36h fallback, contradiction scoping, future schedule cue, and pending_context dedup", async (t) => {
+  const { config, store, obs } = await setup(t);
+  const REVIEW_AT = "2026-09-14T18:00:00.000Z";
+
+  // Item 2: non-Codex native ancestor MUST block fallback to an unrelated 36h Codex reset post
+  const earlierCodex = obs("2098920000000000001", "We are preparing a Codex reset soon.", "2026-09-14T12:00:00.000Z");
+  const soraParent = obs("2098920000000000002", "We are resetting Sora usage limits right now.", "2026-09-14T15:00:00.000Z");
+  const doneReplyToSora = obs(
+    "2098920000000000003",
+    "Done!",
+    "2026-09-14T15:10:00.000Z",
+    [{ type: "reply", provider_item_id: "2098920000000000002" }],
+  );
+  assert.equal(
+    tagAuthorityResetPost(doneReplyToSora, [earlierCodex, soraParent, doneReplyToSora], config, REVIEW_AT).eligible,
+    false,
+  );
+
+  // Item 3: unrelated migration/Sora negation within 36h must NOT withdraw an earlier Codex reset confirmation
+  const confirmed = obs("2098920000000000010", "Reset all propagated.", "2026-09-14T14:00:00.000Z");
+  const unrelatedMigration = obs("2098920000000000011", "The migration is not done.", "2026-09-14T15:00:00.000Z");
+  const unrelatedSoraCancel = obs("2098920000000000012", "The Sora reset was cancelled.", "2026-09-14T15:30:00.000Z");
+  assert.equal(
+    tagAuthorityResetPost(confirmed, [confirmed, unrelatedMigration, unrelatedSoraCancel], config, REVIEW_AT).eligible,
+    true,
+  );
+
+  // Item 4: scheduled-for-next-week must NOT match completion
+  assert.equal(findResetCompletionQuote("I scheduled a Codex reset for next week. Done!", false), null);
+  assert.equal(findResetCompletionQuote("Global Codex reset. Done.", false), "Done.");
+
+  // Item 5: unchanged pending_context does NOT append duplicate normalized_signal revisions
+  const orphanReply = obs(
+    "2098920000000000020",
+    "Done!",
+    "2026-09-14T16:00:00.000Z",
+    [{ type: "reply", provider_item_id: "2098929999999999999" }],
+  );
+  await store.append(orphanReply);
+  await reviewResetClaims(store, config, { now: "2026-09-14T16:30:00Z", clock: () => "2026-09-14T16:30:00Z" });
+  const pendingCount1 = (await store.all("normalized_signal", { latestOnly: false })).length;
+  await reviewResetClaims(store, config, { now: "2026-09-14T17:30:00Z", clock: () => "2026-09-14T17:30:00Z" });
+  const pendingCount2 = (await store.all("normalized_signal", { latestOnly: false })).length;
+  assert.equal(pendingCount2, pendingCount1);
+
+  // Direct-extractor confirmation also withdraws when authority posts an explicit cancellation reply
+  const directConfirmed = obs(
+    "2098920000000000030",
+    "We have reset Codex usage limits for all users.",
+    "2026-09-14T16:10:00.000Z",
+  );
+  await store.append(directConfirmed);
+  await processRecords(store, config, { now: new Date("2026-09-14T16:15:00.000Z") });
+  const beforeCancelOutcomes = (await store.all("reset_outcome")).filter(
+    (o) => o.data.status === "confirmed" && o.data.verification.some((v) => v.observation_ref.record_id === directConfirmed.record_id),
+  );
+  assert.equal(beforeCancelOutcomes.length, 1);
+
+  const directCancelReply = obs(
+    "2098920000000000031",
+    "Actually, the Codex reset was cancelled and did not happen.",
+    "2026-09-14T16:20:00.000Z",
+    [{ type: "reply", provider_item_id: "2098920000000000030" }],
+  );
+  await store.append(directCancelReply);
+  await processRecords(store, config, { now: new Date("2026-09-14T16:25:00.000Z") });
+  const afterCancelOutcome = (await store.all("reset_outcome")).find(
+    (o) => o.record_id === beforeCancelOutcomes[0].record_id,
+  );
+  assert.equal(afterCancelOutcome.data.status, "cancelled");
 });

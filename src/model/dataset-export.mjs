@@ -249,6 +249,9 @@ export async function exportTrainingBundle(store, config, {
       { config },
     ),
   ]);
+  Object.freeze(signals);
+  Object.freeze(outcomes);
+  Object.freeze(observations);
 
   const evidenceMode = evaluationEvidenceMode(
     observations,

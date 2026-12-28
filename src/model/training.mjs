@@ -103,6 +103,11 @@ export async function buildTrainingExamples(store, config, {
         store.all("reset_outcome", { latestOnly: false }),
         store.all("raw_observation", { latestOnly: false }),
       ]);
+  if (!preloadedRecords) {
+    Object.freeze(signals);
+    Object.freeze(outcomes);
+    Object.freeze(observations);
+  }
   const evidenceAsOfMode = asOfModeForEvidence(
     observations,
     config.model.outcome_coverage_providers,
