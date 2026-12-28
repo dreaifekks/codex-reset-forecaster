@@ -22,7 +22,7 @@ const SCHEDULED_PHASE_CUES = new RegExp([
   String.raw`\bgoing\s+to\b`,
   String.raw`\b(?:tomorrow|tonight|later|soon|incoming|in\s+a\s+bit)\b`,
   String.raw`\bnext\s+(?:\d{1,3}\s+)?(?:minutes?|hours?|day|week)\b`,
-  String.raw`\b(?:in|within|over)\s+(?:the\s+)?(?:next\s+)?\d{1,3}\s+(?:minutes?|hours?)\b`,
+  String.raw`\b(?:in|within|over)\s+(?:the\s+)?(?:next\s+)?(?:\d{1,3}(?:\s*(?:[-\u2010-\u2015]|to)\s*\d{1,3})?|an?|a\s+few|couple(?:\s+of)?)\s*(?:mins?|minutes?|hrs?|hours?)\b`,
   String.raw`\b(?:by|before|until|around|about|at)\s+(?:by\s+)?(?:\d{1,2}(?::\d{2})?\s*(?:am|pm)|\d{1,2}:\d{2}|eod|end\s+of\s+(?:the\s+)?day|midnight)\b`,
 ].join("|"), "i");
 

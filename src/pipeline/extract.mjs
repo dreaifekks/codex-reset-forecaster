@@ -475,6 +475,7 @@ function classifyPhase(text, eventType) {
   ) return "scheduled";
   if (/\b(land(?:s|ing)?|coming|incoming|arriv(?:e|es|ing)|will|going to|later|tomorrow|this evening|next hour|tonight|soon|in a bit)\b/i.test(text) ||
       /\bgive\s+us\s+\d{1,3}\s+hours?\b/i.test(text) ||
+      /\b(?:in|within|over)\s+(?:the\s+)?(?:next\s+)?(?:\d{1,3}(?:\s*(?:[-\u2010-\u2015]|to)\s*\d{1,3})?|an?|a\s+few|couple(?:\s+of)?)\s*(?:mins?|minutes?|hrs?|hours?)\b/i.test(text) ||
       FUTURE_LANDING_DEADLINE.test(text)) {
     return "scheduled";
   }
