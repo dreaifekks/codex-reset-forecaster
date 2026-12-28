@@ -2300,3 +2300,84 @@ test("compound colloquial posts emit :upcoming companions and extractor upgrades
     "rev2 must retire rev1 :upcoming companion",
   );
 });
+
+test("post-round-2 edge cases: relative enjoy duration, Pro-only, competitor upcoming, completion scope isolation, cancellation, and unrelated tomorrow", () => {
+  // 1. Relative future duration in ENJOY_RESET_COMPLETION_PATTERN must not be completed.
+  for (const [id, text] of [
+    ["enjoy-in-2-hours", "Enjoy another Codex reset in 2 hours."],
+    ["enjoy-within-15-min", "Happy GPT-6.3 Astra day. Enjoy another reset within 15 minutes."],
+  ]) {
+    const obs = observationForConfig(text, id, authorityConfig, {
+      publishedAt: "2026-12-25T20:00:00.000Z",
+      firstSeenAt: "2026-12-25T20:00:00.000Z",
+    });
+    const sigs = extractSignals(obs, authorityConfig);
+    assert.ok(sigs.every((s) => s.data.claim.phase !== "completed"), id);
+  }
+
+  // 2. Hyphenated Pro-only and competitor Claude upcoming rejected.
+  for (const [id, text] of [
+    ["pro-only-hyphen", "Pro-only reset tomorrow by 4pm PST."],
+    ["claude-upcoming", "Codex limits have been reset. Another reset tomorrow for Claude."],
+  ]) {
+    const obs = observationForConfig(text, id, authorityConfig, {
+      publishedAt: "2026-12-25T20:00:00.000Z",
+      firstSeenAt: "2026-12-25T20:00:00.000Z",
+    });
+    const sigs = extractSignals(obs, authorityConfig);
+    assert.equal(
+      sigs.some((s) =>
+        s.data.claim.scope.product === authorityConfig.target.product &&
+        ["scheduled", "expected", "started"].includes(s.data.claim.phase)
+      ),
+      false,
+      id,
+    );
+  }
+
+  // 2b. Per-claim completion scope isolation keeps platform completion despite narrow future clause.
+  const isolatedObs = observationForConfig(
+    "Codex limits have been reset for all paid users. Another reset tomorrow for Pro only.",
+    "completion-scope-isolated",
+    authorityConfig,
+    {
+      publishedAt: "2026-12-25T20:00:00.000Z",
+      firstSeenAt: "2026-12-25T20:00:00.000Z",
+    },
+  );
+  const isolatedSigs = extractSignals(isolatedObs, authorityConfig);
+  assert.equal(isolatedSigs.length, 1);
+  assert.equal(isolatedSigs[0].data.claim.phase, "completed");
+  assert.equal(isolatedSigs[0].data.claim.scope.population, "platform");
+
+  // 3. Cancellation precedence ("Cancel that." / "Scratch that.")
+  for (const [id, text] of [
+    ["cancel-that", "Reset landing by 4pm PST. Cancel that."],
+    ["scratch-that", "Codex reset landing by 4pm PST. Scratch that."],
+  ]) {
+    const obs = observationForConfig(text, id, authorityConfig, {
+      publishedAt: "2026-12-25T18:00:00.000Z",
+      firstSeenAt: "2026-12-25T18:00:00.000Z",
+    });
+    const sigs = extractSignals(obs, authorityConfig);
+    assert.ok(sigs.every((s) => s.data.claim.phase !== "scheduled" && s.data.claim.phase !== "started"), id);
+    if (sigs.length > 0) {
+      assert.equal(sigs[0].data.claim.phase, "cancelled", id);
+      assert.equal(sigs[0].data.claim.stance, "contradicts", id);
+    }
+  }
+
+  // 4. Unrelated "See you tomorrow..." must not shift today's 4pm PST deadline by +24h.
+  const todayWithTomorrowSignoff = observationForConfig(
+    "Codex reset lands today by 4pm PST. See you tomorrow for more product updates!",
+    "today-with-tomorrow-signoff",
+    authorityConfig,
+    {
+      publishedAt: "2026-12-25T18:00:00.000Z",
+      firstSeenAt: "2026-12-25T18:00:00.000Z",
+    },
+  );
+  const signoffSigs = extractSignals(todayWithTomorrowSignoff, authorityConfig);
+  assert.equal(signoffSigs.length, 1);
+  assert.equal(signoffSigs[0].data.claim.asserted_time_range.end, "2026-12-26T02:00:00.000Z");
+});

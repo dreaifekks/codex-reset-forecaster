@@ -51,7 +51,7 @@ const IMMEDIATE_GIFT_COMPLETION = /\band\s+reset\s*[.!]\s*enjoy\b/i;
 const FUTURE_OR_DENIED_CLAUSE =
   /\b(?:if|would|could|might|will|won['’]?t|we['’]ll|i['’]ll|tomorrow|never|not|haven['’]?t|hasn['’]?t|didn['’]?t|can['’]?t|cannot|cancelled|canceled|must|should|almost|nearly|half)\b/i;
 const FUTURE_SCHEDULE_CUE =
-  /\b(?:tomorrow|will|won['’]?t|we['’]ll|i['’]ll|land(?:s|ing)?|by\s+(?:eod|midnight|\d{1,2}(?::\d{2})?\s*(?:am|pm))|before\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)|until\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)|within\s+(?:the\s+)?next|later\s+today|tonight|this\s+evening|coming\s+soon|(?:in|within|give\s+(?:it|us))\s+(?:a\s+few|\d+)\s*(?:mins?|minutes?|hours?))\b/i;
+  /\b(?:tomorrow|will|won['’]?t|we['’]ll|i['’]ll|land(?:s|ing)?|by\s+(?:eod|midnight|\d{1,2}(?::\d{2})?\s*(?:am|pm))|before\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)|until\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)|within\s+(?:the\s+)?next|later\s+today|tonight|this\s+evening|coming\s+soon|(?:in|within|over|give\s+(?:it|us))\s+(?:the\s+)?(?:next\s+)?(?:\d+(?:\s*(?:[-\u2010-\u2015]|to)\s*\d+)?|an?|a\s+few|couple(?:\s+of)?)\s*(?:mins?|minutes?|hrs?|hours?))\b/i;
 const CLARIFYING_FUTURE_SCHEDULE_REPLY = new RegExp([
   String.raw`\b(?:lands?|landing|rolls?\s+out|rolling\s+out|drops?|dropping|scheduled|propagat(?:es?|ing)|starts?|starting|begins?|beginning|goes?\s+live|going\s+live)\b`,
   String.raw`\b(?:by\s+(?:eod|midnight)|within\s+(?:the\s+)?next|in\s+(?:a\s+few|\d+)\s+(?:minutes?|hours?)|before\s+\d|around\s+\d)\b`,
@@ -64,7 +64,7 @@ const EXPLICIT_NEGATION_OR_CANCEL = new RegExp([
   String.raw`\bnot\s+(?:propagated|done|processed)\b`,
 ].join("|"), "i");
 const LIMITED =
-  /\bbanked\b|\bvouchers?\b|\b(?:only|just)\s+(?:pro|plus|business|team|enterprise|some|selected)\b|\b(?:plus|pro|team|enterprise|business|edu|free)\s+only\b|\bfor\s+(?:only\s+)?(?:chatgpt\s+)?(?:plus|pro|team|enterprise|business|edu|free)\b|\b(?:my|your|his|her)\s+(?:usage|quota|limits?)\b|\b(?:API|regional|EU.only)\s+(?:usage|quota|limits?|reset)/i;
+  /\bbanked\b|\bvouchers?\b|\b(?:only|just)\s+(?:pro|plus|business|team|enterprise|some|selected)\b|\b(?:plus|pro|team|enterprise|business|edu|free)(?:[-\s]+only)\b|\bfor\s+(?:only\s+)?(?:chatgpt\s+)?(?:plus|pro|team|enterprise|business|edu|free)\b|\b(?:my|your|his|her)\s+(?:usage|quota|limits?)\b|\b(?:API|regional|EU.only)\s+(?:usage|quota|limits?|reset)/i;
 const BANKED_OR_VOUCHER = /\bbanked\b|\bvouchers?\b/i;
 const NON_CODEX_PRODUCT_SURFACE = new RegExp([
   String.raw`\bchatgpt\s+(?:work|plus|pro|team|business|enterprise|edu|go|free|web|app|mobile|desktop|search|voice)\b`,

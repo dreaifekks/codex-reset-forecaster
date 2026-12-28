@@ -42,7 +42,7 @@ const EXPLICIT_RESET_COMPLETION_EVENT = new RegExp([
 const PLATFORM_SCOPE_TERMS = /\b(all paid|paid users|paid plans|all plans|all accounts|all users|all codex users|all paid chatgpt subscriptions|everyone(?:'s)?|everybody|across all|codex and chatgpt work|chatgpt work and codex|all (?:our )?(?:chatgpt work and codex|codex and chatgpt work) users)\b/i;
 const GLOBAL_RESET_SCOPE = /(?:\bglobal(?:\s+codex)?\s+reset\b|\breset(?:s|ting|ing|ted|ed)?\b[^.!?\n]{0,48}\bglobally\b)/i;
 const NARROW_SCOPE_TERMS = new RegExp([
-  String.raw`\b(?:for\s+(?:only\s+)?)?(?:plus|pro|team|enterprise|business|edu|free)\s+only\b`,
+  String.raw`\b(?:for\s+(?:only\s+)?)?(?:plus|pro|team|enterprise|business|edu|free)(?:[-\s]+only)\b`,
   String.raw`\bfor\s+(?:only\s+)?(?:chatgpt\s+)?(?:plus|pro|team|enterprise|business|edu|free)\b`,
   String.raw`\b(?:plus|pro|team|enterprise|business|edu|free)(?:\s*(?:&|and|\/)\s*(?:plus|pro|team|enterprise|business|edu|free))*\s+(?:plans?|tiers?|teams?|subscriptions?|users?|accounts?)\b`,
   String.raw`\b(?:some|selected|specific|affected|eligible|individual|a subset of|less than\s+\d+(?:\.\d+)?%)\s+(?:users?|accounts?|subscriptions?|plans?)\b`,
@@ -437,7 +437,7 @@ function classifyPhase(text, eventType) {
   if (/\b(denied|not happening|won't reset|will not reset|no (?:codex )?reset)\b/i.test(text) ||
       /\bbut\s+no\b/i.test(text) ||
       /\b(?:is|was|should|would)?\s*not\b(?!\s+only\b)[^.!?\n]{0,64}\b(?:a\s+)?(?:new\s+)?(?:global\s+|codex\s+)?reset\b/i.test(text)) return "denied";
-  if (/\b(cancelled|canceled|called off)\b/i.test(text)) return "cancelled";
+  if (/\b(?:cancel(?:s|led|ed|ling|ing)?(?:\s+(?:that|it|this))?|called\s+off|scratch\s+that|never\s+mind)\b/i.test(text)) return "cancelled";
   if (isBankedResetOnly(text)) {
     return /\b(?:apply|use|redeem)\b[^.!?\n]{0,64}\b(?:later|schedule|when|whenever)\b/i.test(text) ||
       /\b(?:later|schedule|own\s+leisure|own\s+time)\b/i.test(text)
@@ -462,9 +462,12 @@ function classifyPhase(text, eventType) {
     return "started";
   }
   if (
-    matchesUnconditionalCompletionClause(text, ENJOY_RESET_COMPLETION_PATTERN) &&
-    !FUTURE_LANDING_DEADLINE.test(text) &&
-    !/\b(?:tomorrow|tonight|will|going\s+to|land(?:s|ing)?|in\s+(?:the\s+)?next|within\s+(?:the\s+)?next|over\s+(?:the\s+)?next|soon|later)\b/i.test(text)
+    splitAuthorityClauses(text).some((clause) =>
+      clauseMatchesUnconditionalPattern(clause, ENJOY_RESET_COMPLETION_PATTERN) &&
+      !FUTURE_LANDING_DEADLINE.test(clause) &&
+      !/\b(?:tomorrow|tonight|will|going\s+to|land(?:s|ing)?|soon|later)\b/i.test(clause) &&
+      !/\b(?:in|within|over)\s+(?:the\s+)?(?:next\s+)?(?:\d{1,3}(?:\s*(?:[-\u2010-\u2015]|to)\s*\d{1,3})?|an?|a\s+few|couple(?:\s+of)?)\s*(?:mins?|minutes?|hrs?|hours?)\b/i.test(clause)
+    )
   ) return "completed";
   if (
     /\bfeeling\s+like\s+(?:a\s+)?(?:(?:usage|rate|limit)\s+)?reset\b/i.test(text) &&
@@ -667,7 +670,7 @@ function assertedRange(text, publishedAt, phase, {
   if (!publishedAt) return null;
   const published = new Date(publishedAt);
   const timingText = resetTimingText(text);
-  const hasTomorrow = /\btomorrow\b/i.test(timingText) || /\btomorrow\b/i.test(text);
+  const hasTomorrow = /\btomorrow\b/i.test(timingText);
   const hasToday = /\btoday\b/i.test(timingText);
   if (["scheduled", "expected", "started"].includes(phase)) {
     const minutes = timingText.match(/\b(?:in|over|within)?\s*(?:the\s+)?next\s+(\d{1,3})\s+minutes?\b/i);
@@ -1260,7 +1263,7 @@ const UPCOMING_VETO_CUE =
   /\b(?:not(?!\s+(?:a\s+)?(?:specific|exact|fixed)\s+time\b)|never|won['’]?t|will\s+not|cancel(?:s|led|ed|ling|ing)?|called\s+off|scratch\s+that|maybe|might|perhaps|possibly|if|wish|hope|consider(?:ing)?|postpone(?:s|d|ing)?)\b/i;
 
 const UPCOMING_CANCEL_OR_DENY_POST =
-  /\b(?:cancelled|canceled|called\s+off|scratch\s+that|never\s+mind|not\s+happening|won['’]?t\s+reset|will\s+not\s+reset|no\s+reset)\b/i;
+  /\b(?:cancel(?:s|led|ed|ling|ing)?(?:\s+(?:that|it|this))?|called\s+off|scratch\s+that|never\s+mind|not\s+happening|won['’]?t\s+reset|will\s+not\s+reset|no\s+reset)\b/i;
 
 const NON_RESET_SUBJECT_TERM =
   /\b(?:new\s+)?(?:model|feature|update|version|release|fix|patch|api|app|cli|desktop|mobile|chat|blog|post|video)\b/i;
@@ -1319,7 +1322,8 @@ function detectAuthorityImplicitCodexUpcoming({ observation, config, text, role 
   if (
     hasNarrowScopeQualifier(upcomingText) ||
     hasNarrowAuthorityResetScope(upcomingText) ||
-    hasExplicitNonCodexProductOnly(upcomingText)
+    hasExplicitNonCodexProductOnly(upcomingText) ||
+    COMPETITOR_TERMS.test(upcomingText)
   ) {
     return null;
   }
@@ -1589,7 +1593,21 @@ export function extractSignal(observation, config, {
   ) {
     root = primaryStatementEvidenceRoot(observation);
   }
-  const narrowScope = hasNarrowScopeQualifier(claimText);
+  const completedScopeText = phase === "completed"
+    ? splitAuthorityClauses(claimText)
+        .filter((clause) =>
+          RESET_TERMS.test(clause) &&
+          !UPCOMING_CLAUSE_CUE.test(clause) &&
+          (
+            ownResetCompletion(clause, true) ||
+            RESET_COMPLETION_CLAUSE_PATTERNS.some((pattern) =>
+              clauseMatchesUnconditionalPattern(clause, pattern)
+            )
+          )
+        )
+        .join(" ") || claimText
+    : claimText;
+  const narrowScope = hasNarrowScopeQualifier(completedScopeText);
   const bankedResetOnly = isBankedResetOnly(claimText);
   const impactPlatformWide = Boolean(
     impact && (

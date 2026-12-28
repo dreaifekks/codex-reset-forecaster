@@ -48,7 +48,7 @@ const NON_COMMITMENT_QUALIFIER = new RegExp([
 
 const NARROW_RESET_SCOPE = new RegExp([
   String.raw`\b(?:my|your|one|this|that|his|her|their|one\s+user['’]s|a\s+user['’]s|an?\s+individual['’]s)\s+(?:codex\s+)?(?:account|quota|usage|limits?|allowance)\b`,
-  String.raw`\b(?:for\s+(?:only\s+)?)?(?:plus|pro|team|enterprise|business|edu|free)\s+only\b`,
+  String.raw`\b(?:for\s+(?:only\s+)?)?(?:plus|pro|team|enterprise|business|edu|free)(?:[-\s]+only)\b`,
   String.raw`\bfor\s+(?:only\s+)?(?:chatgpt\s+)?(?:plus|pro|team|enterprise|business|edu|free)\b`,
   String.raw`\b(?:plus|pro|team|enterprise|business|edu|free)(?:\s*(?:&|and|\/)\s*(?:plus|pro|team|enterprise|business|edu|free))*\s+(?:plans?|tiers?|teams?|subscriptions?|users?|accounts?|quota|usage|limits?|allowance)\b`,
   String.raw`\b(?:users?|accounts?|subscriptions?)\s+(?:on|under|using)\s+(?:the\s+)?(?:plus|pro|team|enterprise|business|edu|free)(?:\s+(?:plan|tier|subscription))?\b`,

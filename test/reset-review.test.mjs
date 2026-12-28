@@ -1072,6 +1072,26 @@ test("ownResetCompletion recognizes colloquial post-Dec-3 authority completions 
       withoutContext: false,
       withContext: false,
     },
+    {
+      text: "Back to 100% in the next 2 hours.",
+      withoutContext: false,
+      withContext: false,
+    },
+    {
+      text: "Back to 100% in 10-15 minutes.",
+      withoutContext: false,
+      withContext: false,
+    },
+    {
+      text: "Back to 100% in an hour.",
+      withoutContext: false,
+      withContext: false,
+    },
+    {
+      text: "Pro-only reset landed.",
+      withoutContext: false,
+      withContext: false,
+    },
   ];
   for (const entry of cases) {
     assert.equal(ownResetCompletion(entry.text, false), entry.withoutContext, `${entry.text} (no context)`);
