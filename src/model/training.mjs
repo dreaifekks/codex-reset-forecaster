@@ -85,16 +85,23 @@ export async function buildTrainingExamples(store, config, {
   asOfMode = null,
   coverageAsOfMode = null,
   minimumEventCount = 0,
+  preloadedRecords = null,
 } = {}) {
   const cutoff = new Date(trainingCutoff);
   if (Number.isNaN(cutoff.getTime())) {
     throw new TypeError("Invalid training cutoff");
   }
-  const [signals, outcomes, observations] = await Promise.all([
-    store.all("normalized_signal", { latestOnly: false }),
-    store.all("reset_outcome", { latestOnly: false }),
-    store.all("raw_observation", { latestOnly: false }),
-  ]);
+  const [signals, outcomes, observations] = preloadedRecords
+    ? [
+        preloadedRecords.signals,
+        preloadedRecords.outcomes,
+        preloadedRecords.observations,
+      ]
+    : await Promise.all([
+        store.all("normalized_signal", { latestOnly: false }),
+        store.all("reset_outcome", { latestOnly: false }),
+        store.all("raw_observation", { latestOnly: false }),
+      ]);
   const evidenceAsOfMode = asOfModeForEvidence(
     observations,
     config.model.outcome_coverage_providers,

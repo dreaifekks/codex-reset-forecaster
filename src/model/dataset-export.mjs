@@ -36,6 +36,7 @@ import {
 import {
   DEFAULT_AUTHORITY_TIMING_WITHIN_WINDOW_BASELINE_POWER,
   latestRecurrenceAnchorAsOf,
+  prepareVisibleAuthorityEvidence,
   selectAuthorityTimingSignalAsOf,
 } from "./authority-timing.mjs";
 import {
@@ -262,12 +263,14 @@ export async function exportTrainingBundle(store, config, {
       ? COVERAGE_AS_OF_MODE.ARCHIVE_REPLAY
       : COVERAGE_AS_OF_MODE.LIVE;
 
+  const preloadedRecords = { signals, outcomes, observations };
   const fullTrain = await buildTrainingExamples(store, config, {
     trainingCutoff,
     coverageAssertionRecords: assertions,
     asOfMode,
     coverageAsOfMode,
     minimumEventCount: 0,
+    preloadedRecords,
   });
 
   const negativeExamples = [];
@@ -341,6 +344,49 @@ export async function exportTrainingBundle(store, config, {
     config.model.authority_timing?.within_window_baseline_power ??
     DEFAULT_AUTHORITY_TIMING_WITHIN_WINDOW_BASELINE_POWER;
 
+  const transitionSet = new Set();
+  const addTs = (value) => {
+    const ms = Date.parse(value);
+    if (Number.isFinite(ms)) transitionSet.add(ms);
+  };
+  for (const r of signals) {
+    addTs(r.created_at);
+    addTs(r.data?.available_at);
+    addTs(r.data?.claim?.asserted_time_range?.start);
+    addTs(r.data?.claim?.asserted_time_range?.end);
+    addTs(r.data?.provenance?.source_published_at);
+    addTs(r.data?.provenance?.first_seen_at);
+    addTs(r.data?.extraction?.reset_review?.completed_at);
+    addTs(r.data?.extraction?.reset_review?.knowledge_cutoff);
+  }
+  for (const r of outcomes) {
+    addTs(r.created_at);
+    addTs(r.data?.available_at);
+    addTs(r.data?.known_at);
+    addTs(r.data?.replay_available_at);
+    addTs(r.data?.occurred_time_range?.start);
+    addTs(r.data?.occurred_time_range?.end);
+    addTs(outcomeAvailableAt(r, asOfMode));
+  }
+  for (const r of observations) {
+    addTs(r.created_at);
+    addTs(r.data?.fetched_at);
+    addTs(r.data?.published_at);
+    addTs(r.data?.first_seen_at);
+    addTs(r.data?.availability_attestation?.available_at);
+  }
+  for (const a of assertions) {
+    addTs(a.asserted_at);
+    addTs(a.created_at);
+    addTs(a.start);
+    addTs(a.end);
+    addTs(a.data?.asserted_at);
+    addTs(a.data?.available_at);
+  }
+  const transitions = [...transitionSet].sort((left, right) => left - right);
+  const needRefractoryAnchor = Boolean(config.model.post_outcome_refractory?.enabled);
+  const needAuthoritySignal = config.model.authority_timing?.enabled === true;
+
   if (coverage.length > 0) {
     const coverageStart = new Date(
       Math.min(...coverage.map((interval) => Date.parse(interval.start))),
@@ -393,6 +439,7 @@ export async function exportTrainingBundle(store, config, {
           asOfMode,
           coverageAsOfMode,
           minimumEventCount: config.model.minimum_outcomes,
+          preloadedRecords,
         });
       } catch (error) {
         if (burnInReached) {
@@ -435,6 +482,9 @@ export async function exportTrainingBundle(store, config, {
 
       const anchors = [];
       let scorable4hCount = 0;
+      let transitionIdx = 0;
+      let cachedAnchorState = null;
+      let prevExclusionKey = null;
       for (const anchor of foldCoverage.coveredAnchors) {
         const windowEnd4h = addHours(anchor, 4);
         const label4h = causalWindowLabel(
@@ -472,25 +522,47 @@ export async function exportTrainingBundle(store, config, {
           anchor,
           asOfMode,
         );
-        const context = prepareAsOfFeatureContext({
-          config,
-          knowledgeCutoff: anchor,
-          signals,
-          outcomes,
-          observations,
-          coverageIntervals: coverage,
-          coverageAssertionRecords: assertions,
-          confirmationIdentityIds: confirmationIds,
-          expectedExtractor: extractor,
-          targetScope: config.target,
-          authorityTimingPolicy: config.model.authority_timing,
-          evidenceCarryoverPolicy: config.model.evidence_carryover,
-          outcomeCoverageProviders: outcomeCoverageProvidersSet,
-          excludedSourceRecordIds: exclusions.recordIds,
-          excludedIndependenceGroupIds: exclusions.independenceGroupIds,
-          asOfMode,
-          coverageAsOfMode,
-        });
+        const anchorMs = anchor.getTime();
+        const exclusionKey = `${[...exclusions.recordIds].sort().join(",")}|${[...exclusions.independenceGroupIds].sort().join(",")}`;
+        let dirty = cachedAnchorState === null || exclusionKey !== prevExclusionKey;
+        while (transitionIdx < transitions.length && transitions[transitionIdx] <= anchorMs) {
+          dirty = true;
+          transitionIdx += 1;
+        }
+        if (dirty) {
+          const context = prepareAsOfFeatureContext({
+            config,
+            knowledgeCutoff: anchor,
+            signals,
+            outcomes,
+            observations,
+            coverageIntervals: coverage,
+            coverageAssertionRecords: assertions,
+            confirmationIdentityIds: confirmationIds,
+            expectedExtractor: extractor,
+            targetScope: config.target,
+            authorityTimingPolicy: config.model.authority_timing,
+            evidenceCarryoverPolicy: config.model.evidence_carryover,
+            outcomeCoverageProviders: outcomeCoverageProvidersSet,
+            excludedSourceRecordIds: exclusions.recordIds,
+            excludedIndependenceGroupIds: exclusions.independenceGroupIds,
+            asOfMode,
+            coverageAsOfMode,
+          });
+          const visible = (needRefractoryAnchor || needAuthoritySignal)
+            ? prepareVisibleAuthorityEvidence({
+                signals,
+                observations,
+                outcomes,
+                config,
+                knowledgeCutoff: anchor,
+                asOfMode,
+              })
+            : null;
+          cachedAnchorState = { context, visible };
+          prevExclusionKey = exclusionKey;
+        }
+        const { context, visible } = cachedAnchorState;
 
         // Build slot feature row indices for up to maxCalibrationHorizon (168h)
         // when any horizon > 4 is labeled, or 4 slots otherwise.
@@ -506,7 +578,7 @@ export async function exportTrainingBundle(store, config, {
           );
         }
 
-        const recurrenceAnchor = config.model.post_outcome_refractory?.enabled
+        const recurrenceAnchor = needRefractoryAnchor
           ? latestRecurrenceAnchorAsOf({
               signals,
               observations,
@@ -516,6 +588,7 @@ export async function exportTrainingBundle(store, config, {
               asOfMode,
               excludedSourceRecordIds: exclusions.recordIds,
               excludedIndependenceGroupIds: exclusions.independenceGroupIds,
+              visible,
             })
           : null;
         const recurrenceAnchorEndMs = recurrenceAnchor
@@ -529,17 +602,20 @@ export async function exportTrainingBundle(store, config, {
           recurrenceAnchorEndMs,
         });
 
-        const authoritySignal = selectAuthorityTimingSignalAsOf({
-          signals,
-          observations,
-          outcomes,
-          config,
-          knowledgeCutoff: anchor,
-          horizonStart: anchor,
-          asOfMode,
-          excludedSourceRecordIds: exclusions.recordIds,
-          excludedIndependenceGroupIds: exclusions.independenceGroupIds,
-        });
+        const authoritySignal = needAuthoritySignal
+          ? selectAuthorityTimingSignalAsOf({
+              signals,
+              observations,
+              outcomes,
+              config,
+              knowledgeCutoff: anchor,
+              horizonStart: anchor,
+              asOfMode,
+              excludedSourceRecordIds: exclusions.recordIds,
+              excludedIndependenceGroupIds: exclusions.independenceGroupIds,
+              visible,
+            })
+          : null;
         let authorityTiming = null;
         if (authoritySignal) {
           const offsets = authorityAllocationOffsets(authoritySignal, anchor);
@@ -677,6 +753,7 @@ export async function exportTrainingBundle(store, config, {
         end: foldRecord.end,
         status: "accepted",
       });
+      await new Promise((resolve) => setImmediate(resolve));
       origin = addHours(origin, 168);
     }
   }

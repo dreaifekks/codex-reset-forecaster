@@ -107,6 +107,24 @@ function visibleEvidence({
   };
 }
 
+export function prepareVisibleAuthorityEvidence({
+  signals = [],
+  observations = [],
+  outcomes = [],
+  config,
+  knowledgeCutoff,
+  asOfMode = AS_OF_MODE.LIVE,
+}) {
+  return visibleEvidence({
+    signals,
+    observations,
+    outcomes,
+    config,
+    knowledgeCutoff,
+    asOfMode,
+  });
+}
+
 export function latestRecurrenceAnchorAsOf({
   signals = [],
   observations = [],
@@ -116,8 +134,9 @@ export function latestRecurrenceAnchorAsOf({
   asOfMode = AS_OF_MODE.LIVE,
   excludedSourceRecordIds = new Set(),
   excludedIndependenceGroupIds = new Set(),
+  visible = null,
 }) {
-  const visible = visibleEvidence({
+  const resolvedVisible = visible ?? visibleEvidence({
     signals,
     observations,
     outcomes,
@@ -125,7 +144,7 @@ export function latestRecurrenceAnchorAsOf({
     knowledgeCutoff,
     asOfMode,
   });
-  const outcome = visible.outcomes.filter((candidate) =>
+  const outcome = resolvedVisible.outcomes.filter((candidate) =>
     !outcomeIsExcluded(
       candidate,
       excludedSourceRecordIds,
@@ -217,9 +236,10 @@ export function selectAuthorityTimingSignalAsOf({
   asOfMode = AS_OF_MODE.LIVE,
   excludedSourceRecordIds = new Set(),
   excludedIndependenceGroupIds = new Set(),
+  visible = null,
 }) {
   if (config.model.authority_timing?.enabled !== true) return null;
-  const visible = visibleEvidence({
+  const resolvedVisible = visible ?? visibleEvidence({
     signals,
     observations,
     outcomes,
@@ -228,7 +248,7 @@ export function selectAuthorityTimingSignalAsOf({
     asOfMode,
   });
   return authorityTimingCandidates({
-    visible,
+    visible: resolvedVisible,
     config,
     horizonStart,
     excludedSourceRecordIds,
