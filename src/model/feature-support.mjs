@@ -87,21 +87,43 @@ export function assessFeatureSupport(
   const negativeExamples = examples.filter(
     (example) => example.type === "negative",
   );
+  const partnerIndex = new Map();
+  const byHarmonic = new Map();
+  for (let i = 0; i < featureNames.length; i += 1) {
+    const match = /^(.+)_(sin|cos)_(\d+)$/.exec(featureNames[i]);
+    if (!match) continue;
+    const key = `${match[1]}_${match[3]}`;
+    const pair = byHarmonic.get(key) ?? {};
+    pair[match[2]] = i;
+    byHarmonic.set(key, pair);
+  }
+  for (const pair of byHarmonic.values()) {
+    if (pair.sin !== undefined && pair.cos !== undefined) {
+      partnerIndex.set(pair.sin, pair.cos);
+      partnerIndex.set(pair.cos, pair.sin);
+    }
+  }
+  const supportMagnitude = (row, featureIndex) => {
+    const partner = partnerIndex.get(featureIndex);
+    return partner === undefined
+      ? Math.abs(row[featureIndex])
+      : Math.hypot(row[featureIndex], row[partner]);
+  };
   const features = featureNames.map((featureName, featureIndex) => {
     const positiveNonzeroEventCount = positiveExamples.filter((example) =>
       exposedRows(example).some(({ row }) =>
-        Math.abs(row[featureIndex]) > policy.nonzero_epsilon
+        supportMagnitude(row, featureIndex) > policy.nonzero_epsilon
       )
     ).length;
     const positiveNonzeroRowCount = positiveExamples.reduce(
       (count, example) =>
         count + exposedRows(example).filter(({ row }) =>
-          Math.abs(row[featureIndex]) > policy.nonzero_epsilon
+          supportMagnitude(row, featureIndex) > policy.nonzero_epsilon
         ).length,
       0,
     );
     const negativeNonzeroHourCount = negativeExamples.filter((example) =>
-      Math.abs(example.row[featureIndex]) > policy.nonzero_epsilon
+      supportMagnitude(example.row, featureIndex) > policy.nonzero_epsilon
     ).length;
     const totalWeight = rows.reduce((sum, entry) => sum + entry.weight, 0);
     const mean = totalWeight === 0

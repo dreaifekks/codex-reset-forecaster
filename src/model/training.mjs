@@ -1,7 +1,12 @@
 import { pendingResetReviewRanges } from "../semantic-assistance/reset-review.mjs";
 import { addHours, floorHour, toUtcIso } from "../core/time.mjs";
 import { normalizeCoverageIntervals } from "../pipeline/coverage.mjs";
-import { featureVectorAt, featuresToArray } from "./features.mjs";
+import {
+  featureVectorAt,
+  featureVectorForPreparedTarget,
+  featuresToArray,
+  prepareAsOfFeatureContext,
+} from "./features.mjs";
 import { confirmationIdentityIds } from "../core/sources.mjs";
 import { extractorContract } from "../core/extractor-contract.mjs";
 import {
@@ -198,25 +203,77 @@ export async function buildTrainingExamples(store, config, {
   if (eventSlots.length < minimumEventCount) {
     return { eventCount: eventSlots.length };
   }
+  const transitionSet = new Set();
+  const addTs = (value) => {
+    const ms = Date.parse(value);
+    if (Number.isFinite(ms)) transitionSet.add(ms);
+  };
+  for (const r of signals) {
+    addTs(r.created_at);
+    addTs(r.data?.available_at);
+    addTs(r.data?.claim?.asserted_time_range?.start);
+    addTs(r.data?.claim?.asserted_time_range?.end);
+    addTs(r.data?.provenance?.source_published_at);
+    addTs(r.data?.provenance?.first_seen_at);
+    addTs(r.data?.extraction?.reset_review?.completed_at);
+    addTs(r.data?.extraction?.reset_review?.knowledge_cutoff);
+  }
+  for (const r of outcomes) {
+    addTs(r.created_at);
+    addTs(r.data?.available_at);
+    addTs(r.data?.known_at);
+    addTs(r.data?.replay_available_at);
+    addTs(r.data?.occurred_time_range?.start);
+    addTs(r.data?.occurred_time_range?.end);
+  }
+  for (const r of observations) {
+    addTs(r.created_at);
+    addTs(r.data?.fetched_at);
+    addTs(r.data?.published_at);
+    addTs(r.data?.first_seen_at);
+    addTs(r.data?.availability_attestation?.available_at);
+  }
+  if (featureCoverageAssertions) {
+    for (const r of featureCoverageAssertions) {
+      addTs(r.asserted_at);
+      addTs(r.created_at);
+      addTs(r.start);
+      addTs(r.end);
+      addTs(r.data?.asserted_at);
+      addTs(r.data?.available_at);
+    }
+  }
+  const transitions = [...transitionSet].sort((a, b) => a - b);
+  let transitionIdx = 0;
+  let cachedContext = null;
+  const outcomeCoverageSet = new Set(config.model.outcome_coverage_providers);
   const baseRows = uniqueSlots.map((slot) => {
-    const vector = featureVectorAt({
-      config,
-      targetTime: slot.start,
-      knowledgeCutoff: slot.start,
-      signals,
-      outcomes,
-      observations,
-      coverageIntervals: coverage,
-      coverageAssertionRecords: featureCoverageAssertions,
-      confirmationIdentityIds: confirmationIds,
-      expectedExtractor: extractor,
-      targetScope: config.target,
-      authorityTimingPolicy: config.model.authority_timing,
-      evidenceCarryoverPolicy: config.model.evidence_carryover,
-      outcomeCoverageProviders: new Set(config.model.outcome_coverage_providers),
-      asOfMode: resolvedAsOfMode,
-      coverageAsOfMode: resolvedCoverageAsOfMode,
-    });
+    const slotMs = Date.parse(slot.start);
+    let dirty = cachedContext === null;
+    while (transitionIdx < transitions.length && transitions[transitionIdx] <= slotMs) {
+      dirty = true;
+      transitionIdx += 1;
+    }
+    if (dirty) {
+      cachedContext = prepareAsOfFeatureContext({
+        config,
+        knowledgeCutoff: slot.start,
+        signals,
+        outcomes,
+        observations,
+        coverageIntervals: coverage,
+        coverageAssertionRecords: featureCoverageAssertions,
+        confirmationIdentityIds: confirmationIds,
+        expectedExtractor: extractor,
+        targetScope: config.target,
+        authorityTimingPolicy: config.model.authority_timing,
+        evidenceCarryoverPolicy: config.model.evidence_carryover,
+        outcomeCoverageProviders: outcomeCoverageSet,
+        asOfMode: resolvedAsOfMode,
+        coverageAsOfMode: resolvedCoverageAsOfMode,
+      });
+    }
+    const vector = featureVectorForPreparedTarget(cachedContext, slot.start);
     return { slot, row: featuresToArray(vector.features) };
   });
   const coveredRowStarts = new Set(baseRows.map(({ slot }) => slot.start));

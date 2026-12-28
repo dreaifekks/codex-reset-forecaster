@@ -110,10 +110,10 @@
       "independent_evidence_groups": 2
     },
     "feature_summary": {
-      "feature_schema_version": "reset-features/0.3.2",
+      "feature_schema_version": "reset-features/0.3.3",
       "feature_vector_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
       "slot_count": 4,
-      "feature_count": 14,
+      "feature_count": 8,
       "config_hash": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
       "extractor_semantic_policy_hash": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
       "source_record_count": 2,

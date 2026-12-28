@@ -3,7 +3,7 @@
 ## Project role
 
 Single-maintainer Codex reset timing forecaster: provider normalization, evidence
-lineage, confirmed outcome records, 14-feature hazard snapshots, 168-hour probability
+lineage, confirmed outcome records, 8-feature hazard snapshots, 168-hour probability
 forecasts, and notification delivery (Atom, Web Push, Chinese/English Telegram bots).
 
 ## Three-plane architecture

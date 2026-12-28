@@ -75,7 +75,7 @@ test("demo seed and demo server share one explicit model contract", async () => 
   assert.deepEqual(live.model.outcome_coverage_providers, ["historical_monitor"]);
   assert.equal(live.config_version, "provider-config/0.3.9");
   assert.equal(live.taxonomy_version, "reset-taxonomy/0.3.1");
-  assert.equal(live.feature_schema_version, "reset-features/0.3.2");
+  assert.equal(live.feature_schema_version, "reset-features/0.3.3");
   assert.equal(live.deduplication_version, "reset-dedup/0.2.3");
   assert.equal(live.extractor.model_version, "0.3.9");
   assert.equal(
@@ -463,10 +463,10 @@ test("canonical predictions bind their full horizon, feature snapshots, and trai
         independent_evidence_groups: 1,
       },
       feature_summary: {
-        feature_schema_version: "reset-features/0.3.2",
+        feature_schema_version: "reset-features/0.3.3",
         feature_vector_digest: `sha256:${"d".repeat(64)}`,
         slot_count: 1,
-        feature_count: 14,
+        feature_count: 8,
         config_hash: `sha256:${"e".repeat(64)}`,
         extractor_semantic_policy_hash: `sha256:${"f".repeat(64)}`,
         source_record_count: 0,

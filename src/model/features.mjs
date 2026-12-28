@@ -4,7 +4,7 @@ import {
   extractorContract,
   matchesExtractorContract,
 } from "../core/extractor-contract.mjs";
-import { addHours, ceilHour, clamp, differenceInHours, hourOfWeek, toUtcIso } from "../core/time.mjs";
+import { addHours, ceilHour, clamp, toUtcIso } from "../core/time.mjs";
 import {
   normalizeCoverageIntervals,
 } from "../pipeline/coverage.mjs";
@@ -42,12 +42,6 @@ import {
 export const FEATURE_SNAPSHOT_PRODUCER_VERSION = "0.3.3";
 
 export const FEATURE_NAMES = [
-  "weekly_sin_1",
-  "weekly_cos_1",
-  "weekly_sin_2",
-  "weekly_cos_2",
-  "weekly_sin_3",
-  "weekly_cos_3",
   "daily_sin_1",
   "daily_cos_1",
   "daily_sin_2",
@@ -58,97 +52,80 @@ export const FEATURE_NAMES = [
   "competitor_model_release_decay",
 ];
 
+const AUTHORITY_RANK = new Map([
+  ["official", 5],
+  ["product_lead", 4],
+  ["product_team_member", 3],
+  ["employee", 2],
+  ["community", 1],
+  ["aggregator", 0],
+  ["unknown", 0],
+]);
+
+const DERIVATION_RANK = new Map([
+  ["primary_statement", 3],
+  ["independent_observation", 3],
+  ["quotes", 1],
+  ["repost", 1],
+  ["reply", 1],
+  ["summarizes", 1],
+  ["unknown", 0],
+]);
+
 function exponentialDecay(hours, halfLife) {
-  if (hours < 0) return 0;
-  return 2 ** (-hours / halfLife);
+  return hours < 0 ? 0 : 2 ** (-hours / halfLife);
 }
 
-function circularDistance(left, right, period) {
-  const distance = Math.abs(left - right) % period;
-  return Math.min(distance, period - distance);
+function rangeMidpointMs(range) {
+  return (Date.parse(range.start) + Date.parse(range.end)) / 2;
 }
 
 function rangeMidpoint(range) {
-  return new Date((Date.parse(range.start) + Date.parse(range.end)) / 2);
+  return new Date(rangeMidpointMs(range));
 }
 
-function historicalResetKernel(target, outcomes) {
-  const targetHours = target.getTime() / 3_600_000;
-  const eventHours = outcomes.map((outcome) =>
-    rangeMidpoint(outcome.data.occurred_time_range).getTime() / 3_600_000,
-  );
-  const intervals = eventHours.slice(1).map((value, index) => value - eventHours[index]);
-  const age = eventHours.length === 0 ? null : targetHours - eventHours.at(-1);
-  const logBandwidth = 1;
-  const renewal = age === null || age < 0 || intervals.length === 0
-    ? 0
-    : intervals.reduce((sum, interval) => {
-      const distance = (Math.log1p(age) - Math.log1p(interval)) / logBandwidth;
-      return sum + Math.exp(-0.5 * distance ** 2);
-    }, 0) / intervals.length;
-  const targetHour = target.getUTCHours() + target.getUTCMinutes() / 60;
-  const targetWeekHour = ((target.getUTCDay() + 6) % 7) * 24 + targetHour;
-  const daily = eventHours.length === 0 ? 0 : outcomes.reduce((sum, outcome) => {
-    const occurred = rangeMidpoint(outcome.data.occurred_time_range);
-    const eventHour = occurred.getUTCHours() + occurred.getUTCMinutes() / 60;
-    const distance = circularDistance(targetHour, eventHour, 24) / 6;
-    return sum + Math.exp(-0.5 * distance ** 2);
-  }, 0) / outcomes.length;
-  const weekly = eventHours.length === 0 ? 0 : outcomes.reduce((sum, outcome) => {
-    const occurred = rangeMidpoint(outcome.data.occurred_time_range);
-    const eventHour = ((occurred.getUTCDay() + 6) % 7) * 24 +
-      occurred.getUTCHours() + occurred.getUTCMinutes() / 60;
-    const distance = circularDistance(targetWeekHour, eventHour, 168) / 36;
-    return sum + Math.exp(-0.5 * distance ** 2);
-  }, 0) / outcomes.length;
-  return {
-    renewal,
-    daily,
-    weekly,
-    combined: renewal + daily + 0.5 * weekly,
-  };
+function renewalPressure(targetHours, outcomeMidHours) {
+  let count = 0;
+  let lastHour = -Infinity;
+  const intervals = [];
+  for (let i = 0; i < outcomeMidHours.length; i += 1) {
+    const h = outcomeMidHours[i];
+    if (h >= targetHours) break;
+    if (count > 0 && h > lastHour) intervals.push(h - lastHour);
+    lastHour = h;
+    count += 1;
+  }
+  if (count === 0) return 0;
+  const age = targetHours - lastHour;
+  if (age <= 0) return 0;
+  let characteristic = 168;
+  if (intervals.length > 0) {
+    intervals.sort((a, b) => a - b);
+    const mid = intervals.length >> 1;
+    characteristic = intervals.length % 2 === 1
+      ? intervals[mid]
+      : 0.5 * (intervals[mid - 1] + intervals[mid]);
+  }
+  return age / (age + Math.max(1, characteristic));
 }
 
 function independentLatest(signals) {
   const latest = new Map();
-  const authority = new Map([
-    ["official", 5],
-    ["product_lead", 4],
-    ["product_team_member", 3],
-    ["employee", 2],
-    ["community", 1],
-    ["aggregator", 0],
-    ["unknown", 0],
-  ]);
-  const derivation = new Map([
-    ["primary_statement", 3],
-    ["independent_observation", 3],
-    ["quotes", 1],
-    ["repost", 1],
-    ["reply", 1],
-    ["summarizes", 1],
-    ["unknown", 0],
-  ]);
   for (const signal of signals) {
     const key = signal.data.provenance.independence_group_id;
     const previous = latest.get(key);
-    const rank = [
-      authority.get(signal.data.provenance.source_role) ?? 0,
-      derivation.get(signal.data.provenance.derivation) ?? 0,
-      signal.data.available_at,
-    ];
-    const previousRank = previous ? [
-      authority.get(previous.data.provenance.source_role) ?? 0,
-      derivation.get(previous.data.provenance.derivation) ?? 0,
-      previous.data.available_at,
-    ] : null;
-    if (!previousRank || rank[0] > previousRank[0] ||
-        (rank[0] === previousRank[0] && rank[1] > previousRank[1]) ||
-        (rank[0] === previousRank[0] && rank[1] === previousRank[1] && rank[2] > previousRank[2])) {
-      latest.set(key, signal);
+    const a = AUTHORITY_RANK.get(signal.data.provenance.source_role) ?? 0;
+    const d = DERIVATION_RANK.get(signal.data.provenance.derivation) ?? 0;
+    const t = signal.data.available_at;
+    if (!previous) {
+      latest.set(key, { signal, a, d, t });
+      continue;
+    }
+    if (a > previous.a || (a === previous.a && (d > previous.d || (d === previous.d && t > previous.t)))) {
+      latest.set(key, { signal, a, d, t });
     }
   }
-  return [...latest.values()];
+  return [...latest.values()].map((entry) => entry.signal);
 }
 
 function providerHealth(record, fallback) {
@@ -342,19 +319,29 @@ export function prepareAsOfFeatureContext({
   const health = latestHealthRecord
     ? providerHealth(latestHealthRecord, stateHealth)
     : stateHealth;
-  const signalMeta = knownSignals.map((signal) => ({
-    signal,
-    eventTime: signalEventTime(signal, observationsByExactRef, observationsById),
-    usesAuthorityTiming: usesExactAuthorityTimingPath(
+  const outcomeMidHours = knownOutcomes.map(
+    (outcome) => rangeMidpointMs(outcome.data.occurred_time_range) / 3_600_000,
+  );
+  const signalMeta = knownSignals.map((signal) => {
+    const eventTime = signalEventTime(signal, observationsByExactRef, observationsById);
+    const asserted = signal.data.claim.asserted_time_range;
+    return {
       signal,
-      observationsByExactRef,
-      confirmationIdentityIds,
-      targetScope,
-      authorityTimingPolicy,
-    ),
-    matchesTarget: matchesTargetScope(signal, targetScope),
-    isTimingSignal: isResetTimingSignal(signal),
-  }));
+      eventTime,
+      eventTimeMs: eventTime ? eventTime.getTime() : NaN,
+      assertedStartMs: asserted ? Date.parse(asserted.start) : NaN,
+      assertedEndMs: asserted ? Date.parse(asserted.end) : NaN,
+      usesAuthorityTiming: usesExactAuthorityTimingPath(
+        signal,
+        observationsByExactRef,
+        confirmationIdentityIds,
+        targetScope,
+        authorityTimingPolicy,
+      ),
+      matchesTarget: matchesTargetScope(signal, targetScope),
+      isTimingSignal: isResetTimingSignal(signal),
+    };
+  });
   const visibilityKey = hashLabel({
     signals: knownSignals.map(exactRefKey).sort(),
     outcomes: knownOutcomes.map(exactRefKey).sort(),
@@ -366,6 +353,7 @@ export function prepareAsOfFeatureContext({
     knownSignals,
     signalMeta,
     knownOutcomes,
+    outcomeMidHours,
     observationsByExactRef,
     observationsById,
     confirmationIdentityIds,
@@ -387,137 +375,139 @@ export function prepareAsOfFeatureContext({
 
 export function featureVectorForPreparedTarget(context, targetTime) {
   const target = new Date(targetTime);
-  const targetEnd = addHours(target, 1);
+  const targetMs = target.getTime();
+  const targetEndMs = targetMs + 3_600_000;
+  const targetHours = targetMs / 3_600_000;
   const {
-    knownSignals,
     signalMeta,
     knownOutcomes,
+    outcomeMidHours,
     confirmationIdentityIds,
     evidenceCarryoverPolicy,
     latestHealthRecord,
     dataQuality,
   } = context;
-  const activeResetTimingSignals = new Set(
-    signalMeta
-      .filter((entry) =>
-        entry.matchesTarget &&
-        isResetTimingSignalActiveAt(entry.signal, {
-          outcomes: knownOutcomes,
-          targetTime: target,
-        })
-      )
-      .map((entry) => entry.signal),
-  );
-  const latestOutcome = knownOutcomes
-    .filter((outcome) => rangeMidpoint(outcome.data.occurred_time_range) < target)
-    .at(-1);
-  const position = hourOfWeek(target);
-  const angle = (2 * Math.PI * position) / 168;
-  const dailyAngle = (2 * Math.PI * target.getUTCHours()) / 24;
-  const resetKernel = historicalResetKernel(target, knownOutcomes);
-  const recent = signalMeta.flatMap(({ signal, eventTime }) => {
-    if (!eventTime) return [];
-    const age = differenceInHours(target, eventTime);
-    return age >= 0 && age <= 24 * 14
-      ? [{
-          signal,
-          age,
-          weight: postOutcomeEvidenceWeight({
-            signal,
-            eventTime,
-            latestOutcome,
-            policy: evidenceCarryoverPolicy,
-          }),
-        }]
-      : [];
-  });
-  const supports = recent.filter(({ signal }) => signal.data.claim.stance === "supports");
-  const incidentByGroup = new Map();
-  for (const { signal, age, weight } of supports) {
-    if (
-      signal.data.provenance.source_role === "aggregator" ||
-      !isPrimaryStatement(signal) ||
-      signal.data.claim.scope?.vendor === "other"
-    ) {
-      continue;
+  let latestOutcome;
+  for (let i = outcomeMidHours.length - 1; i >= 0; i -= 1) {
+    if (outcomeMidHours[i] < targetHours) {
+      latestOutcome = knownOutcomes[i];
+      break;
     }
-    const eventType = signal.data.claim.event_type;
-    const isUnrecoveredIncident =
-      ["incident", "experience_issue"].includes(eventType) &&
-      signal.data.claim.impact?.kind !== "recovery";
-    if (!isUnrecoveredIncident) continue;
-    const isOfficial =
-      confirmationIdentityIds.has(signal.data.provenance.source_identity_id) ||
-      ["official", "product_lead", "product_team_member"].includes(
-        signal.data.provenance.source_role,
-      );
-    const roleWeight = isOfficial ? 1.0 : 0.5;
-    const contribution = roleWeight * weight * exponentialDecay(age, 24);
-    const groupId = signal.data.provenance.independence_group_id;
-    const previous = incidentByGroup.get(groupId) ?? 0;
-    if (contribution > previous) incidentByGroup.set(groupId, contribution);
   }
-  const officialIncidentDecay = [...incidentByGroup.values()].reduce(
-    (sum, value) => sum + value,
-    0,
-  );
+  const activeResetTimingSignals = new Set();
+  for (const entry of signalMeta) {
+    if (
+      entry.matchesTarget &&
+      isResetTimingSignalActiveAt(entry.signal, {
+        outcomes: knownOutcomes,
+        targetTime: target,
+      })
+    ) {
+      activeResetTimingSignals.add(entry.signal);
+    }
+  }
+  const dailyAngle = (2 * Math.PI * (target.getUTCHours() + target.getUTCMinutes() / 60)) / 24;
+  const incidentByGroup = new Map();
+  const recentSignals = [];
+  let competitorReleaseDecay = 0;
+  let assertedTimeOverlap = 0;
+  for (const entry of signalMeta) {
+    const {
+      signal,
+      eventTime,
+      eventTimeMs,
+      assertedStartMs,
+      assertedEndMs,
+      usesAuthorityTiming,
+      matchesTarget,
+      isTimingSignal,
+    } = entry;
+    const claim = signal.data.claim;
+    const hasEventTime = Number.isFinite(eventTimeMs);
+    const age = hasEventTime ? (targetMs - eventTimeMs) / 3_600_000 : -1;
+    let weight = 1;
+    const isRecent = hasEventTime && age >= 0 && age <= 336;
+    if (isRecent) {
+      weight = postOutcomeEvidenceWeight({
+        signal,
+        eventTime,
+        latestOutcome,
+        policy: evidenceCarryoverPolicy,
+      });
+      recentSignals.push(signal);
+      if (
+        claim.stance === "supports" &&
+        signal.data.provenance.source_role !== "aggregator" &&
+        isPrimaryStatement(signal) &&
+        claim.scope?.vendor !== "other" &&
+        ["incident", "experience_issue"].includes(claim.event_type) &&
+        claim.impact?.kind !== "recovery"
+      ) {
+        const isOfficial =
+          confirmationIdentityIds.has(signal.data.provenance.source_identity_id) ||
+          ["official", "product_lead", "product_team_member"].includes(
+            signal.data.provenance.source_role,
+          );
+        const contribution = (isOfficial ? 1.0 : 0.5) * weight * exponentialDecay(age, 24);
+        const groupId = signal.data.provenance.independence_group_id;
+        if (contribution > (incidentByGroup.get(groupId) ?? 0)) {
+          incidentByGroup.set(groupId, contribution);
+        }
+      }
+      if (
+        ["competitor_model_release", "competitor_limit_change"].includes(claim.event_type) &&
+        ["direct", "adjacent"].includes(claim.competitive_context?.relevance) &&
+        claim.competitive_context?.stage !== "rumor" &&
+        claim.scope.vendor === "other"
+      ) {
+        const c = weight * exponentialDecay(age, 36);
+        if (c > competitorReleaseDecay) competitorReleaseDecay = c;
+      }
+    }
+    if (
+      claim.stance === "supports" &&
+      !["experience_issue", "experience_recovery", "incident", "capacity_restore"].includes(claim.event_type) &&
+      matchesTarget &&
+      !usesAuthorityTiming &&
+      (!isTimingSignal || activeResetTimingSignals.has(signal)) &&
+      Number.isFinite(assertedStartMs) &&
+      assertedStartMs < targetEndMs &&
+      assertedEndMs > targetMs
+    ) {
+      const authority = ["official", "product_lead", "product_team_member"].includes(
+        signal.data.provenance.source_role,
+      ) && isPrimaryStatement(signal) ? 1 : 0.35;
+      const overlapWeight = hasEventTime
+        ? (isRecent
+          ? weight
+          : postOutcomeEvidenceWeight({
+              signal,
+              eventTime,
+              latestOutcome,
+              policy: evidenceCarryoverPolicy,
+            }))
+        : 1;
+      assertedTimeOverlap += authority * overlapWeight;
+    }
+  }
+  let officialIncidentDecay = 0;
+  for (const value of incidentByGroup.values()) officialIncidentDecay += value;
   const features = {
-    weekly_sin_1: Math.sin(angle),
-    weekly_cos_1: Math.cos(angle),
-    weekly_sin_2: Math.sin(2 * angle),
-    weekly_cos_2: Math.cos(2 * angle),
-    weekly_sin_3: Math.sin(3 * angle),
-    weekly_cos_3: Math.cos(3 * angle),
-    renewal_periodic_kernel: resetKernel.combined,
     daily_sin_1: Math.sin(dailyAngle),
     daily_cos_1: Math.cos(dailyAngle),
     daily_sin_2: Math.sin(2 * dailyAngle),
     daily_cos_2: Math.cos(2 * dailyAngle),
+    renewal_periodic_kernel: renewalPressure(targetHours, outcomeMidHours),
+    asserted_time_overlap: assertedTimeOverlap,
     official_incident_decay: officialIncidentDecay,
-    asserted_time_overlap: signalMeta.reduce((sum, entry) => {
-      const { signal, eventTime, usesAuthorityTiming, matchesTarget, isTimingSignal } = entry;
-      if (signal.data.claim.stance !== "supports") return sum;
-      if (["experience_issue", "experience_recovery", "incident", "capacity_restore"].includes(signal.data.claim.event_type)) {
-        return sum;
-      }
-      if (!matchesTarget) return sum;
-      if (usesAuthorityTiming) return sum;
-      if (isTimingSignal && !activeResetTimingSignals.has(signal)) return sum;
-      const range = signal.data.claim.asserted_time_range;
-      if (!range || Date.parse(range.start) >= targetEnd.getTime() || Date.parse(range.end) <= target.getTime()) {
-        return sum;
-      }
-      const authority = ["official", "product_lead", "product_team_member"].includes(
-        signal.data.provenance.source_role,
-      ) && isPrimaryStatement(signal) ? 1 : 0.35;
-      const weight = eventTime
-        ? postOutcomeEvidenceWeight({
-            signal,
-            eventTime,
-            latestOutcome,
-            policy: evidenceCarryoverPolicy,
-          })
-        : 1;
-      return sum + authority * weight;
-    }, 0),
-    competitor_model_release_decay: Math.max(0, ...recent.map(({ signal, age, weight }) =>
-      ["competitor_model_release", "competitor_limit_change"].includes(
-        signal.data.claim.event_type,
-      ) &&
-      ["direct", "adjacent"].includes(
-        signal.data.claim.competitive_context?.relevance,
-      ) &&
-      signal.data.claim.competitive_context?.stage !== "rumor" &&
-      signal.data.claim.scope.vendor === "other"
-        ? weight * exponentialDecay(age, 36)
-        : 0)),
+    competitor_model_release_decay: competitorReleaseDecay,
   };
 
   return {
     features,
     dataQuality: { ...dataQuality },
     sourceRecords: [...new Map([
-      ...recent.map(({ signal }) => signal),
+      ...recentSignals,
       ...knownOutcomes,
       ...(latestHealthRecord ? [latestHealthRecord] : []),
     ].map((record) => [exactRefKey(record), record])).values()],

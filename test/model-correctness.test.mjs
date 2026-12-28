@@ -1301,12 +1301,6 @@ test("the model design includes smoothed weekly and daily Fourier baselines", ()
     targetTime: "2026-07-21T18:00:00.000Z",
   }).features);
   for (const name of [
-    "weekly_sin_1",
-    "weekly_cos_1",
-    "weekly_sin_2",
-    "weekly_cos_2",
-    "weekly_sin_3",
-    "weekly_cos_3",
     "daily_sin_1",
     "daily_cos_1",
     "daily_sin_2",
@@ -1315,6 +1309,12 @@ test("the model design includes smoothed weekly and daily Fourier baselines", ()
     assert.ok(FEATURE_NAMES.includes(name));
   }
   for (const name of [
+    "weekly_sin_1",
+    "weekly_cos_1",
+    "weekly_sin_2",
+    "weekly_cos_2",
+    "weekly_sin_3",
+    "weekly_cos_3",
     "provider_coverage",
     "provider_health",
     "source_delay_hours",
@@ -1324,9 +1324,10 @@ test("the model design includes smoothed weekly and daily Fourier baselines", ()
     assert.equal(
       FEATURE_NAMES.includes(name),
       false,
-      `${name} is data quality, not a probability feature`,
+      `${name} should not be in the 8-feature basis`,
     );
   }
+  assert.equal(FEATURE_NAMES.length, 8);
   assert.ok(FEATURE_NAMES.includes("competitor_model_release_decay"));
   assert.notDeepEqual(monday, tuesdayEvening);
   const dimension = FEATURE_NAMES.length + 1;
@@ -1338,7 +1339,7 @@ test("the model design includes smoothed weekly and daily Fourier baselines", ()
     covariance: Array.from({ length: dimension }, () => Array(dimension).fill(0)),
     converged: true,
   };
-  model.weights[FEATURE_NAMES.indexOf("weekly_sin_1") + 1] = 1;
+  model.weights[FEATURE_NAMES.indexOf("daily_sin_1") + 1] = 1;
   assert.notEqual(
     predictHazard(model, monday).probability,
     predictHazard(model, tuesdayEvening).probability,
@@ -1599,11 +1600,11 @@ test("portable model compatibility rejects mismatched contracts, hashes, and non
     example_count: 200,
   }, {
     modelContractHash: currentContractHash,
-    featureSchemaVersion: "reset-features/0.3.2",
+    featureSchemaVersion: "reset-features/0.3.3",
   });
   assert.equal(assertPortableModel(portable, {
     featureNames: FEATURE_NAMES,
-    featureSchemaVersion: "reset-features/0.3.2",
+    featureSchemaVersion: "reset-features/0.3.3",
     modelContractHash: currentContractHash,
     requireConverged: true,
   }), true);
@@ -1619,4 +1620,77 @@ test("portable model compatibility rejects mismatched contracts, hashes, and non
     () => assertPortableModel({ ...portable, converged: false }, { requireConverged: true }),
     /artifact_hash|did not converge/,
   );
+});
+
+test("buildTrainingExamples transition cache is bit-identical to per-slot featureVectorAt when an authority scheduled signal expires mid-window", async () => {
+  const config = modelConfig();
+  const extractor = extractorContract(config);
+  const obs = observation("obs_cache_expiry_1", "2026-07-25T08:00:00.000Z");
+  const sig = signal("sig_cache_expiry_1", obs, {
+    availableAt: "2026-07-25T08:00:00.000Z",
+    role: "product_lead",
+    eventType: "quota_reset",
+    phase: "scheduled",
+    assertedRange: {
+      start: "2026-07-25T10:00:00.000Z",
+      end: "2026-07-25T12:00:00.000Z",
+    },
+  });
+  const out = outcome("out_cache_expiry_1", sig, {
+    start: "2026-07-25T13:00:00.000Z",
+    end: "2026-07-25T14:00:00.000Z",
+  }, "2026-07-25T14:00:00.000Z", { config });
+  const records = {
+    raw_observation: [obs],
+    normalized_signal: [sig],
+    reset_outcome: [out],
+  };
+  const coverageIntervals = [{
+    start: "2026-07-25T09:00:00.000Z",
+    end: "2026-07-25T15:00:00.000Z",
+  }];
+  const store = {
+    async all(type) {
+      return records[type] ?? [];
+    },
+    async allAudit() {
+      return [];
+    },
+  };
+  const dataset = await buildTrainingExamples(store, config, {
+    trainingCutoff: "2026-07-25T15:00:00.000Z",
+    coverageIntervals,
+  });
+  const slotChecks = [
+    "2026-07-25T09:00:00.000Z",
+    "2026-07-25T10:00:00.000Z",
+    "2026-07-25T11:00:00.000Z",
+    "2026-07-25T12:00:00.000Z",
+  ];
+  const datasetByStart = new Map();
+  for (const ex of dataset.examples) {
+    if (ex.type === "negative") {
+      datasetByStart.set(ex.slot.start, ex.row);
+    } else {
+      ex.slots.forEach((slot, idx) => datasetByStart.set(slot.start, ex.rows[idx]));
+    }
+  }
+  for (const start of slotChecks) {
+    const expected = featuresToArray(featureVectorAt({
+      config,
+      targetTime: start,
+      knowledgeCutoff: start,
+      signals: [sig],
+      outcomes: [out],
+      observations: [obs],
+      coverageIntervals,
+      confirmationIdentityIds: new Set(["person_tibo_sottiaux"]),
+      expectedExtractor: extractor,
+      targetScope: config.target,
+      authorityTimingPolicy: config.model.authority_timing,
+      evidenceCarryoverPolicy: config.model.evidence_carryover,
+      outcomeCoverageProviders: new Set(config.model.outcome_coverage_providers),
+    }).features);
+    assert.deepEqual(datasetByStart.get(start), expected, `slot ${start} must match per-slot featureVectorAt`);
+  }
 });

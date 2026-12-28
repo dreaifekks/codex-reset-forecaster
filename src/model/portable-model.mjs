@@ -334,7 +334,7 @@ export function buildPortableRidgeModel(legacyOrFitted, {
     trained_at: trainedAt ?? legacyOrFitted.trained_at ?? new Date().toISOString(),
     training_cutoff: resolvedCutoff,
     feature_schema_version: featureSchemaVersion ??
-      legacyOrFitted.feature_schema_version ?? "reset-features/0.3.2",
+      legacyOrFitted.feature_schema_version ?? "reset-features/0.3.3",
     feature_names: featureNames,
     model_contract_hash: modelContractHash ?? legacyOrFitted.model_contract_hash ??
       `sha256:${"0".repeat(64)}`,
@@ -371,7 +371,7 @@ export function buildPortableRidgeModel(legacyOrFitted, {
     calibrator_version: resolvedCalibrator.version ?? "identity-hourly-hazard/1",
     calibrator: resolvedCalibrator,
     uncertainty: legacyOrFitted.uncertainty ?? (covariance
-      ? { status: "available", method: "inverse_observed_numerical_hessian" }
+      ? { status: "available", method: "inverse_observed_analytical_hessian" }
       : { status: "unavailable", reason: "model_covariance_unavailable" }),
     ...(lineage.training_outcome_snapshot_refs
       ? {

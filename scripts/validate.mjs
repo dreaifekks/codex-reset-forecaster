@@ -293,7 +293,7 @@ const defaultExtractor = extractorContract(defaultConfig);
 if (
   defaultConfig.config_version !== "provider-config/0.3.9" ||
   defaultConfig.taxonomy_version !== "reset-taxonomy/0.3.1" ||
-  defaultConfig.feature_schema_version !== "reset-features/0.3.2" ||
+  defaultConfig.feature_schema_version !== "reset-features/0.3.3" ||
   defaultConfig.deduplication_version !== "reset-dedup/0.2.3" ||
   defaultExtractor.model_version !== "0.3.9" ||
   defaultExtractor.prompt_version !== "reset-extract/rules-0.3.9" ||
@@ -333,7 +333,7 @@ if (
   fail("config/default.json runtime cadence or forecast_input_retention is stale");
 }
 if (
-  FEATURE_NAMES.length !== 14 ||
+  FEATURE_NAMES.length !== 8 ||
   !FEATURE_NAMES.includes("competitor_model_release_decay") ||
   FEATURE_NAMES.some((name) =>
     ["community_momentum", "community_disagreement"].includes(name)

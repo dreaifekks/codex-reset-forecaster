@@ -36,7 +36,7 @@ Core design decisions for `codex-reset-forecaster`. See [architecture](architect
   Context accounts refresh on a separate interval (30m) and are fault-isolated so
   context hiccups never block forecasts or degrade `/api/health`.
 - **Single 168-hour hazard forecast:** One regularized discrete-time survival model
-  (`ridge_logistic_hazard/1`, 14 features) predicts hourly hazards; next-4h, next-24h,
+  (`ridge_logistic_hazard/1`, 8 features, analytical Cholesky damped Newton-Raphson) predicts hourly hazards; next-4h, next-24h,
   next-72h, and 7-day heatmaps are derived algebraically from those same 168 slots.
 - **Post-outcome cycle transition & authority timing:** A visible confirmed outcome
   consumes its lineage, discounts pre-outcome evidence (`0.5`), re-anchors recurrence,

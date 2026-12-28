@@ -78,7 +78,7 @@ test("Plane 3 pure-Node offline batch training exports read-only dataset, fits p
     now,
   });
   assert.equal(exported.manifest.schema_version, "training-bundle/1");
-  assert.equal(exported.manifest.feature_names.length, 14);
+  assert.equal(exported.manifest.feature_names.length, 8);
   assert.equal(exported.manifest.calibration_horizons.length, 28);
   assert.ok(exported.manifest.counts.event_intervals >= 3);
   assert.ok(exported.manifest.counts.negative_examples > 100);
@@ -107,7 +107,7 @@ test("Plane 3 pure-Node offline batch training exports read-only dataset, fits p
     Object.keys(nodeValidated.calibrationProfiles.horizons).length,
     UI_NOTIFICATION_HORIZON_HOURS.length,
   );
-  const smoke = predictPortableHazard(nodeValidated.model, Array(14).fill(0));
+  const smoke = predictPortableHazard(nodeValidated.model, Array(8).fill(0));
   assert.ok(smoke.probability > 0 && smoke.probability < 1);
 
   const pubNode = await publishModelBundle(store, config, {

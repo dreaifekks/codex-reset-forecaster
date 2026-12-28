@@ -11,334 +11,249 @@ export const COEFFICIENT_PRIOR_POLICY_VERSION =
   "raw-feature-logit-per-unit/1";
 
 function sigmoid(value) {
-  if (value >= 0) {
-    const exp = Math.exp(-value);
-    return 1 / (1 + exp);
-  }
+  if (value >= 0) return 1 / (1 + Math.exp(-value));
   const exp = Math.exp(value);
   return exp / (1 + exp);
 }
 
+function softplus(value) {
+  return Math.max(value, 0) + Math.log1p(Math.exp(-Math.abs(value)));
+}
+
 function dot(left, right) {
   let result = 0;
-  for (let index = 0; index < left.length; index += 1) result += left[index] * right[index];
+  for (let i = 0; i < left.length; i += 1) result += left[i] * right[i];
   return result;
 }
 
-function identity(size) {
-  return Array.from({ length: size }, (_, row) =>
-    Array.from({ length: size }, (_, column) => row === column ? 1 : 0),
-  );
+function norm(values) {
+  let sum = 0;
+  for (let i = 0; i < values.length; i += 1) sum += values[i] * values[i];
+  return Math.sqrt(sum);
 }
 
-function invertSymmetricPositiveDefinite(matrix) {
-  const size = matrix.length;
-  const scale = Math.max(...matrix.map((row, index) => Math.abs(row[index])));
+function choleskyFactor(matrix) {
+  const n = matrix.length;
+  let scale = 0;
+  for (let i = 0; i < n; i += 1) scale = Math.max(scale, Math.abs(matrix[i][i]));
   if (!Number.isFinite(scale) || scale <= 0) return null;
-  const lower = Array.from({ length: size }, () => Array(size).fill(0));
-  let minimumDiagonal = Infinity;
-  let maximumDiagonal = 0;
-  for (let row = 0; row < size; row += 1) {
-    for (let column = 0; column <= row; column += 1) {
-      let value = matrix[row][column];
-      for (let index = 0; index < column; index += 1) {
-        value -= lower[row][index] * lower[column][index];
-      }
-      if (row === column) {
-        if (!Number.isFinite(value) || value <= scale * 1e-10) return null;
-        lower[row][column] = Math.sqrt(value);
-        minimumDiagonal = Math.min(minimumDiagonal, lower[row][column]);
-        maximumDiagonal = Math.max(maximumDiagonal, lower[row][column]);
+  const L = Array.from({ length: n }, () => new Float64Array(n));
+  let minD = Infinity;
+  let maxD = 0;
+  for (let r = 0; r < n; r += 1) {
+    for (let c = 0; c <= r; c += 1) {
+      let v = matrix[r][c];
+      for (let k = 0; k < c; k += 1) v -= L[r][k] * L[c][k];
+      if (r === c) {
+        if (!Number.isFinite(v) || v <= scale * 1e-10) return null;
+        L[r][c] = Math.sqrt(v);
+        if (L[r][c] < minD) minD = L[r][c];
+        if (L[r][c] > maxD) maxD = L[r][c];
       } else {
-        lower[row][column] = value / lower[column][column];
+        L[r][c] = v / L[c][c];
       }
     }
   }
-  const inverse = Array.from({ length: size }, () => Array(size).fill(0));
-  for (let basis = 0; basis < size; basis += 1) {
-    const forward = Array(size).fill(0);
-    for (let row = 0; row < size; row += 1) {
-      let value = row === basis ? 1 : 0;
-      for (let column = 0; column < row; column += 1) {
-        value -= lower[row][column] * forward[column];
-      }
-      forward[row] = value / lower[row][row];
-    }
-    const solution = Array(size).fill(0);
-    for (let row = size - 1; row >= 0; row -= 1) {
-      let value = forward[row];
-      for (let column = row + 1; column < size; column += 1) {
-        value -= lower[column][row] * solution[column];
-      }
-      solution[row] = value / lower[row][row];
-    }
-    for (let row = 0; row < size; row += 1) inverse[row][basis] = solution[row];
+  return { L, conditionEstimate: (maxD / minD) ** 2 };
+}
+
+function solveWithFactor(L, rhs) {
+  const n = L.length;
+  const y = new Float64Array(n);
+  for (let r = 0; r < n; r += 1) {
+    let v = rhs[r];
+    for (let c = 0; c < r; c += 1) v -= L[r][c] * y[c];
+    y[r] = v / L[r][r];
   }
-  if (!inverse.every((row) => row.every(Number.isFinite))) return null;
-  return {
-    inverse,
-    conditionEstimate: (maximumDiagonal / minimumDiagonal) ** 2,
-  };
+  const x = new Array(n);
+  for (let r = n - 1; r >= 0; r -= 1) {
+    let v = y[r];
+    for (let c = r + 1; c < n; c += 1) v -= L[c][r] * x[c];
+    x[r] = v / L[r][r];
+  }
+  return x;
+}
+
+function invertFromFactor(factor) {
+  const { L, conditionEstimate } = factor;
+  const n = L.length;
+  const inverse = Array.from({ length: n }, () => new Array(n).fill(0));
+  const e = new Float64Array(n);
+  for (let b = 0; b < n; b += 1) {
+    e[b] = 1;
+    const col = solveWithFactor(L, e);
+    e[b] = 0;
+    for (let r = 0; r < n; r += 1) {
+      if (!Number.isFinite(col[r])) return null;
+      inverse[r][b] = col[r];
+    }
+  }
+  return { inverse, conditionEstimate };
+}
+
+function invertSPD(matrix) {
+  const factor = choleskyFactor(matrix);
+  return factor ? invertFromFactor(factor) : null;
+}
+
+function transform(row, means, scales, clip = Infinity) {
+  const out = new Array(row.length + 1);
+  out[0] = 1;
+  for (let i = 0; i < row.length; i += 1) {
+    out[i + 1] = clamp((row[i] - means[i]) / scales[i], -clip, clip);
+  }
+  return out;
 }
 
 function standardization(examples, featureCount) {
-  const rows = examples.flatMap((example) => example.type === "event_interval" ? example.rows : [example.row]);
-  const means = Array(featureCount).fill(0);
-  for (const row of rows) row.forEach((value, index) => { means[index] += value; });
-  means.forEach((_, index) => { means[index] /= Math.max(1, rows.length); });
-  const scales = Array(featureCount).fill(0);
+  const rows = examples.flatMap((ex) => ex.type === "event_interval" ? ex.rows : [ex.row]);
+  const means = new Array(featureCount).fill(0);
+  const denom = Math.max(1, rows.length);
   for (const row of rows) {
-    row.forEach((value, index) => { scales[index] += (value - means[index]) ** 2; });
+    for (let j = 0; j < featureCount; j += 1) means[j] += row[j];
   }
-  scales.forEach((_, index) => {
-    scales[index] = Math.sqrt(scales[index] / Math.max(1, rows.length));
-    if (scales[index] < 1e-8) scales[index] = 1;
-  });
+  for (let j = 0; j < featureCount; j += 1) means[j] /= denom;
+  const scales = new Array(featureCount).fill(0);
+  for (const row of rows) {
+    for (let j = 0; j < featureCount; j += 1) scales[j] += (row[j] - means[j]) ** 2;
+  }
+  for (let j = 0; j < featureCount; j += 1) {
+    scales[j] = Math.sqrt(scales[j] / denom);
+    if (scales[j] < 1e-8) scales[j] = 1;
+  }
   return { means, scales };
 }
 
-function exposuresFor(example) {
-  return example.rows.map((_, index) => {
-    const exposure = Number(example.exposures?.[index] ?? 1);
-    return clamp(exposure, 0, 1);
+function buildPrepared(examples, means, scales, clip) {
+  return examples.map((ex) => {
+    if (ex.type === "negative") {
+      return { isEvent: false, u: 1, x: transform(ex.row, means, scales, clip) };
+    }
+    const xs = ex.rows.map((r) => transform(r, means, scales, clip));
+    const exposures = ex.rows.map((_, k) => clamp(Number(ex.exposures?.[k] ?? 1), 0, 1));
+    return { isEvent: true, u: 1, xs, exposures };
   });
 }
 
-function transform(
-  row,
-  means,
-  scales,
-  standardizedFeatureClip = Infinity,
-) {
-  return [
-    1,
-    ...row.map((value, index) =>
-      clamp(
-        (value - means[index]) / scales[index],
-        -standardizedFeatureClip,
-        standardizedFeatureClip,
-      )
-    ),
-  ];
-}
-
-function contributions(
-  example,
-  weights,
-  means,
-  scales,
-  standardizedFeatureClip,
-) {
-  if (example.type === "negative") {
-    const x = transform(
-      example.row,
-      means,
-      scales,
-      standardizedFeatureClip,
-    );
-    const probability = sigmoid(dot(weights, x));
-    return [{ x, gradientFactor: -probability, probability, target: 0 }];
-  }
-  const transformed = example.rows.map((row) =>
-    transform(row, means, scales, standardizedFeatureClip)
-  );
-  const probabilities = transformed.map((x) => sigmoid(dot(weights, x)));
-  const exposures = exposuresFor(example);
-  const survival = probabilities.reduce(
-    (value, probability, index) => value * (1 - probability) ** exposures[index],
-    1,
-  );
-  const eventProbability = clamp(1 - survival, 1e-12, 1 - 1e-12);
-  return transformed.map((x, index) => ({
-    x,
-    gradientFactor: (exposures[index] * survival * probabilities[index]) / eventProbability,
-    probability: probabilities[index],
-    target: 1,
-  }));
-}
-
-function logLikelihood(
-  examples,
-  weights,
-  means,
-  scales,
-  lambda,
-  coefficientPriors,
-  standardizedFeatureClip,
-) {
-  let value = 0;
-  for (const example of examples) {
-    if (example.type === "negative") {
-      const x = transform(
-        example.row,
-        means,
-        scales,
-        standardizedFeatureClip,
-      );
-      value += Math.log(clamp(1 - sigmoid(dot(weights, x)), 1e-12, 1));
+function evaluate(prepared, weights, lambda, priors, needHessian) {
+  const d = weights.length;
+  let nll = 0;
+  const grad = new Array(d).fill(0);
+  const hess = needHessian
+    ? Array.from({ length: d }, () => new Float64Array(d))
+    : null;
+  for (let i = 0; i < prepared.length; i += 1) {
+    const item = prepared[i];
+    const u = item.u;
+    if (!item.isEvent) {
+      const x = item.x;
+      const eta = dot(weights, x);
+      const h = sigmoid(eta);
+      nll += u * softplus(eta);
+      const g = u * h;
+      for (let r = 0; r < d; r += 1) grad[r] += g * x[r];
+      if (hess) {
+        const w = u * h * (1 - h);
+        for (let r = 0; r < d; r += 1) {
+          const wr = w * x[r];
+          const hr = hess[r];
+          for (let c = 0; c <= r; c += 1) hr[c] += wr * x[c];
+        }
+      }
     } else {
-      const exposures = exposuresFor(example);
-      const survival = example.rows
-        .map((row) =>
-          sigmoid(dot(
-            weights,
-            transform(row, means, scales, standardizedFeatureClip),
-          ))
-        )
-        .reduce(
-          (result, probability, index) => result * (1 - probability) ** exposures[index],
-          1,
-        );
-      value += Math.log(clamp(1 - survival, 1e-12, 1));
+      const { xs, exposures } = item;
+      let cumH = 0;
+      const hs = new Float64Array(xs.length);
+      for (let k = 0; k < xs.length; k += 1) {
+        const eta = dot(weights, xs[k]);
+        hs[k] = sigmoid(eta);
+        cumH += exposures[k] * softplus(eta);
+      }
+      const S = Math.exp(-cumH);
+      const P = clamp(-Math.expm1(-cumH), 1e-15, 1);
+      const cRatio = S / P;
+      nll -= u * Math.log(P);
+      const v = new Float64Array(d);
+      for (let k = 0; k < xs.length; k += 1) {
+        const akhk = exposures[k] * hs[k];
+        const xk = xs[k];
+        for (let r = 0; r < d; r += 1) v[r] += akhk * xk[r];
+      }
+      const gc = -u * cRatio;
+      for (let r = 0; r < d; r += 1) grad[r] += gc * v[r];
+      if (hess) {
+        const sp2 = (u * S) / (P * P);
+        for (let r = 0; r < d; r += 1) {
+          const vr = sp2 * v[r];
+          const hr = hess[r];
+          for (let c = 0; c <= r; c += 1) hr[c] += vr * v[c];
+        }
+        for (let k = 0; k < xs.length; k += 1) {
+          const w = -u * cRatio * exposures[k] * hs[k] * (1 - hs[k]);
+          const xk = xs[k];
+          for (let r = 0; r < d; r += 1) {
+            const wr = w * xk[r];
+            const hr = hess[r];
+            for (let c = 0; c <= r; c += 1) hr[c] += wr * xk[c];
+          }
+        }
+      }
     }
   }
-  for (let index = 1; index < weights.length; index += 1) {
-    value -= 0.5 * lambda * (weights[index] - coefficientPriors[index]) ** 2;
+  for (let j = 1; j < d; j += 1) {
+    const diff = weights[j] - priors[j];
+    nll += 0.5 * lambda * diff * diff;
+    grad[j] += lambda * diff;
+    if (hess) hess[j][j] += lambda;
   }
-  return value;
-}
-
-function objectiveAndGradient(
-  examples,
-  weights,
-  means,
-  scales,
-  lambda,
-  coefficientPriors,
-  standardizedFeatureClip,
-) {
-  const gradient = Array(weights.length).fill(0);
-  for (const example of examples) {
-    for (
-      const contribution of contributions(
-        example,
-        weights,
-        means,
-        scales,
-        standardizedFeatureClip,
-      )
-    ) {
-      contribution.x.forEach((value, index) => {
-        gradient[index] += contribution.gradientFactor * value;
-      });
+  if (hess) {
+    for (let r = 0; r < d; r += 1) {
+      for (let c = 0; c < r; c += 1) hess[c][r] = hess[r][c];
     }
   }
-  for (let index = 1; index < weights.length; index += 1) {
-    gradient[index] -= lambda * (weights[index] - coefficientPriors[index]);
-  }
-  const scale = Math.max(1, examples.length);
-  return {
-    objective: -logLikelihood(
-      examples,
-      weights,
-      means,
-      scales,
-      lambda,
-      coefficientPriors,
-      standardizedFeatureClip,
-    ) / scale,
-    gradient: gradient.map((value) => -value / scale),
-  };
+  return { nll, grad, hess };
 }
 
-function numericalObservedHessian(
-  examples,
-  weights,
-  means,
-  scales,
-  lambda,
-  coefficientPriors,
-  relativeStep,
-  standardizedFeatureClip,
-) {
-  const size = weights.length;
-  const hessian = Array.from({ length: size }, () => Array(size).fill(0));
-  for (let column = 0; column < size; column += 1) {
-    const step = relativeStep * Math.max(1, Math.abs(weights[column]));
-    const plus = [...weights];
-    const minus = [...weights];
-    plus[column] += step;
-    minus[column] -= step;
-    const plusGradient = objectiveAndGradient(
-      examples,
-      plus,
-      means,
-      scales,
-      lambda,
-      coefficientPriors,
-      standardizedFeatureClip,
-    ).gradient;
-    const minusGradient = objectiveAndGradient(
-      examples,
-      minus,
-      means,
-      scales,
-      lambda,
-      coefficientPriors,
-      standardizedFeatureClip,
-    ).gradient;
-    for (let row = 0; row < size; row += 1) {
-      hessian[row][column] =
-        (plusGradient[row] - minusGradient[row]) / (2 * step);
+function newtonDirection(hess, grad) {
+  const d = grad.length;
+  const negGrad = grad.map((g) => -g);
+  let damping = 0;
+  for (let attempt = 0; attempt < 12; attempt += 1) {
+    const mat = damping === 0
+      ? hess
+      : hess.map((row, r) => {
+          const copy = Float64Array.from(row);
+          copy[r] += damping;
+          return copy;
+        });
+    const factor = choleskyFactor(mat);
+    if (factor) {
+      const dir = solveWithFactor(factor.L, negGrad);
+      if (dir.every(Number.isFinite) && dot(grad, dir) < 0) return dir;
     }
+    damping = damping === 0 ? 1e-4 : damping * 10;
   }
-  const likelihoodScale = Math.max(1, examples.length);
-  return hessian.map((row, rowIndex) =>
-    row.map((value, columnIndex) =>
-      likelihoodScale * 0.5 * (value + hessian[columnIndex][rowIndex]),
-    ),
-  );
-}
-
-function norm(values) {
-  return Math.sqrt(values.reduce((sum, value) => sum + value ** 2, 0));
-}
-
-function matrixVector(matrix, vector) {
-  return matrix.map((row) => dot(row, vector));
-}
-
-function bfgsInverseUpdate(inverse, step, gradientChange) {
-  const curvature = dot(step, gradientChange);
-  if (!Number.isFinite(curvature) || curvature <= 1e-12) return identity(inverse.length);
-  const size = inverse.length;
-  const rho = 1 / curvature;
-  const left = Array.from({ length: size }, (_, row) =>
-    Array.from({ length: size }, (_, column) =>
-      (row === column ? 1 : 0) - rho * step[row] * gradientChange[column],
-    ),
-  );
-  const right = Array.from({ length: size }, (_, row) =>
-    Array.from({ length: size }, (_, column) =>
-      (row === column ? 1 : 0) - rho * gradientChange[row] * step[column],
-    ),
-  );
-  const intermediate = left.map((row) =>
-    Array.from({ length: size }, (_, column) =>
-      row.reduce((sum, value, index) => sum + value * inverse[index][column], 0),
-    ),
-  );
-  return intermediate.map((row, rowIndex) =>
-    Array.from({ length: size }, (_, column) =>
-      row.reduce((sum, value, index) => sum + value * right[index][column], 0) +
-      rho * step[rowIndex] * step[column],
-    ),
-  );
+  return negGrad;
 }
 
 export function trainLogisticHazard(examples, featureNames, options = {}) {
-  if (!Array.isArray(examples) || examples.length === 0) throw new Error("Training examples are required");
-  const eventCount = examples.filter((example) => example.type === "event_interval").length;
-  if (eventCount === 0) throw new Error("At least one confirmed event interval is required");
-  const lambda = options.lambda ?? 2;
+  if (!Array.isArray(examples) || examples.length === 0) {
+    throw new Error("Training examples are required");
+  }
+  const eventCount = examples.filter((ex) => ex.type === "event_interval").length;
+  if (eventCount === 0) {
+    throw new Error("At least one confirmed event interval is required");
+  }
+  const baseLambda = options.lambda ?? 2;
   const maxIterations = options.maxIterations ?? 2500;
   const gradientTolerance = options.gradientTolerance ?? 1e-5;
   const objectiveTolerance = options.objectiveTolerance ?? 1e-10;
   const initialStep = options.initialStep ?? options.learningRate ?? 1;
   const hessianStep = options.hessianStep ?? 1e-4;
   const standardizedFeatureClip =
-    options.standardizedFeatureClip ??
-    DEFAULT_STANDARDIZED_FEATURE_CLIP;
+    options.standardizedFeatureClip ?? DEFAULT_STANDARDIZED_FEATURE_CLIP;
+
+
   if (!Number.isFinite(initialStep) || initialStep <= 0) {
     throw new RangeError("Optimizer initial step must be positive");
   }
@@ -351,12 +266,10 @@ export function trainLogisticHazard(examples, featureNames, options = {}) {
   if (!Number.isFinite(hessianStep) || hessianStep <= 0) {
     throw new RangeError("Numerical Hessian step must be positive");
   }
-  if (
-    !Number.isFinite(standardizedFeatureClip) ||
-    standardizedFeatureClip <= 0
-  ) {
+  if (!Number.isFinite(standardizedFeatureClip) || standardizedFeatureClip <= 0) {
     throw new RangeError("Standardized feature clip must be positive");
   }
+
   const configuredPriors = options.coefficientPriors ?? {};
   const featureSupport = assessFeatureSupport(
     examples,
@@ -364,181 +277,133 @@ export function trainLogisticHazard(examples, featureNames, options = {}) {
     options.featureSupportPolicy ?? DEFAULT_FEATURE_SUPPORT_POLICY,
   );
   const activeFeatureIndices = featureSupport.features
-    .filter((feature) => feature.status === "active")
-    .map((feature) => feature.feature_index);
-  const activeFeatureNames = activeFeatureIndices.map(
-    (index) => featureNames[index],
+    .filter((f) => f.status === "active")
+    .map((f) => f.feature_index);
+  const activeFeatureNames = activeFeatureIndices.map((i) => featureNames[i]);
+  const projectRow = (row) => activeFeatureIndices.map((i) => row[i]);
+  const fittedExamples = examples.map((ex) =>
+    ex.type === "event_interval"
+      ? { ...ex, rows: ex.rows.map(projectRow) }
+      : { ...ex, row: projectRow(ex.row) },
   );
-  const projectRow = (row) => activeFeatureIndices.map((index) => row[index]);
-  const fittedExamples = examples.map((example) =>
-    example.type === "event_interval"
-      ? {
-        ...example,
-        rows: example.rows.map(projectRow),
-      }
-      : {
-        ...example,
-        row: projectRow(example.row),
-      }
-  );
-  const {
-    means: activeMeans,
-    scales: activeScales,
-  } = standardization(fittedExamples, activeFeatureNames.length);
-  const activeRawCoefficientPriors = [
-    0,
-    ...activeFeatureNames.map((name) => Number(configuredPriors[name] ?? 0)),
-  ];
-  const activeCoefficientPriors = [
-    0,
-    ...activeRawCoefficientPriors.slice(1).map((value, index) =>
-      value * activeScales[index]
-    ),
-  ];
-  const totalRows = examples.reduce((sum, example) => sum + (example.rows?.length ?? 1), 0);
-  const prevalence = clamp(eventCount / totalRows, 1e-5, 1 - 1e-5);
-  const activeWeights = [...activeCoefficientPriors];
-  activeWeights[0] = Math.log(prevalence / (1 - prevalence));
-  let inverseHessian = identity(activeWeights.length);
-  let state = objectiveAndGradient(
+
+  const scaleNorm = Math.max(1, examples.length);
+  const lambda = baseLambda > 0
+    ? baseLambda * Math.max(1, activeFeatureNames.length / Math.max(1, eventCount))
+    : 0;
+
+  const { means: activeMeans, scales: activeScales } = standardization(
     fittedExamples,
-    activeWeights,
+    activeFeatureNames.length,
+  );
+  const activePriors = [
+    0,
+    ...activeFeatureNames.map((name, i) => Number(configuredPriors[name] ?? 0) * activeScales[i]),
+  ];
+
+  const totalRows = fittedExamples.reduce((sum, ex) => sum + (ex.rows?.length ?? 1), 0);
+  const prevalence = clamp(eventCount / Math.max(1, totalRows), 1e-5, 1 - 1e-5);
+  const activeWeights = [...activePriors];
+  activeWeights[0] = Math.log(prevalence / (1 - prevalence));
+
+  const prepared = buildPrepared(
+    fittedExamples,
     activeMeans,
     activeScales,
-    lambda,
-    activeCoefficientPriors,
     standardizedFeatureClip,
   );
+
+  let state = evaluate(prepared, activeWeights, lambda, activePriors, true);
   let iterations = 0;
-  let converged = norm(state.gradient) <= gradientTolerance;
+  let gradNorm = norm(state.grad) / scaleNorm;
+  let converged = gradNorm <= gradientTolerance;
   let stopReason = converged ? "gradient_tolerance" : "max_iterations";
 
   while (!converged && iterations < maxIterations) {
-    let direction = matrixVector(inverseHessian, state.gradient).map((value) => -value);
-    if (!direction.every(Number.isFinite) || dot(state.gradient, direction) >= 0) {
-      inverseHessian = identity(activeWeights.length);
-      direction = state.gradient.map((value) => -value);
-    }
-    const directionalDerivative = dot(state.gradient, direction);
-    let stepSize = initialStep;
-    let candidate = null;
-    let candidateState = null;
-    while (stepSize >= 1e-12) {
-      candidate = activeWeights.map(
-        (value, index) => value + stepSize * direction[index],
-      );
-      candidateState = objectiveAndGradient(
-        fittedExamples,
-        candidate,
-        activeMeans,
-        activeScales,
-        lambda,
-        activeCoefficientPriors,
-        standardizedFeatureClip,
-      );
+    const dir = newtonDirection(state.hess, state.grad);
+    const dirDeriv = dot(state.grad, dir);
+    let step = 1;
+    let nextWeights = null;
+    let nextEval = null;
+    while (step >= 1e-12) {
+      nextWeights = activeWeights.map((v, i) => v + step * dir[i]);
+      nextEval = evaluate(prepared, nextWeights, lambda, activePriors, false);
       if (
-        Number.isFinite(candidateState.objective) &&
-        candidateState.objective <= state.objective + 1e-4 * stepSize * directionalDerivative
+        Number.isFinite(nextEval.nll) &&
+        nextEval.nll <= state.nll + 1e-4 * step * dirDeriv
       ) {
         break;
       }
-      stepSize /= 2;
+      step *= 0.5;
     }
-    if (stepSize < 1e-12 || !candidateState) {
+    if (step < 1e-12 || !nextEval) {
       stopReason = "line_search_failed";
       break;
     }
-    const parameterStep = candidate.map(
-      (value, index) => value - activeWeights[index],
-    );
-    const gradientChange = candidateState.gradient.map(
-      (value, index) => value - state.gradient[index],
-    );
-    inverseHessian = bfgsInverseUpdate(inverseHessian, parameterStep, gradientChange);
-    const objectiveChange = Math.abs(state.objective - candidateState.objective);
-    activeWeights.splice(0, activeWeights.length, ...candidate);
-    state = candidateState;
+    const objChange = Math.abs(state.nll - nextEval.nll) / scaleNorm;
+    activeWeights.splice(0, activeWeights.length, ...nextWeights);
+    state = evaluate(prepared, activeWeights, lambda, activePriors, true);
     iterations += 1;
-    const gradientNorm = norm(state.gradient);
-    if (gradientNorm <= gradientTolerance) {
+    gradNorm = norm(state.grad) / scaleNorm;
+    if (gradNorm <= gradientTolerance) {
       converged = true;
       stopReason = "gradient_tolerance";
     } else if (
-      objectiveChange <= objectiveTolerance * (1 + Math.abs(state.objective)) &&
-      gradientNorm <= Math.max(gradientTolerance * 10, 1e-4)
+      objChange <= objectiveTolerance * (1 + Math.abs(state.nll / scaleNorm)) &&
+      gradNorm <= Math.max(gradientTolerance * 10, 1e-4)
     ) {
       converged = true;
       stopReason = "objective_tolerance";
     }
   }
 
-  const hessian = numericalObservedHessian(
-    fittedExamples,
-    activeWeights,
-    activeMeans,
-    activeScales,
-    lambda,
-    activeCoefficientPriors,
-    hessianStep,
-    standardizedFeatureClip,
-  );
-  const inverseResult = invertSymmetricPositiveDefinite(hessian);
-  const means = featureNames.map((_, index) => {
-    const activeIndex = activeFeatureIndices.indexOf(index);
-    return activeIndex === -1 ? 0 : activeMeans[activeIndex];
+  const inverseResult = invertSPD(state.hess);
+  const means = featureNames.map((_, i) => {
+    const ai = activeFeatureIndices.indexOf(i);
+    return ai === -1 ? 0 : activeMeans[ai];
   });
-  const scales = featureNames.map((_, index) => {
-    const activeIndex = activeFeatureIndices.indexOf(index);
-    return activeIndex === -1 ? 1 : activeScales[activeIndex];
+  const scales = featureNames.map((_, i) => {
+    const ai = activeFeatureIndices.indexOf(i);
+    return ai === -1 ? 1 : activeScales[ai];
   });
   const rawCoefficientPriors = [
     0,
-    ...featureNames.map((name, index) =>
-      activeFeatureIndices.includes(index)
-        ? Number(configuredPriors[name] ?? 0)
-        : 0
+    ...featureNames.map((name, i) =>
+      activeFeatureIndices.includes(i) ? Number(configuredPriors[name] ?? 0) : 0,
     ),
   ];
   const coefficientPriors = rawCoefficientPriors.map(
-    (value, index) => index === 0 ? value : value * scales[index - 1],
+    (v, i) => (i === 0 ? v : v * scales[i - 1]),
   );
   const weights = [
     activeWeights[0],
-    ...featureNames.map((_, index) => {
-      const activeIndex = activeFeatureIndices.indexOf(index);
-      return activeIndex === -1 ? 0 : activeWeights[activeIndex + 1];
+    ...featureNames.map((_, i) => {
+      const ai = activeFeatureIndices.indexOf(i);
+      return ai === -1 ? 0 : activeWeights[ai + 1];
     }),
   ];
   const covariance = inverseResult
-    ? Array.from(
-      { length: featureNames.length + 1 },
-      (_, fullRow) =>
-        Array.from({ length: featureNames.length + 1 }, (_, fullColumn) => {
-          const activeRow = fullRow === 0
-            ? 0
-            : activeFeatureIndices.indexOf(fullRow - 1) + 1;
-          const activeColumn = fullColumn === 0
-            ? 0
-            : activeFeatureIndices.indexOf(fullColumn - 1) + 1;
-          if (activeRow === 0 && fullRow !== 0) return 0;
-          if (activeColumn === 0 && fullColumn !== 0) return 0;
-          return inverseResult.inverse[activeRow][activeColumn];
+    ? Array.from({ length: featureNames.length + 1 }, (_, fullRow) =>
+        Array.from({ length: featureNames.length + 1 }, (_, fullCol) => {
+          const ar = fullRow === 0 ? 0 : activeFeatureIndices.indexOf(fullRow - 1) + 1;
+          const ac = fullCol === 0 ? 0 : activeFeatureIndices.indexOf(fullCol - 1) + 1;
+          if ((ar === 0 && fullRow !== 0) || (ac === 0 && fullCol !== 0)) return 0;
+          return inverseResult.inverse[ar][ac];
         }),
-    )
+      )
     : null;
   const uncertainty = inverseResult
     ? {
-      status: "available",
-      method: "inverse_observed_numerical_hessian",
-      hessian_step: hessianStep,
-      condition_estimate: inverseResult.conditionEstimate,
-    }
+        status: "available",
+        method: "inverse_observed_analytical_hessian",
+        condition_estimate: inverseResult.conditionEstimate,
+      }
     : {
-      status: "unavailable",
-      method: "inverse_observed_numerical_hessian",
-      hessian_step: hessianStep,
-      reason: "observed_hessian_not_positive_definite_or_singular",
-    };
+        status: "unavailable",
+        method: "inverse_observed_analytical_hessian",
+        reason: "observed_hessian_not_positive_definite_or_singular",
+      };
+
   const trained = {
     family: "ridge_logistic_discrete_time_hazard",
     feature_names: featureNames,
@@ -553,13 +418,10 @@ export function trainLogisticHazard(examples, featureNames, options = {}) {
     coefficient_priors: coefficientPriors,
     feature_support: {
       ...featureSupport,
-      features: featureSupport.features.map((feature) => ({
-        ...feature,
-        configured_raw_prior: Number(
-          configuredPriors[feature.feature_name] ?? 0,
-        ),
-        applied_raw_prior:
-          rawCoefficientPriors[feature.feature_index + 1],
+      features: featureSupport.features.map((f) => ({
+        ...f,
+        configured_raw_prior: Number(configuredPriors[f.feature_name] ?? 0),
+        applied_raw_prior: rawCoefficientPriors[f.feature_index + 1],
       })),
     },
     feature_transform: {
@@ -569,10 +431,10 @@ export function trainLogisticHazard(examples, featureNames, options = {}) {
     iterations,
     converged,
     stop_reason: stopReason,
-    objective: state.objective,
-    gradient_norm: norm(state.gradient),
+    objective: state.nll / scaleNorm,
+    gradient_norm: gradNorm,
     optimizer: {
-      method: "bfgs_backtracking",
+      method: "newton_cholesky_analytical",
       initial_step: initialStep,
       gradient_tolerance: gradientTolerance,
       objective_tolerance: objectiveTolerance,
@@ -616,9 +478,9 @@ export function predictHazard(model, row) {
     };
   }
   let variance = 0;
-  for (let left = 0; left < x.length; left += 1) {
-    for (let right = 0; right < x.length; right += 1) {
-      variance += x[left] * (model.covariance?.[left]?.[right] ?? 0) * x[right];
+  for (let l = 0; l < x.length; l += 1) {
+    for (let r = 0; r < x.length; r += 1) {
+      variance += x[l] * (model.covariance?.[l]?.[r] ?? 0) * x[r];
     }
   }
   const standardError = Math.sqrt(Math.max(0, variance));

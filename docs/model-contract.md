@@ -20,23 +20,21 @@ Node.js (`portable-model/1`, `ridge_logistic_hazard/1`).
   assertions (delayed daily-ledger absence); uncovered or pending-review hours are
   censored, never treated as negatives.
 
-## Feature Schema (`reset-features/0.3.2`, 14 Features)
+## Feature Schema (`reset-features/0.3.3`, 8 Features)
 
 All features use only signals with `available_at <= knowledge_cutoff`, collapsed by
 `independence_group_id` so reposts/quotes do not inflate counts:
 
-- **Periodic baseline (8):** 2nd-order Fourier harmonics for hour-of-day (`tod_sin1`,
-  `tod_cos1`, `tod_sin2`, `tod_cos2`) and hour-of-week (`tow_sin1`, `tow_cos1`,
-  `tow_sin2`, `tow_cos2`).
-- **Renewal / recurrence (2):** `log_hours_since_last_reset` and `hours_since_last_reset_capped`
-  anchored to the latest eligible confirmed outcome available at cutoff.
-- **Intelligence & context (4):**
-  - `official_intent_decay`: recency-decayed official reset intent (excluding statements
-    handled directly by authority-timing mixture).
+- **Periodic baseline (4):** 2nd-order Fourier harmonics for hour-of-day (`daily_sin_1`,
+  `daily_cos_1`, `daily_sin_2`, `daily_cos_2`).
+- **Renewal / recurrence (1):** `renewal_periodic_kernel` — monotonic causal renewal
+  pressure `age / (age + max(1, characteristic))` anchored to median prior inter-event
+  interval (`168h` fallback when `< 2` outcomes exist).
+- **Intelligence & context (3):**
+  - `asserted_time_overlap`: overlap between slot and non-conditioned asserted reset windows.
   - `official_incident_decay`: recency-decayed unrecovered Codex incidents and experience
     issues (`impact.kind !== "recovery"`, weighted `1.0` for official/authority and `0.5`
     for other context, taking max per `independence_group_id`).
-  - `asserted_time_overlap`: overlap between slot and non-conditioned asserted reset windows.
   - `competitor_model_release_decay`: maximum recency-decayed non-rumor competitor
     model/limit release signal (e.g., Anthropic/Claude/Google DeepMind).
 

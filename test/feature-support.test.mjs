@@ -146,3 +146,30 @@ test("perfectly collinear supported features keep one deterministic representati
     predictHazard(model, [0.5, 1e9]).probability,
   );
 });
+
+test("Fourier harmonic pairs preserve support across 00:00 and 12:00 UTC zero-crossings", () => {
+  const examples = [
+    { type: "event_interval", rows: [[0, 1]], exposures: [1] },
+    { type: "event_interval", rows: [[1.2246467991473532e-16, -1]], exposures: [1] },
+    { type: "event_interval", rows: [[1, 0]], exposures: [1] },
+    ...Array.from({ length: 24 }, (_, i) => ({
+      type: "negative",
+      row: i % 3 === 0 ? [0, 1] : i % 3 === 1 ? [1.2246467991473532e-16, -1] : [1, 0],
+    })),
+  ];
+  const model = trainLogisticHazard(
+    examples,
+    ["daily_sin_1", "daily_cos_1"],
+    {
+      lambda: 2,
+      maxIterations: 200,
+      featureSupportPolicy: policy,
+    },
+  );
+  assert.deepEqual(
+    model.feature_support.active_features,
+    ["daily_sin_1", "daily_cos_1"],
+  );
+  assert.equal(model.feature_support.features[0].positive_nonzero_event_count, 3);
+  assert.equal(model.feature_support.features[1].positive_nonzero_event_count, 3);
+});
