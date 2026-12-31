@@ -43,7 +43,11 @@ import {
   modelVersionFor,
 } from "../src/model/contract.mjs";
 import { assessPredictionIntegrity } from "../src/model/prediction-integrity.mjs";
-import { AS_OF_MODE } from "../src/model/as-of.mjs";
+import {
+  AS_OF_MODE,
+  latestSignalsAsOf,
+  outcomeAvailableAt,
+} from "../src/model/as-of.mjs";
 import { COVERAGE_AS_OF_MODE } from "../src/model/coverage-as-of.mjs";
 import {
   adequateCoverageAssertionsAsOf,
@@ -1772,4 +1776,166 @@ test("log-space interval-censored likelihood avoids underflow dropping and overf
     assert.ok(Number.isFinite(m.objective), `objective must be finite for intercept=${intercept}`);
     assert.ok(Number.isFinite(m.gradient_norm), `gradient_norm must be finite for intercept=${intercept}`);
   }
+});
+
+test("daily Fourier harmonics align to America/Los_Angeles DST transitions", () => {
+  const baseArgs = {
+    signals: [],
+    outcomes: [],
+    observations: [],
+    confirmationIdentityIds: new Set(["person_tibo_sottiaux"]),
+    expectedExtractor: extractorContract(modelConfig()),
+    targetScope: modelConfig().target,
+  };
+  const featureNames = ["daily_sin_1", "daily_cos_1", "daily_sin_2", "daily_cos_2"];
+  // 2026 US DST spring-forward: 2026-03-08T10:00:00Z (02:00 PST -> 03:00 PDT)
+  const beforeSpring = featureVectorAt({
+    ...baseArgs,
+    knowledgeCutoff: "2026-03-07T18:00:00.000Z", // 10:00 PST
+    targetTime: "2026-03-07T18:00:00.000Z",
+  }).features;
+  const afterSpring = featureVectorAt({
+    ...baseArgs,
+    knowledgeCutoff: "2026-03-08T17:00:00.000Z", // 10:00 PDT
+    targetTime: "2026-03-08T17:00:00.000Z",
+  }).features;
+  // 2026 US DST fall-back: 2026-11-01T09:00:00Z (02:00 PDT -> 01:00 PST)
+  const beforeFall = featureVectorAt({
+    ...baseArgs,
+    knowledgeCutoff: "2026-10-31T17:00:00.000Z", // 10:00 PDT
+    targetTime: "2026-10-31T17:00:00.000Z",
+  }).features;
+  const afterFall = featureVectorAt({
+    ...baseArgs,
+    knowledgeCutoff: "2026-11-01T18:00:00.000Z", // 10:00 PST
+    targetTime: "2026-11-01T18:00:00.000Z",
+  }).features;
+
+  const expectedAngle = (2 * Math.PI * 10) / 24;
+  for (const name of featureNames) {
+    assert.ok(Math.abs(beforeSpring[name] - afterSpring[name]) < 1e-12, `${name} spring DST mismatch`);
+    assert.ok(Math.abs(beforeFall[name] - afterFall[name]) < 1e-12, `${name} fall DST mismatch`);
+  }
+  assert.ok(Math.abs(beforeSpring.daily_sin_1 - Math.sin(expectedAngle)) < 1e-12);
+  assert.ok(Math.abs(beforeSpring.daily_cos_1 - Math.cos(expectedAngle)) < 1e-12);
+});
+
+test("renewal_periodic_kernel uses von Mises periodic peak and trough", () => {
+  const cfg = modelConfig();
+  const expectedExtractor = extractorContract(cfg);
+  const source = observation("vm-source", {
+    publishedAt: "2025-12-01T00:00:00.000Z",
+    firstSeenAt: "2025-12-01T00:00:00.000Z",
+  });
+  const vmSignal = signal("vm-source", source, {
+    availableAt: source.data.first_seen_at,
+  });
+  // Two outcomes 168h apart: midpoints at 2026-01-01T12:00Z and 2026-01-08T12:00Z.
+  const e1 = outcome("vm1", source, {
+    start: "2026-01-01T11:00:00.000Z",
+    end: "2026-01-01T13:00:00.000Z",
+  }, "2026-01-01T13:00:00.000Z");
+  const e2 = outcome("vm2", source, {
+    start: "2026-01-08T11:00:00.000Z",
+    end: "2026-01-08T13:00:00.000Z",
+  }, "2026-01-08T13:00:00.000Z");
+  const base = {
+    signals: [vmSignal],
+    outcomes: [e1, e2],
+    observations: [source],
+    confirmationIdentityIds: new Set(["person_tibo_sottiaux"]),
+    expectedExtractor,
+    targetScope: cfg.target,
+  };
+
+  const atHalfPeriod = featureVectorAt({
+    ...base,
+    knowledgeCutoff: "2026-01-12T00:00:00.000Z",
+    targetTime: "2026-01-12T00:00:00.000Z", // 84h after last midpoint
+  }).features.renewal_periodic_kernel;
+  const atFullPeriod = featureVectorAt({
+    ...base,
+    knowledgeCutoff: "2026-01-15T12:00:00.000Z",
+    targetTime: "2026-01-15T12:00:00.000Z", // 168h after last midpoint
+  }).features.renewal_periodic_kernel;
+  const withNone = featureVectorAt({
+    ...base,
+    outcomes: [],
+    knowledgeCutoff: "2026-01-15T12:00:00.000Z",
+    targetTime: "2026-01-15T12:00:00.000Z",
+  }).features.renewal_periodic_kernel;
+
+  assert.equal(withNone, 0);
+  assert.ok(Math.abs(atHalfPeriod - Math.exp(-4)) < 1e-12);
+  assert.ok(Math.abs(atFullPeriod - 1.0) < 1e-12);
+});
+
+test("SYNTHETIC_REPLAY preserves post-reprocess revision>1 causal clocks without loosening ARCHIVE_REPLAY", () => {
+  const reprocessedConfirmed = {
+    record_id: "out_reproc",
+    revision: 2,
+    supersedes: "out_reproc@1",
+    created_at: "2026-07-25T12:00:00.000Z",
+    data: {
+      status: "confirmed",
+      known_at: "2026-07-25T12:00:00.000Z",
+      replay_available_at: null,
+      occurred_time_range: {
+        start: "2026-07-01T03:00:00.000Z",
+        end: "2026-07-01T04:00:00.000Z",
+      },
+    },
+  };
+  const reprocessedCancelled = {
+    record_id: "out_cancel",
+    revision: 2,
+    supersedes: "out_cancel@1",
+    created_at: "2026-07-26T12:00:00.000Z",
+    data: {
+      status: "rejected",
+      known_at: "2026-07-26T12:00:00.000Z",
+      replay_available_at: null,
+      occurred_time_range: null,
+    },
+  };
+
+  assert.equal(
+    outcomeAvailableAt(reprocessedConfirmed, AS_OF_MODE.LIVE),
+    "2026-07-25T12:00:00.000Z",
+  );
+  assert.equal(
+    outcomeAvailableAt(reprocessedConfirmed, AS_OF_MODE.ARCHIVE_REPLAY),
+    "2026-07-25T12:00:00.000Z",
+  );
+  assert.equal(
+    outcomeAvailableAt(reprocessedConfirmed, AS_OF_MODE.SYNTHETIC_REPLAY),
+    "2026-07-01T04:00:00.000Z",
+  );
+  // Future cancellation with no occurred_time_range still stays at known_at.
+  assert.equal(
+    outcomeAvailableAt(reprocessedCancelled, AS_OF_MODE.SYNTHETIC_REPLAY),
+    "2026-07-26T12:00:00.000Z",
+  );
+
+  const reExtractedSignal = {
+    record_id: "sig_reproc",
+    revision: 2,
+    created_at: "2026-07-25T12:00:00.000Z",
+    data: {
+      available_at: "2026-07-25T12:00:00.000Z",
+      provenance: {
+        first_seen_at: "2026-07-01T04:05:00.000Z",
+        source_published_at: "2026-07-01T03:00:00.000Z",
+      },
+    },
+  };
+  const cutoff = "2026-07-02T00:00:00.000Z";
+  assert.equal(latestSignalsAsOf([reExtractedSignal], cutoff, AS_OF_MODE.LIVE).length, 0);
+  assert.equal(latestSignalsAsOf([reExtractedSignal], cutoff, AS_OF_MODE.ARCHIVE_REPLAY).length, 0);
+  assert.equal(latestSignalsAsOf([reExtractedSignal], cutoff, AS_OF_MODE.SYNTHETIC_REPLAY).length, 1);
+  // Respect causal arrival time: before first_seen_at it is not visible even in SYNTHETIC_REPLAY.
+  assert.equal(
+    latestSignalsAsOf([reExtractedSignal], "2026-07-01T03:30:00.000Z", AS_OF_MODE.SYNTHETIC_REPLAY).length,
+    0,
+  );
 });

@@ -78,6 +78,11 @@ function latestByAvailability(records, cutoff, availableAt, { requireCreatedAt =
 
 export function outcomeAvailableAt(outcome, mode = AS_OF_MODE.LIVE) {
   assertAsOfMode(mode);
+  if (mode === AS_OF_MODE.SYNTHETIC_REPLAY) {
+    return outcome.data.replay_available_at ??
+      outcome.data.occurred_time_range?.end ??
+      outcome.data.known_at;
+  }
   // Only an initial adjudication may use an attested historical replay clock.
   // Corrections and policy/config/extractor-driven revisions become available
   // when that revision was actually adjudicated, even if they retain a stale
@@ -88,12 +93,15 @@ export function outcomeAvailableAt(outcome, mode = AS_OF_MODE.LIVE) {
   if (mode === AS_OF_MODE.ARCHIVE_REPLAY) {
     return outcome.data.replay_available_at ?? outcome.data.known_at;
   }
-  if (mode === AS_OF_MODE.SYNTHETIC_REPLAY) {
-    return outcome.data.replay_available_at ??
-      outcome.data.occurred_time_range?.end ??
-      outcome.data.known_at;
-  }
   return outcome.data.known_at;
+}
+
+export function signalAvailableAt(signal, mode = AS_OF_MODE.LIVE) {
+  assertAsOfMode(mode);
+  if (mode === AS_OF_MODE.SYNTHETIC_REPLAY) {
+    return signal.data.provenance?.first_seen_at ?? signal.data.available_at;
+  }
+  return signal.data.available_at;
 }
 
 export function latestOutcomesAsOf(records, cutoff, mode = AS_OF_MODE.LIVE) {
@@ -126,7 +134,11 @@ export function latestSignalsAsOf(records, cutoff, mode = AS_OF_MODE.LIVE) {
   // The archive importer may attest the first normalized revision to an earlier
   // model-usable time while retaining the real canonical created_at. Later
   // corrections carry their real correction time in available_at.
-  return latestByAvailability(records, cutoff, (signal) => signal.data.available_at);
+  return latestByAvailability(
+    records,
+    cutoff,
+    (signal) => signalAvailableAt(signal, mode),
+  );
 }
 
 export function latestObservationsAsOf(records, cutoff, mode = AS_OF_MODE.LIVE) {

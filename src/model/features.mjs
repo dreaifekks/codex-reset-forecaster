@@ -20,6 +20,7 @@ import {
   latestOutcomesAsOf,
   latestSignalsAsOf,
   outcomeAvailableAt,
+  signalAvailableAt,
 } from "./as-of.mjs";
 import {
   COVERAGE_AS_OF_MODE,
@@ -84,6 +85,22 @@ function rangeMidpoint(range) {
   return new Date(rangeMidpointMs(range));
 }
 
+function nthSundayOfMonth(year, monthIndex, n) {
+  const firstDay = new Date(Date.UTC(year, monthIndex, 1)).getUTCDay();
+  return 1 + ((7 - firstDay) % 7) + (n - 1) * 7;
+}
+
+// Fast pure-arithmetic America/Los_Angeles local hours (US DST rules, 2007+):
+// PDT (UTC-7) from 2nd Sunday in March 10:00 UTC to 1st Sunday in Nov 09:00 UTC.
+function pacificLocalHours(utcMs) {
+  const year = new Date(utcMs).getUTCFullYear();
+  const dstStartMs = Date.UTC(year, 2, nthSundayOfMonth(year, 2, 2), 10, 0, 0);
+  const dstEndMs = Date.UTC(year, 10, nthSundayOfMonth(year, 10, 1), 9, 0, 0);
+  const offsetHours = utcMs >= dstStartMs && utcMs < dstEndMs ? -7 : -8;
+  const local = new Date(utcMs + offsetHours * 3_600_000);
+  return local.getUTCHours() + local.getUTCMinutes() / 60;
+}
+
 function renewalPressure(targetHours, outcomeMidHours) {
   let count = 0;
   let lastHour = -Infinity;
@@ -106,7 +123,8 @@ function renewalPressure(targetHours, outcomeMidHours) {
       ? intervals[mid]
       : 0.5 * (intervals[mid - 1] + intervals[mid]);
   }
-  return age / (age + Math.max(1, characteristic));
+  const period = Math.max(1, characteristic);
+  return Math.exp(2 * (Math.cos((2 * Math.PI * age) / period) - 1));
 }
 
 function independentLatest(signals) {
@@ -258,7 +276,7 @@ export function prepareAsOfFeatureContext({
   );
   const knownSignals = independentLatest(
     signalRecords.filter((signal) =>
-      Date.parse(signal.data.available_at) <= cutoffMs &&
+      Date.parse(signalAvailableAt(signal, asOfMode)) <= cutoffMs &&
       !excludedIndependenceGroupIds.has(signal.data.provenance.independence_group_id) &&
       !(signal.data.observation_refs ?? []).some((ref) =>
         excludedSourceRecordIds.has(ref.record_id),
@@ -406,7 +424,7 @@ export function featureVectorForPreparedTarget(context, targetTime) {
       activeResetTimingSignals.add(entry.signal);
     }
   }
-  const dailyAngle = (2 * Math.PI * (target.getUTCHours() + target.getUTCMinutes() / 60)) / 24;
+  const dailyAngle = (2 * Math.PI * pacificLocalHours(targetMs)) / 24;
   const incidentByGroup = new Map();
   const recentSignals = [];
   let competitorReleaseDecay = 0;

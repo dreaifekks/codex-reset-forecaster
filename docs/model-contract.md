@@ -25,11 +25,13 @@ Node.js (`portable-model/1`, `ridge_logistic_hazard/1`).
 All features use only signals with `available_at <= knowledge_cutoff`, collapsed by
 `independence_group_id` so reposts/quotes do not inflate counts:
 
-- **Periodic baseline (4):** 2nd-order Fourier harmonics for hour-of-day (`daily_sin_1`,
-  `daily_cos_1`, `daily_sin_2`, `daily_cos_2`).
-- **Renewal / recurrence (1):** `renewal_periodic_kernel` — monotonic causal renewal
-  pressure `age / (age + max(1, characteristic))` anchored to median prior inter-event
-  interval (`168h` fallback when `< 2` outcomes exist).
+- **Periodic baseline (4):** 2nd-order Fourier harmonics for `America/Los_Angeles`
+  DST-aware local hour-of-day (`daily_sin_1`, `daily_cos_1`, `daily_sin_2`,
+  `daily_cos_2`).
+- **Renewal / recurrence (1):** `renewal_periodic_kernel` — causal von Mises periodic
+  phase kernel `exp(2 * (cos(2 * pi * age / period) - 1))` anchored to median prior
+  inter-event interval (`168h` fallback when `< 2` outcomes exist; `0` when no prior
+  outcome or `age <= 0`).
 - **Intelligence & context (3):**
   - `asserted_time_overlap`: overlap between slot and non-conditioned asserted reset windows.
   - `official_incident_decay`: recency-decayed unrecovered Codex incidents and experience
