@@ -1,6 +1,6 @@
 # Implementation status
 
-Maps core requirements to current code and contract versions (`0.9.4`).
+Maps core requirements to current code and contract versions (`0.9.5`).
 
 | Area | Current implementation | Verification |
 | --- | --- | --- |
