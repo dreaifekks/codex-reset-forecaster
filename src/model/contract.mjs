@@ -44,6 +44,8 @@ export function modelContractHash(config) {
     timezone_database_version: config.timezone_database_version,
     extractor: extractorContract(config),
     feature_names: FEATURE_NAMES,
+    feature_operator_semantics:
+      "pacific-dst-daily-harmonics+von-mises-renewal-kappa2/1",
     outcome_coverage_providers: config.model.outcome_coverage_providers,
     outcome_coverage_adequacy: "negative_label_eligible",
     outcome_label_policy_version: OUTCOME_LABEL_POLICY_VERSION,
@@ -52,7 +54,10 @@ export function modelContractHash(config) {
       live_outcome_clock: "known_at",
       archive_outcome_clock: "replay_available_at_or_known_at",
       synthetic_outcome_clock:
-        "replay_available_at_or_occurred_range_end_or_known_at",
+        "confirmed_replay_available_at_or_occurred_range_end_else_known_at",
+      synthetic_observation_clock: "initial_first_seen_at_then_fetch_time",
+      synthetic_signal_clock:
+        "single_initial_confirmed_ref_first_seen_at_else_available_at",
       archive_observation_clock: "attested_initial_availability_then_fetch_time",
       archive_signal_clock: "available_at",
       live_coverage_clock: "asserted_at",
@@ -102,7 +107,7 @@ export function trainingAlgorithmSignature(config) {
   return hashLabel({
     model_contract_hash: modelContractHash(config),
     trainer: "discrete-time-survival/0.3.2",
-    feature_builder: "dual-clock-as-of-purged-label-sources/3",
+    feature_builder: "dual-clock-as-of-purged-label-sources/4",
   });
 }
 

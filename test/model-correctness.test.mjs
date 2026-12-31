@@ -45,9 +45,12 @@ import {
 import { assessPredictionIntegrity } from "../src/model/prediction-integrity.mjs";
 import {
   AS_OF_MODE,
+  latestObservationsAsOf,
+  latestOutcomesAsOf,
   latestSignalsAsOf,
   outcomeAvailableAt,
 } from "../src/model/as-of.mjs";
+import { selectAuthorityTimingSignalAsOf } from "../src/model/authority-timing.mjs";
 import { COVERAGE_AS_OF_MODE } from "../src/model/coverage-as-of.mjs";
 import {
   adequateCoverageAssertionsAsOf,
@@ -1818,6 +1821,28 @@ test("daily Fourier harmonics align to America/Los_Angeles DST transitions", () 
   }
   assert.ok(Math.abs(beforeSpring.daily_sin_1 - Math.sin(expectedAngle)) < 1e-12);
   assert.ok(Math.abs(beforeSpring.daily_cos_1 - Math.cos(expectedAngle)) < 1e-12);
+
+  // Exact minute boundaries: 2026 spring-forward, 2026 fall-back, and leap-year 2028 spring-forward
+  const angleFor = (utcIso) => {
+    const f = featureVectorAt({
+      ...baseArgs,
+      knowledgeCutoff: utcIso,
+      targetTime: utcIso,
+    }).features;
+    return [f.daily_sin_1, f.daily_cos_1];
+  };
+  const expectLocalTime = (utcIso, localHours) => {
+    const [sin1, cos1] = angleFor(utcIso);
+    const angle = (2 * Math.PI * localHours) / 24;
+    assert.ok(Math.abs(sin1 - Math.sin(angle)) < 1e-12, `${utcIso} sin mismatch`);
+    assert.ok(Math.abs(cos1 - Math.cos(angle)) < 1e-12, `${utcIso} cos mismatch`);
+  };
+  expectLocalTime("2026-03-08T09:59:00.000Z", 1 + 59 / 60); // 01:59 PST
+  expectLocalTime("2026-03-08T10:00:00.000Z", 3);           // 03:00 PDT
+  expectLocalTime("2026-11-01T08:59:00.000Z", 1 + 59 / 60); // 01:59 PDT
+  expectLocalTime("2026-11-01T09:00:00.000Z", 1);           // 01:00 PST
+  expectLocalTime("2028-03-12T09:59:00.000Z", 1 + 59 / 60); // 01:59 PST (leap year)
+  expectLocalTime("2028-03-12T10:00:00.000Z", 3);           // 03:00 PDT (leap year)
 });
 
 test("renewal_periodic_kernel uses von Mises periodic peak and trough", () => {
@@ -1886,16 +1911,34 @@ test("SYNTHETIC_REPLAY preserves post-reprocess revision>1 causal clocks without
       },
     },
   };
-  const reprocessedCancelled = {
+  const confirmedRev1 = {
+    record_id: "out_cancel",
+    revision: 1,
+    supersedes: null,
+    created_at: "2026-07-01T04:00:00.000Z",
+    data: {
+      status: "confirmed",
+      known_at: "2026-07-01T04:00:00.000Z",
+      replay_available_at: "2026-07-01T04:00:00.000Z",
+      occurred_time_range: {
+        start: "2026-07-01T03:00:00.000Z",
+        end: "2026-07-01T04:00:00.000Z",
+      },
+    },
+  };
+  const reprocessedCancelledWithStaleReplay = {
     record_id: "out_cancel",
     revision: 2,
     supersedes: "out_cancel@1",
     created_at: "2026-07-26T12:00:00.000Z",
     data: {
-      status: "rejected",
+      status: "cancelled",
       known_at: "2026-07-26T12:00:00.000Z",
-      replay_available_at: null,
-      occurred_time_range: null,
+      replay_available_at: "2026-07-01T04:00:00.000Z",
+      occurred_time_range: {
+        start: "2026-07-01T03:00:00.000Z",
+        end: "2026-07-01T04:00:00.000Z",
+      },
     },
   };
 
@@ -1911,18 +1954,38 @@ test("SYNTHETIC_REPLAY preserves post-reprocess revision>1 causal clocks without
     outcomeAvailableAt(reprocessedConfirmed, AS_OF_MODE.SYNTHETIC_REPLAY),
     "2026-07-01T04:00:00.000Z",
   );
-  // Future cancellation with no occurred_time_range still stays at known_at.
+  // Later cancelled revision with stale replay_available_at stays at known_at
+  // and must not erase confirmed rev 1 before rev 2's known_at.
   assert.equal(
-    outcomeAvailableAt(reprocessedCancelled, AS_OF_MODE.SYNTHETIC_REPLAY),
+    outcomeAvailableAt(reprocessedCancelledWithStaleReplay, AS_OF_MODE.SYNTHETIC_REPLAY),
     "2026-07-26T12:00:00.000Z",
   );
+  assert.equal(
+    latestOutcomesAsOf(
+      [confirmedRev1, reprocessedCancelledWithStaleReplay],
+      "2026-07-02T00:00:00.000Z",
+      AS_OF_MODE.SYNTHETIC_REPLAY,
+    )[0].data.status,
+    "confirmed",
+  );
+  assert.equal(
+    latestOutcomesAsOf(
+      [confirmedRev1, reprocessedCancelledWithStaleReplay],
+      "2026-07-26T12:00:00.000Z",
+      AS_OF_MODE.SYNTHETIC_REPLAY,
+    )[0].data.status,
+    "cancelled",
+  );
 
-  const reExtractedSignal = {
-    record_id: "sig_reproc",
-    revision: 2,
+  // Eligible rev-1 single-ref signal backdates to provenance.first_seen_at in SYNTHETIC_REPLAY.
+  const eligibleRev1Signal = {
+    record_id: "sig_single",
+    revision: 1,
+    supersedes: null,
     created_at: "2026-07-25T12:00:00.000Z",
     data: {
       available_at: "2026-07-25T12:00:00.000Z",
+      observation_refs: [{ record_id: "obs_1", revision: 1 }],
       provenance: {
         first_seen_at: "2026-07-01T04:05:00.000Z",
         source_published_at: "2026-07-01T03:00:00.000Z",
@@ -1930,12 +1993,148 @@ test("SYNTHETIC_REPLAY preserves post-reprocess revision>1 causal clocks without
     },
   };
   const cutoff = "2026-07-02T00:00:00.000Z";
-  assert.equal(latestSignalsAsOf([reExtractedSignal], cutoff, AS_OF_MODE.LIVE).length, 0);
-  assert.equal(latestSignalsAsOf([reExtractedSignal], cutoff, AS_OF_MODE.ARCHIVE_REPLAY).length, 0);
-  assert.equal(latestSignalsAsOf([reExtractedSignal], cutoff, AS_OF_MODE.SYNTHETIC_REPLAY).length, 1);
-  // Respect causal arrival time: before first_seen_at it is not visible even in SYNTHETIC_REPLAY.
+  assert.equal(latestSignalsAsOf([eligibleRev1Signal], cutoff, AS_OF_MODE.LIVE).length, 0);
+  assert.equal(latestSignalsAsOf([eligibleRev1Signal], cutoff, AS_OF_MODE.ARCHIVE_REPLAY).length, 0);
+  const projected = latestSignalsAsOf([eligibleRev1Signal], cutoff, AS_OF_MODE.SYNTHETIC_REPLAY);
+  assert.equal(projected.length, 1);
+  assert.equal(projected[0].data.available_at, "2026-07-01T04:05:00.000Z");
   assert.equal(
-    latestSignalsAsOf([reExtractedSignal], "2026-07-01T03:30:00.000Z", AS_OF_MODE.SYNTHETIC_REPLAY).length,
+    latestSignalsAsOf([eligibleRev1Signal], "2026-07-01T03:30:00.000Z", AS_OF_MODE.SYNTHETIC_REPLAY).length,
     0,
+  );
+
+  // Multi-ref context signals, edited obs@2 refs, withdrawal revisions, and non-confirmed reset_review must NOT backdate.
+  const multiRefSignal = {
+    ...eligibleRev1Signal,
+    record_id: "sig_multi",
+    data: {
+      ...eligibleRev1Signal.data,
+      observation_refs: [
+        { record_id: "obs_1", revision: 1 },
+        { record_id: "obs_parent", revision: 1 },
+      ],
+    },
+  };
+  const editedRefSignal = {
+    ...eligibleRev1Signal,
+    record_id: "sig_edited_obs",
+    data: {
+      ...eligibleRev1Signal.data,
+      observation_refs: [{ record_id: "obs_1", revision: 2 }],
+    },
+  };
+  const withdrawalRev2 = {
+    ...eligibleRev1Signal,
+    record_id: "sig_single",
+    revision: 2,
+    supersedes: "sig_single@1",
+    data: {
+      ...eligibleRev1Signal.data,
+      extraction: { reset_review: { decision: "pending" } },
+    },
+  };
+  assert.equal(latestSignalsAsOf([multiRefSignal], cutoff, AS_OF_MODE.SYNTHETIC_REPLAY).length, 0);
+  assert.equal(latestSignalsAsOf([editedRefSignal], cutoff, AS_OF_MODE.SYNTHETIC_REPLAY).length, 0);
+  assert.equal(
+    latestSignalsAsOf([eligibleRev1Signal, withdrawalRev2], cutoff, AS_OF_MODE.SYNTHETIC_REPLAY)[0].revision,
+    1,
+  );
+
+  // Edited observations (rev > 1) must use fetched_at/created_at rather than preserved first_seen_at.
+  const obsRev2 = {
+    record_id: "obs_edited",
+    revision: 2,
+    created_at: "2026-07-25T12:00:00.000Z",
+    data: {
+      first_seen_at: "2026-07-01T03:00:00.000Z",
+      fetched_at: "2026-07-25T12:00:00.000Z",
+    },
+  };
+  assert.equal(latestObservationsAsOf([obsRev2], cutoff, AS_OF_MODE.SYNTHETIC_REPLAY).length, 0);
+  assert.equal(
+    latestObservationsAsOf([obsRev2], "2026-07-25T12:00:00.000Z", AS_OF_MODE.SYNTHETIC_REPLAY).length,
+    1,
+  );
+});
+
+test("SYNTHETIC_REPLAY projects effective available_at so a 12:00 contradiction overrides a reprocessed 10:00 support", () => {
+  const cfg = modelConfig();
+  const expectedExtractor = extractorContract(cfg);
+  const supportObs = observation("obs_sup", {
+    publishedAt: "2026-07-01T10:00:00.000Z",
+    firstSeenAt: "2026-07-01T10:00:00.000Z",
+  });
+  const contraObs = observation("obs_con", {
+    publishedAt: "2026-07-01T12:00:00.000Z",
+    firstSeenAt: "2026-07-01T12:00:00.000Z",
+  });
+  const baseSupport = signal("sig_sup", supportObs, {
+    availableAt: "2026-07-01T10:00:00.000Z",
+    phase: "scheduled",
+    stance: "supports",
+    assertedTimeRange: {
+      start: "2026-07-01T18:00:00.000Z",
+      end: "2026-07-01T21:00:00.000Z",
+    },
+    expectedExtractor,
+  });
+  const supportReprocessedLater = {
+    ...baseSupport,
+    revision: 1,
+    supersedes: null,
+    created_at: "2026-12-28T00:00:00.000Z",
+    data: {
+      ...baseSupport.data,
+      available_at: "2026-12-28T00:00:00.000Z",
+      provenance: {
+        ...baseSupport.data.provenance,
+        first_seen_at: "2026-07-01T10:00:00.000Z",
+      },
+    },
+  };
+  const contradiction = signal("sig_con", contraObs, {
+    availableAt: "2026-07-01T12:00:00.000Z",
+    phase: "scheduled",
+    stance: "contradicts",
+    assertedTimeRange: {
+      start: "2026-07-01T18:00:00.000Z",
+      end: "2026-07-01T21:00:00.000Z",
+    },
+    expectedExtractor,
+  });
+
+  const selected = selectAuthorityTimingSignalAsOf({
+    signals: [supportReprocessedLater, contradiction],
+    observations: [supportObs, contraObs],
+    outcomes: [],
+    config: cfg,
+    knowledgeCutoff: "2026-07-01T14:00:00.000Z",
+    horizonStart: "2026-07-01T14:00:00.000Z",
+    asOfMode: AS_OF_MODE.SYNTHETIC_REPLAY,
+  });
+  assert.equal(selected, null, "12:00 contradiction must override 10:00 reprocessed support");
+});
+
+test("assertPortableModel rejects portable model stamped with a pre-upgrade model_contract_hash", () => {
+  const cfg = modelConfig();
+  const currentHash = modelContractHash(cfg);
+  const oldHash = hashLabel({ legacy: "pre-pacific-dst-utc-contract" });
+  assert.notEqual(currentHash, oldHash);
+  const model = buildPortableRidgeModel({
+    weights: new Array(FEATURE_NAMES.length + 1).fill(0),
+    means: new Array(FEATURE_NAMES.length).fill(0),
+    scales: new Array(FEATURE_NAMES.length).fill(1),
+    feature_names: FEATURE_NAMES,
+    feature_schema_version: cfg.feature_schema_version,
+    model_contract_hash: oldHash,
+    config_hash: cfg.config_hash,
+    training_cutoff: "2026-07-01T00:00:00.000Z",
+    trained_at: "2026-07-01T00:00:00.000Z",
+    lambda: cfg.model.lambda,
+    standardized_feature_clip: cfg.model.standardized_feature_clip,
+  });
+  assert.throws(
+    () => assertPortableModel(model, { modelContractHash: currentHash }),
+    /contract/i,
   );
 });

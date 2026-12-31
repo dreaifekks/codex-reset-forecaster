@@ -79,9 +79,15 @@ function latestByAvailability(records, cutoff, availableAt, { requireCreatedAt =
 export function outcomeAvailableAt(outcome, mode = AS_OF_MODE.LIVE) {
   assertAsOfMode(mode);
   if (mode === AS_OF_MODE.SYNTHETIC_REPLAY) {
-    return outcome.data.replay_available_at ??
-      outcome.data.occurred_time_range?.end ??
-      outcome.data.known_at;
+    if (
+      outcome.data?.status === "confirmed" &&
+      Boolean(outcome.data?.occurred_time_range?.end)
+    ) {
+      return outcome.data.replay_available_at ??
+        outcome.data.occurred_time_range.end ??
+        outcome.data.known_at;
+    }
+    return outcome.data.known_at;
   }
   // Only an initial adjudication may use an attested historical replay clock.
   // Corrections and policy/config/extractor-driven revisions become available
@@ -99,7 +105,20 @@ export function outcomeAvailableAt(outcome, mode = AS_OF_MODE.LIVE) {
 export function signalAvailableAt(signal, mode = AS_OF_MODE.LIVE) {
   assertAsOfMode(mode);
   if (mode === AS_OF_MODE.SYNTHETIC_REPLAY) {
-    return signal.data.provenance?.first_seen_at ?? signal.data.available_at;
+    const canBackdate =
+      signal.revision === 1 &&
+      signal.supersedes === null &&
+      Array.isArray(signal.data?.observation_refs) &&
+      signal.data.observation_refs.length === 1 &&
+      signal.data.observation_refs[0]?.revision === 1 &&
+      (
+        !signal.data?.extraction?.reset_review ||
+        signal.data.extraction.reset_review.decision === "confirmed"
+      );
+    if (canBackdate) {
+      return signal.data?.provenance?.first_seen_at ?? signal.data.available_at;
+    }
+    return signal.data.available_at;
   }
   return signal.data.available_at;
 }
@@ -134,11 +153,20 @@ export function latestSignalsAsOf(records, cutoff, mode = AS_OF_MODE.LIVE) {
   // The archive importer may attest the first normalized revision to an earlier
   // model-usable time while retaining the real canonical created_at. Later
   // corrections carry their real correction time in available_at.
-  return latestByAvailability(
+  const selected = latestByAvailability(
     records,
     cutoff,
     (signal) => signalAvailableAt(signal, mode),
   );
+  if (mode === AS_OF_MODE.SYNTHETIC_REPLAY) {
+    return selected.map((signal) => {
+      const effectiveAt = signalAvailableAt(signal, mode);
+      return effectiveAt === signal.data.available_at
+        ? signal
+        : { ...signal, data: { ...signal.data, available_at: effectiveAt } };
+    });
+  }
+  return selected;
 }
 
 export function latestObservationsAsOf(records, cutoff, mode = AS_OF_MODE.LIVE) {
@@ -153,7 +181,9 @@ export function latestObservationsAsOf(records, cutoff, mode = AS_OF_MODE.LIVE) 
   }
   return latestByAvailability(records, cutoff, (observation) => {
     if (mode === AS_OF_MODE.SYNTHETIC_REPLAY) {
-      return observation.data.first_seen_at;
+      return observation.revision === 1
+        ? observation.data.first_seen_at
+        : (observation.data.fetched_at ?? observation.created_at);
     }
     if (observation.revision === 1) {
       return observation.data.availability_attestation?.available_at ??
